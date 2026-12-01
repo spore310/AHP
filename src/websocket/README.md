@@ -536,3 +536,11 @@ checks the current advertise and execute proofs before reading bytes and at repl
 enqueue. Advertisement requires recorded authorized delivery for that artifact
 assignment. Artifact bytes and publisher metadata travel only in the authorized
 request's private reply.
+
+## Distributed reply settlement
+
+A prepared connection can register the serialized reply before the transport
+enqueues it. The transport checks the connection and invocation guard at the
+write, then settles the registration. An unconfirmed registration closes the
+connection. The ordinary synchronous send API still serves notifications and
+connections without a reply registration source.

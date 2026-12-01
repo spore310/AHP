@@ -231,19 +231,14 @@ describe("routing races", () => {
     expect(onB.actions()).toHaveLength(0);
     expect(JSON.stringify(onB.frames)).not.toContain("fromSeq");
     expect(JSON.stringify(onB.frames)).not.toContain("Before revocation");
-    if (point === "forward") {
-      // The request never left the ingress: the caller's connection is intact and reports a generic failure.
-      expect(reply.error?.message).toBe("Routed request unavailable");
-      expect(onB.closed).toBe(false);
-    } else {
-      // The owner's subscription died with its link, so the caller is disconnected rather than left subscribed to nothing.
-      await eventually(() => onB.closed ? true : undefined, "caller disconnected");
-    }
+    // The ingress also checks its installed namespace revision before releasing either outcome.
+    await eventually(() => onB.closed ? true : undefined, "caller with the old namespace basis disconnected");
     await eventually(() => {
       const stats = cluster.node("review-b").host.routingStats();
       return stats.links === 0 && stats.pending === 0 && stats.held === 0 ? true : undefined;
     }, "routing resources released");
     // A new request is authenticated by the owner under its current authority.
+    await eventually(() => cluster.node("review-b").host.status().ready, "ingress installed the new namespace basis");
     const fresh = await cluster.peer("review-b", "observer", "after-revocation");
     expect((await fresh.call<Snapshot>("subscribe", { channel: alpha })).snapshot.state.title).toBe("Before revocation");
   });

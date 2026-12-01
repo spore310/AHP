@@ -1,6 +1,10 @@
 # Active plans
 
-- [Multi-host support](host/AHP_Multi_Host_Plan/README.md) covers the `@host`
+- [Distributed hardening](host/AHP_Distributed_Hardening_Plan/PROMPT.md) is the
+  active execution plan. Its [ledger](host/AHP_Distributed_Hardening_Plan/ACCEPTANCE.md)
+  tracks acceptance for the current candidate.
+- [Multi-host support](host/AHP_Multi_Host_Plan/README.md) is pending archive
+  reconciliation. It covers the `@host`
   composition boundary, application namespaces, host admission and the A–D
   topologies. Its [acceptance index](host/AHP_Multi_Host_Plan/ACCEPTANCE.md)
   records the status of every criterion.

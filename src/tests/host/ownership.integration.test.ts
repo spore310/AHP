@@ -6,6 +6,83 @@ import { createCluster, eventually, onCleanup, sharedNamespace } from "./cluster
 const title = (uri: string, value: string, clientSeq = 1) => ({ channel: uri, clientSeq, action: { type: "session/titleChanged", title: value } });
 
 describe("session ownership in a shared namespace", () => {
+  it("closes idle public and internal connections when the serving credential expires", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const startTime = Date.now();
+    let clock = startTime;
+    const expiry = startTime + 60_000;
+    const membership = { ...cluster.membership, policy: { ...cluster.membership.policy,
+      members: cluster.membership.policy.members.map((member) => member.hostId === "review-a"
+        ? { ...member, credentials: member.credentials.map((verifier) => ({ ...verifier, expiresAt: new Date(expiry).toISOString() })) }
+        : member) } };
+    const events: string[] = [];
+    const a = await cluster.start("review-a", { membership, credentialClock: () => clock, onDiagnostic: (event) => {
+      events.push(event);
+    } });
+    const b = await cluster.start("review-b", { membership });
+    const publicA = await cluster.peer("review-a", "senior");
+    const remote = await cluster.peer("review-b", "senior");
+    const channel = sessionUri("idle-credential");
+    await publicA.call("createSession", { channel });
+    await remote.call("subscribe", { channel });
+    expect(b.host.routingStats().links).toBeGreaterThan(0);
+    clock = expiry;
+    await eventually(() => publicA.closed && remote.closed, "idle clients disconnected");
+    expect(events).toContain("hostCredentialExpired");
+    expect(a.host.status().ready).toBe(false);
+    await expect(a.host.sessions.createSession({ channel: sessionUri("late-credential") })).rejects.toThrow();
+    await a.stop();
+    const replacement = await cluster.start("review-a", { membership });
+    expect(replacement.host.sessions.getSessionSnapshot(channel)).toBeDefined();
+    expect(replacement.host.sessions.getSessionSnapshot(sessionUri("late-credential"))).toBeUndefined();
+  });
+  it("keeps admission closed when an older refresh returns during a newer refresh", async () => {
+    const held = Promise.withResolvers<undefined>();
+    const started = Promise.withResolvers<undefined>();
+    const oldReturned = Promise.withResolvers<undefined>();
+    const newerStarted = Promise.withResolvers<undefined>();
+    const allowNewer = Promise.withResolvers<undefined>();
+    const installs: number[] = [];
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const a = await cluster.start("review-a", { initialAuthority: {
+      prepare: ({ signal }) => Promise.resolve({ signal, scopes: [], allowGlobalSequence: true, validUntil: Date.now() + 30_000, isCurrent: () => true, release() {} }),
+      async prepareNamespace(activation) {
+        if (activation.namespaceRevision === 1) {
+          started.resolve(undefined);
+          await held.promise;
+          oldReturned.resolve(undefined);
+        } else if (activation.namespaceRevision === 2) {
+          newerStarted.resolve(undefined);
+          await allowNewer.promise;
+        }
+        return { activation, sourceRevision: String(activation.namespaceRevision), immutableSource: true, install: () => {
+          installs.push(activation.namespaceRevision);
+          return true;
+        }, confirm: () => Promise.resolve(true) };
+      },
+    } });
+    const b = await cluster.start("review-b");
+    try {
+      expect(await b.host.revokeNamespaceAuthority()).toBe(1);
+      await started.promise;
+      expect(a.host.status().ready).toBe(false);
+      await eventually(() => b.host.status().ready, "revising host ready");
+      expect(await b.host.revokeNamespaceAuthority()).toBe(2);
+      await newerStarted.promise;
+      held.resolve(undefined);
+      await oldReturned.promise;
+      expect(installs).toEqual([0]);
+      expect(a.host.status().ready).toBe(false);
+    } finally {
+      held.resolve(undefined);
+      allowNewer.resolve(undefined);
+    }
+    await eventually(() => a.host.status().ready, "newer revision installed");
+    const control = await cluster.peer("review-a", "senior");
+    await control.call("createSession", { channel: sessionUri("newer-refresh") });
+    expect(a.host.sessions.getSessionSnapshot(sessionUri("newer-refresh"))).toBeDefined();
+    expect(installs).toEqual([0, 2]);
+  });
   it("H7-04 H7-07 H5-04 transfers one session without changing its identity and fences the old owner", async () => {
     const cluster = await createCluster(["review-a", "review-b"]);
     const alpha = sessionUri("alpha");

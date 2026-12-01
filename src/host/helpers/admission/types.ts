@@ -83,6 +83,10 @@ export interface HostAdmission {
   credentialId(): string;
   /** False once this host's own credential is expired, revoked or no longer matches policy. */
   isCurrent(): boolean;
+  /** Milliseconds until the selected credential expires, or undefined for an unbounded verifier. */
+  credentialLifetimeMs?(): number | undefined;
+  /** Recheck the verifier for an already authenticated sender. Required when serving relays. */
+  isCredentialCurrent?(hostId: string, credentialId: string): boolean;
   isMember(hostId: string): boolean;
   allows(hostId: string, operation: HostOperation): boolean;
   endpointAllowed(hostId: string, endpoint: string): boolean;

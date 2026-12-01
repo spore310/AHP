@@ -117,9 +117,12 @@ the same policy and its own secret.
   that every member must share, such as work kinds and capacity limits, cannot
   differ within one revision.
 - Rotation lists an old and a new verifier with overlapping windows. A
-  credential function is read on every use.
+  credential function is read on every use. PostgreSQL records the selected key
+  ID on the next renewal of that generation. The example process reloads its
+  own mounted secret at most once per 250 milliseconds.
 - `revokedCredentialIds` refuses a credential. A host whose own credential is
-  expired or revoked cannot start, and reports unready if it expires later.
+  expired or revoked cannot start. If its credential expires without a valid
+  replacement, an active host withdraws admission and shuts down.
 
 A verified host is an infrastructure fact only. It carries no user, agent,
 role or session authority.
@@ -155,10 +158,21 @@ caller's original connection.
   membership that the policy also lists, at the same policy revision.
 - The ingress signs a proof for that exact destination and binds the
   caller's original handshake headers into it.
-- The owner verifies the proof, checks that the sender is a current member
-  generation, then authenticates the caller with its own authenticator and
-  builds a normal connection. The sender's opinion of the caller is never
-  read.
+- The owner verifies the proof and checks the sender's exact member generation
+  before and after authenticating the original caller. If the sender leaves
+  during caller setup, the owner releases the prepared caller and refuses the
+  connection.
+- The owner consults the membership store before dispatching each relay request
+  or notification, and again when a request handler finishes. Relayed durable
+  writes also check the sender generation in their receiving lease's mutation
+  fence. A custom shared storage adapter supplies `withSender` for this path. Unsolicited
+  outbound notifications use synchronous checks of the prepared caller, local
+  host lifetime and credentials. A sender generation change becomes visible to
+  that path when a membership check detects it.
+- Custom admission implementations used with `createRelayListener` must
+  implement `isCredentialCurrent(hostId, credentialId)`. The built-in
+  implementation checks the validity window of the credential in the original
+  proof, including during overlapping key rotations.
 - A relayed connection is served by the unwrapped method table, so a request
   is forwarded at most once.
 - `x-ahp-host/*` methods exist only on the internal listener.
@@ -252,9 +266,28 @@ is checked again.
   provider does not delay other sessions' writes.
 - The receiving host restores a session from durable facts and fresh
   restoration approval. No grant, proof or handle is copied.
-- `revokeNamespaceAuthority` records a durable revision. Each host closes its
-  connections and acknowledges; fenced transactions on a host fail until it
-  has.
+- Distributed mode requires `security.initialAuthority.prepareNamespace`.
+  The host supplies its namespace, revision, logical ID, instance and member generation.
+  The application stages its source revision and returns a synchronous `install`
+  and an authoritative `confirm` for connection setup and each incoming method.
+  The host checks the live member and revision again before installation.
+  Acquisition, including promotion, and subsequent refreshes keep the store fence
+  closed until that installation succeeds. A superseded refresh loses its right
+  to install. Failed refresh on a running host is retried by reconciliation.
+- `revokeNamespaceAuthority` advances the SDK fence. An application with mutable
+  grants must order grant changes and the associated namespace revision together.
+  The PostgreSQL example stores separate service and review-role grants. A caller
+  whose review role was withdrawn can still authenticate. Each host removes its
+  affected canonical bindings before acknowledgement and filters restored bindings
+  through the installed source revision.
+- The example registers the encoded bytes of each JSON-RPC reply with the application
+  store. Withdrawal waits for earlier registrations to settle after enqueue or
+  definite refusal. An unknown registration or settlement can keep withdrawal pending
+  until the supervisor observes the exact sender exit. This reply path does not
+  cover unsolicited notifications buffered by the distributed order gate.
+- Signed host proofs use version 2. Both ends of a private link must support
+  that version before caller setup. A host checks its own credential during
+  dispatch and on a timer, including when established connections are idle.
 
 ## Limits
 

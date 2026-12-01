@@ -1,0 +1,55 @@
+# Execution ledger
+
+**P01 partial. P02 is gated on T08.** DH00-03 remains open by explicit user decision.
+
+## Packet progress
+
+| Packet | State | Candidate | Evidence | Required findings/blockers | Next action |
+| --- | --- | --- | --- | --- | --- |
+| [P00](packets/P00_Baseline_Reconciliation.md) | BLOCKED on DH00-03 | BASE-ENV | [P00 evidence](evidence/P00_INSPECTION.md) | Historical source hash mismatch | P01 exception granted |
+| [P01](packets/P01_Authority_Freshness.md) | BLOCKED / PARTIAL | d61c3ebbe0db | [P01 handoff](handoffs/P01.md) | T08 retained-link proof open | Hold P02 at its dependency |
+| [P02](packets/P02_Buffered_Delivery.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P03](packets/P03_Routing_Subscriptions.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P04](packets/P04_Authorized_Pagination.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P05](packets/P05_Horizontal_Scaling.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P06](packets/P06_Lifecycle_Capacity_Ordering.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P07](packets/P07_Work_Tools_Recovery.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P08](packets/P08_Production_Deployment.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P09](packets/P09_Conformance_Review.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P10](packets/P10_Archive_Final_Handoff.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+
+## Finding disposition
+
+| Finding | State | Owner | Evidence/disposition |
+| --- | --- | --- | --- |
+| F01 | OPEN, historical diagnostic | P01/P02 | Queued final guard lost |
+| F02 | OPEN, historical diagnostic | P03 | Remote root unsubscribe absent |
+| F03 | OPEN, source and local catalogue measurement | P04 | Catalogue ceilings and unstable continuation |
+| F04 | OPEN, historical diagnostic | P03/P04 | Failed owner silently omitted |
+| F05 | Verified for the example review-role grant | P01/P02 | [Grant withdrawal, canonical restoration and acknowledgement](evidence/P01_VERIFICATION.md). Held unsolicited output awaits P02. |
+| F06 | PARTIAL | P01 | [Host expiry, rotation, caller setup and durable generation fencing](evidence/P01_VERIFICATION.md). Retained-link T08 remains open. |
+| F07 | OPEN, source feature gap | P03/P05 | Existing root membership reconciliation |
+| F08 | OPEN, documented limitation | P03/P07 | Child/multi-scope owner resolution |
+| F09 | REPRODUCE FIRST | P06 | Repeated activation/watch resource lifetime |
+| F10 | OPEN, source configuration gap | P06 | Distributed local sequence override |
+| F11 | VERIFY BOUNDS | P06/P08 | Aggregate queue/resource budget |
+| F12 | REQUIRED NEW PROOF | P05/P08/P09 | Elastic encrypted deployment profile |
+| F13 | CORRECTED | P00/P08/P10 | [Tracked guide applied through 0005](evidence/P00_INSPECTION.md) |
+
+## Execution evidence index
+
+| Evidence ID | Acceptance IDs | Exact candidate | Command / assertion | Result | Artifact / limits |
+| --- | --- | --- | --- | --- | --- |
+| BASELINE-ROUTER | Planning evidence only | Reviewed remote SHA + source hashes | Focused diagnostic in evidence/BASELINE.md | Four defective outcomes reproduced | Boundary fakes; not a feature PASS |
+
+| BASE-ENV, BASE-GATE | DH00-01, DH00-02 | Original checkout and 47 untracked plan files | Git inventory, pnpm validate and individual stages | Initial lint failed. The independent baseline suite passed 1,741 tests. | [Original evidence](evidence/LOCAL_BASELINE.md) |
+| MAP-107, PG-MANUAL, CAT-129 | DH00-03 through DH00-07 | P00 source at 6e9aab27 | Compared 107 original criterion texts and statuses, ran the tracked guide on a fresh database, measured 128/129 catalogue behavior | All 107 claims matched, five migrations applied, public listing refused at 129 | [P00 inspection](evidence/P00_INSPECTION.md) and [mapping](evidence/RECONCILIATION.md) |
+| CANDIDATE-GATE, CANDIDATE-DB, AUTH-PUBLIC, AUTH-REFRESH, AUTH-ORDER, AUTH-SETTLE, AUTH-HOST, AUTH-RELAY, AUTH-DISPATCH | DH01-01 through DH01-10 | d61c3ebbe0dbd329a6f5b4643d1d6b49999fd55339207074c426c22925697694 | Repository validation, disposable PostgreSQL, independent hosts, supervised sender and old/current verifier comparison | 1,748 tests and full PostgreSQL conformance passed. T08 remains open. | [Candidate, commands and proof boundaries](evidence/P01_VERIFICATION.md) |
+
+## Prior-plan carryovers
+
+[MAP-107](evidence/RECONCILIATION.md) accounts for all 107 rows. Prior multi-host plan pending P10. ProvidersPlan remains active.
+
+## Rules
+
+One authoritative status row per criterion is in ACCEPTANCE.md. Packet handoffs contain detail. Update both after evidence changes; a packet cannot be VERIFIED if a mandatory row is NOT RUN, BLOCKED, FAIL or STALE. Required DEFERRED work remains incomplete.

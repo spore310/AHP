@@ -1,8 +1,9 @@
-import type { HostEventDelivery } from "@persistence/helpers/durability/types";
+import type { HostCoordination, HostEventDelivery } from "@persistence/helpers/durability/types";
 import type { QueryableClient } from "../../types";
 
 /** Private to the PostgreSQL adapter. Supply lock() the mutation's own transaction client. */
 export interface PostgresOwnership {
+  readonly withSender: NonNullable<HostCoordination["withSender"]>;
   readonly hostId: string;
   readonly instanceId: string;
   /** Membership generation of this runtime instance. */

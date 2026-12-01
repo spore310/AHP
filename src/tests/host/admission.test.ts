@@ -352,6 +352,21 @@ describe("host credential rotation, expiry and revocation", () => {
     expect(accepted()).toBe("host-a-2026");
   });
 
+  it("rechecks each established sender credential across the rotation overlap", () => {
+    const { older, newer, windowed, clock, admit, verifier } = createRotation();
+    clock.set(T1);
+    const inspect = (credential: HostCredential) => {
+      const verified = verifier.verify(relay(admit("host-a", credential, windowed), "host-b"), expectedRelay);
+      assert.ok(verified);
+      return () => verifier.isCredentialCurrent?.(verified.hostId, verified.credentialId);
+    };
+    const oldCurrent = inspect(older.credential);
+    const newCurrent = inspect(newer.credential);
+    expect([oldCurrent(), newCurrent()]).toEqual([true, true]);
+    clock.set(T2);
+    expect([oldCurrent(), newCurrent()]).toEqual([false, true]);
+  });
+
   it("H1-06 refuses an expiring credential exactly from expiresAt at the verifier", () => {
     const { older, unbounded, clock, admit, verifier } = createRotation();
     const issuer = admit("host-a", older.credential, unbounded);

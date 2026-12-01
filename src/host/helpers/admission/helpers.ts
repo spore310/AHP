@@ -121,6 +121,11 @@ export const createHostAdmission = (options: HostAdmissionOptions): HostAdmissio
     namespaceId: policy.namespaceId, hostId: options.hostId, policy: Object.freeze({ revision: policy.revision, digest }),
     ...(self.maxInstances === undefined ? {} : { maxInstances: self.maxInstances }),
     credentialId: () => current().id,
+    credentialLifetimeMs() {
+      const id = current().id;
+      const expires = self.credentials.find((credential) => credential.id === id)?.expiresAt;
+      return expires === undefined ? undefined : Math.max(0, Date.parse(expires) - now());
+    },
     isCurrent() {
       try {
         current();
@@ -130,6 +135,7 @@ export const createHostAdmission = (options: HostAdmissionOptions): HostAdmissio
       }
     },
     allows,
+    isCredentialCurrent: (hostId, credentialId) => usable(hostId, credentialId, now()) !== undefined,
     isMember: (hostId) => hosts.has(hostId),
     endpointAllowed: (hostId, endpoint) => hosts.get(hostId)?.endpoints?.includes(endpoint) === true,
     sign(claims) {

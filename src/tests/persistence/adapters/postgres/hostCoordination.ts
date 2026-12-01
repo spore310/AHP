@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { fork } from "node:child_process";
+import { once } from "node:events";
+import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,6 +14,8 @@ import { assertScheduling } from "../../conformance/scheduling";
 import type { AgentRegistrationRecord } from "@persistence";
 import { testWorkSettlement } from "./p1Work";
 import { checkDeadline } from "./p3Work";
+import { createExampleGrantAuthority } from "../../../../../examples/host/application-authority";
+import { assertPublicAuthority } from "./publicAuthority";
 
 const migrations = ["0001_session_tool_baseline", "0002_agent_work", "0003_durable_session_resources", "0004_work_policy_scheduling", "0005_host_coordination"];
 const namespaceId = "ahp-namespace:conformance/sql";
@@ -51,6 +56,84 @@ export async function testHostCoordination(input: string): Promise<void> {
   };
   const storageFor = (schema: string): DurableStorage => createPostgresDurableStorage({ connectionString: base.href, schema, maxConnections: 3, eventPollMs: 50 });
   try {
+    await assertPublicAuthority(base.href, await createSchema(), namespaceId);
+    // Application-owned grants and registrations live beyond any one sender database connection.
+    {
+      const schema = await createSchema();
+      const config = { connectionString: base.href, max: 1, options: `-c search_path=${schema}` };
+      const writer = new Pool(config);
+      const sender = new Pool(config);
+      const host = await storageFor(schema).acquire("grant-host", () => undefined, claim("grant-instance"));
+      try {
+        assert.ok(host.coordination);
+        await writer.query(await readFile(new URL("../../../../../examples/host/application-authority.sql", import.meta.url), "utf8"));
+        const authority = createExampleGrantAuthority(writer, namespaceId);
+        const sending = createExampleGrantAuthority(sender, namespaceId);
+        const activation = { hostId: "grant-host", instanceId: "grant-instance", generation: host.coordination.generation };
+        const grant = { subject: "reader", incarnation: randomUUID(), permission: "read" };
+        const control = { ...grant, subject: "control" };
+        await writer.query("INSERT INTO example_resource_grants VALUES ($1,$2,$3),($4,$2,$3)",
+          [grant.subject, grant.incarnation, grant.permission, control.subject]);
+        assert.deepEqual(await authority.basis(), { namespace: "0", source: "1" });
+        const registered = await sending.registerSend(grant, "1", activation, "ordinary frame");
+        assert.ok(registered);
+        // End the sender's sole physical client after registration. Settlement uses a fresh client.
+        (await sender.connect()).release(true);
+        const next = await authority.withdraw(grant, "1");
+        assert.equal(await authority.basis(), undefined);
+        assert.equal(await sending.registerSend(control, "1", activation, "later"), undefined);
+        assert.equal(await authority.finishWithdrawal(next), false);
+        assert.equal((await writer.query("SELECT FROM example_pending_sends WHERE payload_digest=sha256(convert_to($1,'UTF8'))", ["ordinary frame"])).rowCount, 1);
+        const frames: string[] = [];
+        assert.ok(registered.enqueue((frame) => {
+          frames.push(frame);
+          return true;
+        }));
+        assert.equal(registered.enqueue(() => true), false);
+        assert.deepEqual(frames, ["ordinary frame"]);
+        await registered.settle();
+        await registered.settle();
+        assert.equal(await authority.finishWithdrawal(next), true);
+        assert.deepEqual(await authority.basis(), { namespace: "1", source: "2" });
+        assert.equal(await sending.permits(grant, next), false);
+        assert.equal(await sending.permits(control, next), true);
+        assert.equal((await writer.query("SELECT FROM example_pending_sends")).rowCount, 0);
+
+        const child = fork(createRequire(import.meta.url).resolve("vite-node/cli"), ["src/tests/persistence/adapters/postgres/pendingSendProcess.ts"], {
+          execArgv: [], timeout: 45_000, stdio: ["ignore", "ignore", "inherit", "ipc"],
+          env: { ...process.env, AHP_SEND_DATABASE: base.href, AHP_SEND_SCHEMA: schema, AHP_SEND_RESOURCE: grant.incarnation, AHP_SEND_NAMESPACE: namespaceId },
+        });
+        const exited = once(child, "exit");
+        try {
+          const [message] = await Promise.race([once(child, "message"), exited.then(() => assert.fail("Sender exited before registering."))]) as [unknown];
+          const row = (await writer.query<{ generation: string }>("SELECT generation::text FROM host_members WHERE host_id='grant-child'")).rows[0];
+          assert.ok(row);
+          const childActivation = { hostId: "grant-child", instanceId: "grant-child-instance", generation: row.generation };
+          assert.deepEqual(message, childActivation);
+          const settleAfterExit = authority.superviseActivation(child, childActivation);
+          assert.equal((await writer.query("SELECT FROM example_pending_sends WHERE host_id=$1 AND member_generation=$2",
+            [childActivation.hostId, childActivation.generation])).rowCount, 2);
+          const final = await authority.withdraw(control, next);
+          assert.equal(await authority.finishWithdrawal(final), false);
+          await assert.rejects(settleAfterExit(), /termination/iu);
+          child.send("stop");
+          assert.deepEqual(await exited, [0, null]);
+          assert.equal(await authority.finishWithdrawal(final), false);
+          await settleAfterExit();
+          assert.equal(await authority.finishWithdrawal(final), true);
+          assert.equal((await writer.query("SELECT FROM example_pending_sends")).rowCount, 0);
+        } finally {
+          if (child.exitCode === null && child.signalCode === null) child.kill();
+          await exited;
+        }
+        // A separate namespace revision has no application association until the writer supplies one.
+        await host.coordination.revokeAuthority();
+        assert.equal(await sending.basis(), undefined);
+        assert.equal(await sending.registerSend(control, next, activation, "unassociated"), undefined);
+      } finally {
+        await Promise.all([sender.end(), writer.end(), host.release()]);
+      }
+    }
     // H2-08: the PostgreSQL adapter implements the same transitions as the in-memory adapter.
     await assertHostCoordinationConformance(async () => {
       const schema = await createSchema();

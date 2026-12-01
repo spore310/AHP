@@ -1,8 +1,18 @@
 import { captureValue } from "@jsonrpc/value";
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { HostCoordination, HostMember } from "./types";
 import { resourceRefSchema, type ResourceRef } from "@authorization";
 import type { JsonObject, ResourceRecord } from "./types";
 
 export const memoryResourceKey = (ref: ResourceRef): string => JSON.stringify([ref.domainId, ref.kind, ref.id, ref.instanceId]);
+
+/** One receiving lease owns this context. Concurrent requests have separate sender generations. */
+export function createSenderContext() {
+  const scope = new AsyncLocalStorage<Pick<HostMember, "hostId" | "instanceId" | "generation"> & { current(): boolean }>();
+  const withSender: NonNullable<HostCoordination["withSender"]> = (sender, current, operation) =>
+    scope.run({ hostId: sender.hostId, instanceId: sender.instanceId, generation: sender.generation, current }, operation);
+  return { withSender, read: () => scope.getStore() };
+}
 
 /** Only an interrupted, unprovisioned session may re-enter provider startup. */
 export function canRetrySessionStart(record: ResourceRecord): boolean {

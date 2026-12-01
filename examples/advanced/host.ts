@@ -94,6 +94,8 @@ export function createReviewHost(mode: "direct" | "namespace", lifecycle?: {
   readonly persistence?: import("@persistence").PersistenceProvider;
   readonly nativeWrites?: import("@websocket").NativeSessionWrites;
   readonly initialAuthority?: import("@websocket/helpers/security").InitialAuthoritySource;
+  readonly reviewSubjects?: (sourceRevision: string) => Promise<readonly string[] | undefined>;
+  readonly onDiagnostic?: (event: string) => void;
   readonly chatProjection?: import("@work").WorkChatProjectionOptions;
   readonly capacityDemo?: { readonly leaseMs: number; readonly configuration: import("@agents").AgentWorkConfig };
   /** Logical host identity, application namespace and multi-host mode. */
@@ -117,6 +119,8 @@ export function createReviewHost(mode: "direct" | "namespace", lifecycle?: {
   const allTools = [clientTool, serverTool.definition];
   for (const tool of allTools) registry.installTool(tool);
   const schema = { type: "object", properties: {} } as const;
+  let reviewSubjects: ReadonlySet<string> | undefined = lifecycle?.reviewSubjects ? new Set() : undefined;
+  const reviewEnabled = (subject: string): boolean => subject === "host-action" || !reviewSubjects || reviewSubjects.has(subject);
   const type = defineApplicationSession({ ...sessionType, id: "20000000-0000-4000-8000-000000000001", providerId: mockProvider.providerId,
     work: [{ kind: "code.review", maxAttempts: 3 }],
     configSchema: schema, config: createSessionConfig({ schema, parser: z.object({}).strict() }),
@@ -133,18 +137,19 @@ export function createReviewHost(mode: "direct" | "namespace", lifecycle?: {
         : lifecycle?.autoGrant
           ? { restoration: { prepare: ({ session }) => {
               // A restoring host derives fresh grants from current application policy. Nothing is copied from the previous owner.
-              granted.add(session.ref.instanceId);
-              return Promise.resolve({ bindings: grantsFor(session.ref), isCurrent: () => true });
+              const basis = reviewSubjects;
+              granted.set(session.ref.instanceId, session.ref);
+              return Promise.resolve({ bindings: grantsFor(session.ref), isCurrent: () => basis === reviewSubjects });
             } } }
           : {}),
       creation: { capability: { key: "example.create-review", revision: 1 }, prepare: ({ request }) => Promise.resolve(
-        request.caller.actor.principal.subject === "senior"
+        request.caller.actor.principal.subject === "senior" && reviewEnabled("senior")
           ? { effect: "allow", request, bootstrap: { kind: "none" }, validUntil: Date.now() + 30_000, isCurrent: () => true, release: () => undefined }
           : { effect: "deny", release: () => undefined },
       ) } } });
 
-  const granted = new Set<string>();
-  const grantsFor = (resource: ResourceRef<"session">) => {
+  const granted = new Map<string, ResourceRef<"session">>();
+  const grantTemplates = (resource: ResourceRef<"session">) => {
     const grantId = (label: string) => resource.id === channel ? label : label + "-" + resource.instanceId;
     return [
       ...(Object.entries(roles) as [keyof typeof roles, string[]][]).map(([subject, scopedRoles]) => ({
@@ -160,6 +165,9 @@ export function createReviewHost(mode: "direct" | "namespace", lifecycle?: {
         policies: [submitPolicy], revision: 1, authority: { kind: "host-policy" as const, policy: submitPolicy } },
     ];
   };
+  const availableGrant = (grant: ReturnType<typeof grantTemplates>[number]) => reviewEnabled(grant.actor.principal.subject)
+    && (grant.authority.kind !== "delegation" || reviewEnabled(grant.authority.issuer.principal.subject));
+  const grantsFor = (resource: ResourceRef<"session">) => grantTemplates(resource).filter(availableGrant);
   const authenticator: ConnectionAuthenticator = { authenticate: ({ headers }) => {
     const token = headers["sec-websocket-protocol"];
     const subject = typeof token === "string" && token.startsWith("demo-") ? token.slice(5) : "";
@@ -229,9 +237,14 @@ export function createReviewHost(mode: "direct" | "namespace", lifecycle?: {
   const dispatcher = { challenge: { adapter: challenge }, projection };
 
   const catalogue = createSessionTypeCatalogue({ tools: createToolCatalogue({ definitions: allTools }), types: [type.registration] });
+  const nativeWrites = lifecycle?.nativeWrites;
   const host: AHPServerHandle = createAHPServer({ host: lifecycle?.listen?.host ?? "127.0.0.1", port: lifecycle?.listen?.port ?? 0,
+    ...(lifecycle?.onDiagnostic && { onDiagnostic: ({ event }) => lifecycle.onDiagnostic?.(event) }),
     ...(lifecycle?.topology ? { topology: lifecycle.topology } : {}),
-    ...(lifecycle?.nativeWrites ? { nativeWrites: lifecycle.nativeWrites } : {}),
+    ...(nativeWrites
+      ? { nativeWrites: { ...nativeWrites,
+          admit: (input) => reviewEnabled(input.context.actor.principal.subject) && nativeWrites.admit(input) } }
+      : {}),
     sessions: { ...(lifecycle ? { durability: lifecycle.durability } : {}), providers: [reviewProvider], creationSecurity: { registry, policies }, toolAdmission: admission,
       application: { catalogue, defaultType: sessionType } },
     protectedViews: { registry, policies, admitted: [policy], resolve: ({ resource }) => routeFor(resource) },
@@ -244,16 +257,42 @@ export function createReviewHost(mode: "direct" | "namespace", lifecycle?: {
       ...lifecycle?.capacityDemo,
       agentMappings: [{ domainId, subject: "junior", actorAgentId: reviewActorId, agentKey: reviewWorkerKey }, ...(lifecycle?.capacityDemo ? [backupWorker] : [])],
       ceiling: { admitted: { policies: [workPolicy, submitPolicy], namespaces: [] }, mandatory: [providerPolicy] }, dispose: () => persistence.dispose() },
-    security: { composition, workDomainId: domainId, initialAuthority: { async prepare(input) {
-      const { context, fence } = input;
-      const seed = await lifecycle?.initialAuthority?.prepare(input) ?? { scopes: [], allowGlobalSequence: true, validUntil: Date.now() + 60_000,
-        signal: input.signal, isCurrent: () => true, release() {} };
-      connections.set(context.connectionId, { context, fence });
-      return { ...seed, isCurrent: () => connections.has(context.connectionId) && seed.isCurrent(), release() {
-        connections.delete(context.connectionId);
-        seed.release();
-      } };
-    } } },
+    security: { composition, workDomainId: domainId, initialAuthority: {
+      // The in-memory demo has a fixed service admission policy. Session permissions still use the registry.
+      async prepareNamespace(activation, signal) {
+        const source = lifecycle?.initialAuthority;
+        if (!source?.prepareNamespace) return { activation, sourceRevision: "demo-service-1", immutableSource: true, install: () => true,
+          confirm: (context) => Promise.resolve(context.actor.principal.domainId === domainId && Object.hasOwn(roles, context.actor.principal.subject)) };
+        const prepared = await source.prepareNamespace(activation, signal);
+        if (!prepared || !lifecycle?.reviewSubjects) return prepared;
+        const subjects = await lifecycle.reviewSubjects(prepared.sourceRevision);
+        if (!subjects || signal.aborted) return undefined;
+        const next = new Set(subjects);
+        return { ...prepared, install() {
+          if (!prepared.install()) return false;
+          reviewSubjects = next;
+          for (const [id, resource] of granted) {
+            if (!registry.owner(resource)) {
+              granted.delete(id);
+              continue;
+            }
+            for (const grant of grantTemplates(resource)) {
+              if (!availableGrant(grant)) registry.removeBinding({ bindingId: grant.id, scope: resource, revision: grant.revision });
+            }
+          }
+          return true;
+        } };
+      },
+      async prepare(input) {
+        const { context, fence } = input;
+        const seed = await lifecycle?.initialAuthority?.prepare(input) ?? { scopes: [], allowGlobalSequence: true, validUntil: Date.now() + 60_000,
+          signal: input.signal, isCurrent: () => true, release() {} };
+        connections.set(context.connectionId, { context, fence });
+        return { ...seed, isCurrent: () => connections.has(context.connectionId) && seed.isCurrent(), release() {
+          connections.delete(context.connectionId);
+          seed.release();
+        } };
+      } } },
   });
 
   const assignment = (subject: keyof typeof roles, definition: ToolContractDefinition) => ({ resource: origin, route: routeFor(origin).route,
@@ -284,7 +323,7 @@ export function createReviewHost(mode: "direct" | "namespace", lifecycle?: {
     assert.ok(resource);
     if (sessionId === channel) origin = resource;
     if (!granted.has(resource.instanceId)) {
-      granted.add(resource.instanceId);
+      granted.set(resource.instanceId, resource);
       for (const grant of grantsFor(resource)) registry.installBinding(grant);
     }
     if (sessionId !== channel) return;
@@ -300,7 +339,7 @@ export function createReviewHost(mode: "direct" | "namespace", lifecycle?: {
     if (notification.method !== "root/sessionAdded") return;
     const resource = host.sessions.authorization?.getResource(notification.params.summary.resource);
     if (!resource || granted.has(resource.instanceId)) return;
-    granted.add(resource.instanceId);
+    granted.set(resource.instanceId, resource);
     for (const grant of grantsFor(resource)) registry.installBinding(grant);
   });
 

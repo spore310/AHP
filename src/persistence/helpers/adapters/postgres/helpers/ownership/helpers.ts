@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createSenderContext } from "@persistence/helpers/durability/helpers";
 import { Client, type QueryResult, type QueryResultRow } from "pg";
 import type { HostClaim, HostEvent, HostEventDelivery } from "@persistence/helpers/durability/types";
 import { RepositoryError } from "@persistence/types";
@@ -67,7 +68,8 @@ export const acquirePostgresOwnership = async (
     clearInterval(poller);
     clearInterval(pruner);
   };
-  const isOpen = (): boolean => open;
+  let lastRenewed = performance.now();
+  const isOpen = (): boolean => open && performance.now() - lastRenewed < leaseMs;
   const lost = (): void => {
     if (!open) return;
     open = false;
@@ -82,6 +84,7 @@ export const acquirePostgresOwnership = async (
   const policyRevision = claim?.policy.revision ?? 0;
   let authority = 0;
   let acknowledged = 0;
+  const senderContext = createSenderContext();
   let generation = "0";
   const observeAuthority = (value: string): void => {
     const revision = Number(value);
@@ -148,19 +151,19 @@ export const acquirePostgresOwnership = async (
     await statement("SELECT pg_notify('ahp_host_events', 'host_events'::regclass::oid::text)");
     // A joining instance holds no cached authority, so the current revision is its baseline.
     authority = Number(ns.authority);
-    acknowledged = authority;
+    acknowledged = claim?.requireAuthorityRefresh ? -1 : authority;
     return slot.rows[0]?.slot ?? 0;
   });
-  let lastRenewed = performance.now();
   const renew = async (): Promise<void> => {
+    const started = performance.now();
     const { rows: [row] } = await statement<{ renewed: number; policy: string; authority: string }>(`WITH renewed AS (
-        UPDATE host_members SET lease_expires_at=clock_timestamp()+($4::int*interval '1 millisecond'), updated_at=clock_timestamp()
+        UPDATE host_members SET lease_expires_at=clock_timestamp()+($4::int*interval '1 millisecond'), credential_id=$5, updated_at=clock_timestamp()
         WHERE host_id=$1 AND instance_id=$2 AND generation=$3::bigint AND lease_expires_at>clock_timestamp() RETURNING 1)
       SELECT (SELECT count(*) FROM renewed)::int AS renewed, policy_revision::text AS policy, authority_revision::text AS authority
-      FROM host_namespaces`, [hostId, instanceId, generation, leaseMs]);
+      FROM host_namespaces`, [hostId, instanceId, generation, leaseMs, claim?.currentCredentialId?.() ?? claim?.credentialId ?? null]);
     // An expired or replaced membership cannot revive itself, and stale trusted configuration is fenced.
     if (row?.renewed !== 1 || Number(row.policy) !== policyRevision) throw unavailable();
-    lastRenewed = performance.now();
+    lastRenewed = Math.max(lastRenewed, started);
     observeAuthority(row.authority);
   };
   const wait = (signal: AbortSignal): Promise<void> => new Promise((resolve, reject) => {
@@ -195,13 +198,15 @@ export const acquirePostgresOwnership = async (
       const active = await statement(`UPDATE host_members SET role='active', updated_at=clock_timestamp()
         WHERE host_id=$1 AND instance_id=$2 AND generation=$3::bigint AND lease_expires_at>clock_timestamp()`, [hostId, instanceId, generation]);
       if (active.rowCount !== 1) throw unavailable();
+      // The exclusive owner lock selects the sole current database writer for this logical host.
+      // A crashed predecessor may still have an unexpired row. Preserve waiting standbys.
+      await statement("DELETE FROM host_members WHERE host_id=$1 AND generation<>$2::bigint AND role IN ('active','draining')", [hostId, generation]);
       return bumped.rows[0];
     });
     if (!row || !isOpen()) throw unavailable();
     await renew();
-    // A revocation seen while waiting as a standby needs no acknowledgement: a newly
-    // active instance holds no connection and no cached authority.
-    acknowledged = authority;
+    // A protected lease must install its source even when the revision was observed while waiting.
+    acknowledged = claim?.requireAuthorityRefresh ? -1 : authority;
     heartbeat = setInterval(() => {
       // A silent partition never reports an error. The local deadline closes admission anyway.
       if (performance.now() - lastRenewed > leaseMs) lost();
@@ -294,13 +299,14 @@ export const acquirePostgresOwnership = async (
     let release: Promise<void> | undefined;
     return {
       hostId, instanceId, generation, epoch: row.epoch, serverSeq: Number(row.seq), isOpen,
+      withSender: senderContext.withSender,
       namespaceId: claim?.namespaceId, shared: claim?.shared === true, providers: providersOf(claim?.capabilities),
       authorityRevision: () => authority,
       noteAuthority(revision) {
         observeAuthority(String(revision));
       },
       acknowledgeAuthority(revision) {
-        if (Number.isSafeInteger(revision) && revision <= authority && revision > acknowledged) acknowledged = revision;
+        if (isOpen() && Number.isSafeInteger(revision) && revision === authority) acknowledged = revision;
       },
       async setRole(role) {
         if (!open) throw unavailable();
@@ -328,8 +334,10 @@ export const acquirePostgresOwnership = async (
         const held = await client.query<{ policy: string; authority: string }>(
           `SELECT set_config('ahp.host_protocol','2',true), set_config('ahp.host_id',$1,true),
              n.policy_revision::text AS policy, n.authority_revision::text AS authority
-           FROM host_namespaces n ${namespace ? "FOR SHARE OF n" : ""}`,
-          [hostId],
+           FROM host_namespaces n WHERE EXISTS (SELECT FROM host_members m WHERE m.host_id=$1 AND m.instance_id=$2
+             AND m.generation=$3::bigint AND m.role IN ('active','draining') AND m.lease_expires_at>clock_timestamp())
+           ${namespace ? "FOR SHARE OF n" : ""}`,
+          [hostId, instanceId, generation],
         );
         const current = held.rows[0];
         if (held.rowCount !== 1 || !current || !isOpen()) throw unavailable();
@@ -338,6 +346,14 @@ export const acquirePostgresOwnership = async (
           throw unavailable();
         }
         observeAuthority(current.authority);
+        // The credential supplier checks its trust window on use. An expiry during a queued write refuses admission.
+        claim?.currentCredentialId?.();
+        const sender = senderContext.read();
+        if (sender) {
+          const peer = await client.query(`SELECT FROM host_members WHERE host_id=$1 AND instance_id=$2 AND generation=$3::bigint
+            AND policy_revision=$4 AND role IN ('active','draining') AND lease_expires_at>clock_timestamp()`, [sender.hostId, sender.instanceId, sender.generation, policyRevision]);
+          if (!sender.current() || !peer.rowCount) throw unavailable();
+        }
         // The share lock orders this transaction before any later revocation. An
         // unacknowledged revocation fails closed until the host drops cached authority.
         if (namespace && Number(current.authority) !== acknowledged) throw new RepositoryError("unauthorized", "Namespace authority was revoked.");

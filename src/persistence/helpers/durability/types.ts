@@ -134,6 +134,8 @@ export interface HostClaim {
   readonly shared: boolean;
   readonly policy: { readonly revision: number; readonly digest: string };
   readonly credentialId?: string;
+  /** Lets a heartbeat publish the selected overlapping verifier on this exact generation. */
+  readonly currentCredentialId?: () => string;
   readonly endpoint?: string;
   readonly capabilities?: JsonObject;
   /** Upper bound on live instances of this logical host, including standbys. */
@@ -144,6 +146,8 @@ export interface HostClaim {
   readonly standby?: { readonly signal: AbortSignal; readonly retryMs?: number; onStandby?(): void };
   /** An authoritative revocation was observed. The host must drop cached authority, then acknowledge. */
   readonly onAuthorityRevoked?: (revision: number) => void;
+  /** Start the active lease fenced until the application installs the matching source revision. */
+  readonly requireAuthorityRefresh?: boolean;
 }
 /** Namespace coordination available to an acquired host. Portable across storage adapters. */
 export interface HostCoordination {
@@ -152,9 +156,12 @@ export interface HostCoordination {
   readonly instanceId: string;
   readonly generation: Revision;
   readonly shared: boolean;
+  /** Carry the authenticated sender into durable writes started by this relayed invocation. */
+  withSender?<T>(sender: Pick<HostMember, "hostId" | "instanceId" | "generation">, current: () => boolean,
+    operation: () => Promise<T>): Promise<T>;
   members(): Promise<readonly HostMember[]>;
-  /** True only for the exact live generation. A restarted or expired instance is rejected. */
-  isCurrentMember(hostId: string, instanceId: string, generation: Revision): Promise<boolean>;
+  /** Both this receiver and the exact peer generation must be live under the current namespace membership policy. */
+  isCurrentMember(hostId: string, instanceId: string, generation: Revision, namespaceRevision?: number): Promise<boolean>;
   setRole(role: "active" | "draining"): Promise<void>;
   locate(target: { readonly sessionUri: string } | { readonly workId: string }): Promise<SessionLocation | undefined>;
   /** Sessions this logical host owns, in exact-instance order. */

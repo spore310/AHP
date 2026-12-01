@@ -115,7 +115,7 @@ export interface HostStatus {
   readonly authorityRevision?: number;
 }
 
-export type HostDiagnosticEvent = "hostStandby" | "hostActive" | "hostAuthorityRevoked" | "hostRecoveryFailed" | "hostAdoptionFailed";
+export type HostDiagnosticEvent = "hostStandby" | "hostActive" | "hostAuthorityRevoked" | "hostCredentialExpired" | "hostRecoveryFailed" | "hostAdoptionFailed";
 
 /** Options for a composed Agent Hosting Protocol host. */
 export interface AHPServerOptions {

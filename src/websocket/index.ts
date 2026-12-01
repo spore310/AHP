@@ -33,5 +33,5 @@ export type { AHPServerAgentWorkOptions, AHPServerHandle, AHPServerOptions } fro
 export { createWebSocketServer } from "./helpers/server";
 export type {
   AHPServerSecurityOptions, ConnectionFence, ConnectionSecuritySnapshot, ConnectionSetupAdapter,
-  InitialAuthoritySource, InitialBindingScope, InitialScopeAuthority, PreparedConnectionSetup, PreparedInitialScopes,
+  InitialAuthoritySource, InitialBindingScope, InitialScopeAuthority, NamespaceActivation, PreparedNamespaceAuthority, PreparedConnectionSetup, PreparedInitialScopes,
 } from "./helpers/security/types";

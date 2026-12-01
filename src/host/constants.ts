@@ -3,7 +3,7 @@ export const HOST_NAMESPACE_SCHEME = "ahp-namespace:";
 export const HOST_SLUG_MAX_LENGTH = 63;
 
 /** Version of the authenticated host-to-host protocol. Independent of native AHP and the private extensions. */
-export const HOST_PROTOCOL_VERSION = 1;
+export const HOST_PROTOCOL_VERSION = 2;
 export const HOST_PROOF_HEADER = "x-ahp-host-proof";
 export const HOST_FORWARDED_HEADER = "x-ahp-host-forwarded";
 /** Largest accepted difference between a proof's issue time and the verifier's clock. */

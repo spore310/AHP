@@ -23,6 +23,7 @@ for (const namespaceId of process.argv.slice(2)) {
     const known = await client.query<{ present: boolean }>("SELECT to_regclass('schema_migrations') IS NOT NULL AS present");
     const applied = new Set(known.rows[0]?.present ? (await client.query<{ version: string }>("SELECT version FROM schema_migrations")).rows.map((row) => row.version) : []);
     for (const script of scripts) if (!applied.has(script.version)) await client.query(script.sql);
+    await client.query(readFileSync(new URL("./application-authority.sql", import.meta.url), "utf8"));
     const versions = (await client.query<{ version: string }>("SELECT version FROM schema_migrations ORDER BY version")).rows.map((row) => row.version);
     process.stdout.write(`${namespaceId} -> schema ${schema}: ${versions.join(", ")}\n`);
   } finally {

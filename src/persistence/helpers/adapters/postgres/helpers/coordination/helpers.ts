@@ -41,13 +41,21 @@ export function createPostgresCoordination(
   }, false, false);
   return {
     namespaceId: owner.namespaceId ?? "", hostId: me, instanceId: owner.instanceId, generation: owner.generation, shared: owner.shared,
+    withSender: owner.withSender,
     members: () => read(async (db) => (await db.query<MemberRow>(`SELECT host_id AS "hostId", instance_id AS "instanceId",
         generation::text AS generation, role, endpoint, capabilities, policy_revision::float8 AS "policyRevision"
       FROM host_members WHERE lease_expires_at>clock_timestamp() ORDER BY host_id, instance_id LIMIT 257`)).rows
       .map(({ endpoint, ...member }) => ({ ...member, ...(endpoint === null ? {} : { endpoint }) }))),
-    isCurrentMember: (hostId, instanceId, generation) => read(async (db) => /^[0-9]{1,18}$/u.test(generation) && (await db.query(
-      "SELECT 1 FROM host_members WHERE host_id=$1 AND instance_id=$2 AND generation=$3::bigint AND lease_expires_at>clock_timestamp()",
-      [hostId, instanceId, generation])).rowCount === 1),
+    isCurrentMember: (hostId, instanceId, generation, revision) => read(async (db) => /^[0-9]{1,18}$/u.test(generation) && (await db.query(
+      `SELECT 1 FROM host_members peer
+       JOIN host_namespaces n ON n.policy_revision=peer.policy_revision
+       JOIN host_members receiver ON receiver.policy_revision=n.policy_revision
+       WHERE peer.host_id=$1 AND peer.instance_id=$2 AND peer.generation=$3::bigint
+         AND receiver.host_id=$4 AND receiver.instance_id=$5 AND receiver.generation=$6::bigint
+         AND peer.lease_expires_at>clock_timestamp() AND receiver.lease_expires_at>clock_timestamp()
+         AND peer.role IN ('active','draining') AND receiver.role IN ('active','draining')
+         AND ($7::bigint IS NULL OR n.authority_revision=$7::bigint)`,
+      [hostId, instanceId, generation, me, owner.instanceId, owner.generation, revision ?? null])).rowCount === 1),
     setRole: (role) => owner.setRole(role),
     locate: (target) => read(async (db) => {
       if ("sessionUri" in target) {

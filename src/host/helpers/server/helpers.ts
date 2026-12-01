@@ -11,7 +11,8 @@ import { createReservedActionSequence } from "@sessions/helpers/sequence/helpers
 import type { SessionsFactory } from "@sessions/types";
 import type { DurableHost, HostEventDelivery } from "@persistence";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { WebSocketConnectionContext } from "@websocket/types";
+import type { WebSocketConnectionContext, WebSocketDispatchContext } from "@websocket/types";
+import type { PreparedNamespaceAuthority } from "@websocket/helpers/security/types";
 import { HOST_HEALTH_LIVE_PATH, HOST_HEALTH_READY_PATH, HOST_HEALTH_STARTUP_PATH } from "../../constants";
 import { createHostRouter, createRelayListener } from "../routing";
 import { captureHostTopology } from "../topology";
@@ -71,12 +72,48 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
   if (options.agentWork && !security && !options.agentWork.authenticator) throw new TypeError("A work identity source is required.");
   // Validate/capture before creating sessions, listeners, directory or work services.
   const topology = captureHostTopology(options);
-  const hostSetup = security === undefined ? undefined : createConnectionSetupAdapter(security);
+  const admission = topology?.admission;
+  const source = security?.initialAuthority;
+  const prepareNamespace = topology?.shared ? source?.prepareNamespace?.bind(source) : undefined;
+  if (topology?.shared && !prepareNamespace) throw new Error("Distributed hosts require an application namespace authority source.");
+  let installed: PreparedNamespaceAuthority | undefined;
+  let preparing: AbortController | undefined;
+  const userSetup = security === undefined ? undefined : createConnectionSetupAdapter(security);
   const transportLimits = captureTransportLimits(options.transportLimits);
   const deadlineMs = setupDeadline(security?.setupDeadlineMs);
   const maxInitialSubscriptions = setupCount(security?.maxInitialSubscriptions);
   let durability = options.sessions.durability;
   let currentLease: DurableHost | undefined;
+  const hostCurrent = (): boolean => admission === undefined || (admission.isCurrent()
+    && (currentLease?.isOpen() ?? topology?.mode === "single") && (!prepareNamespace || (installed !== undefined
+      && installed.activation.namespaceRevision === currentLease?.coordination?.authorityRevision())));
+  const hostSetup: typeof userSetup = userSetup === undefined || admission === undefined
+    ? userSetup
+    : {
+        async prepare(input) {
+          const lease = currentLease;
+          const basis = installed;
+          if (!hostCurrent()) return undefined;
+          const prepared = await userSetup.prepare(input);
+          if (prepared === undefined) return undefined;
+          const sameHost = () => lease === currentLease && basis === installed && !input.signal.aborted && hostCurrent();
+          let allowed = false;
+          try {
+            const decision: unknown = basis ? await basis.confirm(prepared.snapshot.context, "connect", undefined) : true;
+            allowed = decision === true && sameHost();
+          } finally {
+            if (!allowed) prepared.release();
+          }
+          if (!allowed) {
+            return undefined;
+          }
+          const register = basis?.registerReply?.bind(basis);
+          return { snapshot: prepared.snapshot, release: prepared.release.bind(prepared),
+            ...(register && { registerReply: (method: string, params: unknown, encoded: string) =>
+              sameHost() ? register(prepared.snapshot.context, method, params, encoded) : Promise.resolve(undefined) }),
+            isCurrent: () => prepared.isCurrent() && sameHost() };
+        },
+      };
   // In a shared namespace the store allocates every native sequence value.
   const sequence = options.sessions.sequence ?? (topology?.shared === true
     ? createReservedActionSequence((count) => {
@@ -87,21 +124,82 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
   let phase: HostPhase = "idle";
   const activation = new AbortController();
   const connections = new Set<WebSocketConnectionContext>();
-  const authorityRevoked = (revision: number): void => {
-    // Every cached authority in this process hangs off a connection. Closing them is the
-    // synchronous local revocation; reconnecting callers are authenticated again from scratch.
+  const refresh = async (lease: DurableHost, revision: number): Promise<boolean> => {
+    const member = lease.coordination;
+    if (!prepareNamespace || !member) return false;
+    preparing?.abort();
+    const attempt = new AbortController();
+    preparing = attempt;
+    const signal = AbortSignal.any([activation.signal, attempt.signal, AbortSignal.timeout(deadlineMs)]);
+    const basis = Object.freeze({ hostId: member.hostId, instanceId: member.instanceId, generation: member.generation,
+      namespaceId: member.namespaceId, namespaceRevision: revision });
+    const live = () => !signal.aborted && currentLease === lease && lease.isOpen() && admission?.isCurrent() === true
+      && member.authorityRevision() === revision;
+    const cancelled = Promise.withResolvers<undefined>();
+    const cancel = () => {
+      cancelled.resolve(undefined);
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      if (!live()) return false;
+      const ready = await Promise.race([prepareNamespace(basis, signal), cancelled.promise]);
+      if (!ready || !live() || ready.activation.namespaceId !== basis.namespaceId || ready.activation.namespaceRevision !== revision
+        || ready.activation.hostId !== basis.hostId || ready.activation.instanceId !== basis.instanceId || ready.activation.generation !== basis.generation
+        || typeof ready.sourceRevision !== "string" || !ready.sourceRevision.length || ready.sourceRevision.length > 256
+        || (typeof ready.registerReply !== "function" && ready.immutableSource !== true)) return false;
+      const current = await Promise.race([member.isCurrentMember(basis.hostId, basis.instanceId, basis.generation, revision), cancelled.promise]);
+      if (!current || !live()) return false;
+      const authority = Object.freeze({ activation: basis, sourceRevision: ready.sourceRevision, install: ready.install.bind(ready),
+        confirm: ready.confirm.bind(ready), ...(ready.registerReply && { registerReply: ready.registerReply.bind(ready) }) });
+      const installedResult: unknown = authority.install();
+      if (installedResult !== true) {
+        void Promise.resolve(installedResult).catch(() => undefined);
+        return false;
+      }
+      if (!live()) return false;
+      member.acknowledgeAuthority(revision);
+      if (!live()) return false;
+      installed = authority;
+      return true;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      if (preparing === attempt) preparing = undefined;
+    }
+  };
+  const authorityRevoked = (lease: DurableHost, revision: number): void => {
+    if (lease !== currentLease) return;
+    installed = undefined;
     diagnostic("hostAuthorityRevoked");
     for (const context of [...connections]) context.close();
-    queueMicrotask(() => currentLease?.coordination?.acknowledgeAuthority(revision));
+    if (prepareNamespace) void refresh(lease, revision).catch(() => {
+      diagnostic("hostRecoveryFailed");
+    });
+    else queueMicrotask(() => {
+      if (lease === currentLease && lease.isOpen()) lease.coordination?.acknowledgeAuthority(revision);
+    });
   };
   if (durability && (options.agentWork || topology)) {
     const acquire = durability.storage.acquire.bind(durability.storage);
     durability = { ...durability, storage: { async acquire(id, onLost) {
-      const lease = await acquire(id, onLost, topology?.claim({ signal: activation.signal, onAuthorityRevoked: authorityRevoked, onStandby: () => {
+      const owner: { lease?: DurableHost } = {};
+      const claim = topology?.claim({ signal: activation.signal, onAuthorityRevoked: (revision) => {
+        if (owner.lease) authorityRevoked(owner.lease, revision);
+      }, onStandby: () => {
         phase = "standby";
         diagnostic("hostStandby");
-      } }));
+      } });
+      const lease = await acquire(id, onLost, claim && { ...claim, requireAuthorityRefresh: !!prepareNamespace });
+      owner.lease = lease;
       currentLease = lease;
+      try {
+        if (prepareNamespace && (!lease.coordination || !await refresh(lease, lease.coordination.authorityRevision()))) {
+          throw new Error("Application namespace authority unavailable.");
+        }
+      } catch (error) {
+        currentLease = undefined;
+        await lease.release();
+        throw error;
+      }
       if (!isStopped()) phase = "recovering";
       return lease;
     } } };
@@ -146,7 +244,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
           : {}),
         ...(options.agentWork.now !== undefined ? { now: options.agentWork.now } : {}),
       });
-  const hostedWork = agents && createHostedWork(options, sessions, agents, () => currentLease, isStopped, diagnostic);
+  const hostedWork = agents && createHostedWork(options, sessions, agents, () => currentLease, () => isStopped() || !hostCurrent(), diagnostic);
   const work = options.agentWork === undefined || agents === undefined
     ? undefined
     : createWorkReadPort({
@@ -186,7 +284,6 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     binding.onConnection(context);
   };
   const routing = topology?.routing;
-  const admission = topology?.admission;
   const router = routing === undefined || admission === undefined
     ? undefined
     : createHostRouter({
@@ -198,7 +295,27 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
         presenceEpoch: (connectionId) => agents?.getByConnection(connectionId)?.executionEpoch,
       });
   const connectionSetup = hostSetup === undefined || router === undefined ? hostSetup : router.wrapSetup(hostSetup);
-  const isReady = (): boolean => phase === "active" && !stopped && (currentLease === undefined || currentLease.isOpen()) && admission?.isCurrent() !== false;
+  const isReady = (): boolean => phase === "active" && !stopped && (currentLease === undefined || currentLease.isOpen()) && hostCurrent();
+  const beforeDispatch = (dispatch: WebSocketDispatchContext): void | Promise<void> => {
+    const check = () => {
+      if (!hostCurrent() || (prepareNamespace && dispatch.context.isSecurityCurrent?.() !== true)) {
+        dispatch.context.close();
+        throw new Error("Host admission unavailable.");
+      }
+    };
+    check();
+    const basis = installed;
+    const actor = dispatch.context.security?.context;
+    if (basis && actor) {
+      return basis.confirm(actor, dispatch.method, dispatch.params).then((permitted: unknown) => {
+        if (permitted !== true || basis !== installed) throw new Error("Application authority unavailable.");
+        check();
+        if (!dispatch.method.startsWith("x-ahp-host/")) binding.beforeDispatch(dispatch);
+      });
+    }
+    if (prepareNamespace) throw new Error("Application authority unavailable.");
+    binding.beforeDispatch(dispatch);
+  };
   // Standby, recovery and a dependency outage are alive and unready. Only a stopped host is not alive.
   const health = (request: IncomingMessage, response: ServerResponse): boolean => {
     if (request.method !== "GET" && request.method !== "HEAD") return false;
@@ -237,9 +354,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
       router?.attach(context);
       accept(context);
     },
-    beforeDispatch: (dispatch) => {
-      binding.beforeDispatch(dispatch);
-    },
+    beforeDispatch,
   });
   const relay = routing === undefined || admission === undefined || hostSetup === undefined
     ? undefined
@@ -247,11 +362,9 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
         host: routing.host, port: routing.port, path: routing.path, ...(routing.tls === undefined ? {} : { tls: routing.tls }),
         admission, coordination: () => currentLease?.isOpen() === true ? currentLease.coordination : undefined,
         setup: hostSetup, handlers: binding.handlers, transportLimits, setupDeadlineMs: deadlineMs,
-        admitting: () => (phase === "active" || phase === "draining") && !stopped,
+        admitting: () => (phase === "active" || phase === "draining") && !stopped && hostCurrent(),
         settle, onConnection: accept,
-        beforeDispatch: (dispatch) => {
-          if (!dispatch.method.startsWith("x-ahp-host/")) binding.beforeDispatch(dispatch);
-        },
+        beforeDispatch,
         async attachAgent(context, agentKey, executionEpoch) {
           const actor = context.security?.context.actor;
           const attach = agents?.attachPresence?.bind(agents);
@@ -265,6 +378,19 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
   const hostEventListeners = new Set<(delivery: HostEventDelivery) => void>();
   let stopEvents: (() => void) | undefined;
   let sweepTimer: ReturnType<typeof setInterval> | undefined;
+  let credentialTimer: ReturnType<typeof setTimeout> | undefined;
+  const watchCredential = (): void => {
+    if (!admission || stopped) return;
+    try {
+      if (!admission.isCurrent()) throw new Error("Host credential unavailable.");
+      const remaining = admission.credentialLifetimeMs?.();
+      credentialTimer = setTimeout(watchCredential, Math.max(1, Math.min(1_000, remaining ?? 1_000)));
+      credentialTimer.unref();
+    } catch {
+      diagnostic("hostCredentialExpired");
+      void stop().catch(() => undefined);
+    }
+  };
   let recoveryPending = false;
   /** Restores sessions this host owns that are not live. The session factory serializes concurrent calls. */
   const recoverOwned = async (): Promise<readonly string[]> => {
@@ -329,6 +455,14 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     if (topology.shared) {
       // Reconciles what this host owns with what it serves, and takes over orphaned owners when configured.
       sweepTimer = setInterval(() => {
+        if (installed && currentLease && installed.activation.namespaceRevision !== coordination.authorityRevision()) {
+          authorityRevoked(currentLease, coordination.authorityRevision());
+        }
+        if (prepareNamespace && !installed && !preparing && currentLease?.isOpen() && !stopped) {
+          void refresh(currentLease, coordination.authorityRevision()).catch(() => {
+            diagnostic("hostRecoveryFailed");
+          });
+        }
         if (topology.adoption === "automatic") void sweep();
         else if (recoveryPending) void recoverOwned().catch(() => undefined);
       }, 2_000);
@@ -336,7 +470,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     }
   };
   const requireCoordination = () => {
-    const coordination = currentLease?.isOpen() === true && !stopped ? currentLease.coordination : undefined;
+    const coordination = hostCurrent() && currentLease?.isOpen() === true && !stopped ? currentLease.coordination : undefined;
     if (coordination === undefined) throw new Error("Host coordination is unavailable.");
     return coordination;
   };
@@ -344,6 +478,8 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     if (stopped) {
       throw new Error(HOST_SESSIONS_STOPPED);
     }
+    if (admission && !admission.isCurrent()) throw new Error("Host credential unavailable.");
+    if (currentLease && !hostCurrent()) throw new Error("Host authority unavailable.");
   };
 
   const channelFromParams = (params: unknown): string | undefined => {
@@ -359,10 +495,10 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     : Object.freeze({
         resolveWorkType: actualAuthorization.resolveWorkType.bind(actualAuthorization),
         usesRegistry: (registry: ReferenceAuthorizer) => capturedUsesRegistry?.(registry) === true,
-        isReady: (expected: ResourceRef<"session">) => !stopped && capturedIsReady?.(expected) === true && !stopped,
+        isReady: (expected: ResourceRef<"session">) => !isStopped() && capturedIsReady?.(expected) === true && !isStopped() && hostCurrent(),
         createSession: (params: unknown, caller: SessionCreationContext) => {
           assertSessionsOpen();
-          return actualAuthorization.createSession(params, caller);
+          return actualAuthorization.createSession(params, admission ? { ...caller, isCurrent: () => caller.isCurrent() && hostCurrent() } : caller);
         },
         getResource: (uri: string) => {
           assertSessionsOpen();
@@ -378,10 +514,18 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
           if (parsed.kind !== "session") throw new Error("Invalid session resource.");
           const captured = Object.freeze({ ...parsed, kind: "session" as const });
           const current = actualAuthorization.getResource(captured.id);
-          if (current === undefined) return actualAuthorization.disposeSession(captured, admission);
+          const currentAdmission = () => {
+            const decision: unknown = admission?.() ?? (admission === undefined);
+            if (decision !== true) {
+              void Promise.resolve(decision).catch(() => undefined);
+              return false;
+            }
+            return hostCurrent();
+          };
+          if (current === undefined) return actualAuthorization.disposeSession(captured, currentAdmission);
           if (!sameResource(current, captured)) return false;
           if (!sessions.durability) await work?.assertSessionDisposable(captured.id);
-          return actualAuthorization.disposeSession(captured, admission);
+          return actualAuthorization.disposeSession(captured, currentAdmission);
         },
       });
 
@@ -389,10 +533,8 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     ...(sessions.durability ? { durability: sessions.durability } : {}),
     ...(hostedAuthorization === undefined ? {} : { authorization: hostedAuthorization }),
     ...(sessions.managedTools === undefined ? {} : { managedTools: sessions.managedTools }),
-    createSession: (params: unknown): Promise<void> => {
-      if (stopped) {
-        return Promise.reject(new Error(HOST_SESSIONS_STOPPED));
-      }
+    createSession: async (params: unknown): Promise<void> => {
+      assertSessionsOpen();
       const channel = channelFromParams(params);
       // Mirror the AHP handler: an owner binding without a live record marks a
       // disposal still settling, and a create landing in the window would leave
@@ -410,9 +552,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
       return sessions.listSessions(params);
     },
     disposeSession: async (params) => {
-      if (stopped) {
-        throw new Error(HOST_SESSIONS_STOPPED);
-      }
+      assertSessionsOpen();
       const channel = channelFromParams(params);
       if (hostedAuthorization !== undefined && channel !== undefined) {
         const expected = actualAuthorization?.getResource(channel);
@@ -486,6 +626,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     phase = "stopped";
     activation.abort();
     clearInterval(sweepTimer);
+    clearTimeout(credentialTimer);
     stopEvents?.();
     hostEventListeners.clear();
     router?.close();
@@ -504,7 +645,10 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     },
     prepareResourceWork: hostedWork?.prepareResourceWork,
     workConfiguration: hostedWork?.configuration,
-    setAgentEnabled: hostedWork && agents.setEnabled.bind(agents),
+    setAgentEnabled: hostedWork && (async (agentId, enabled) => {
+      assertSessionsOpen();
+      return agents.setEnabled(agentId, enabled);
+    }),
     toolExecutionStats: binding.toolStats.bind(binding),
     sessions: hostedSessions,
     start: async (): Promise<AddressInfo> => {
@@ -514,6 +658,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
       // Ownership, recovery and work services complete before this instance reports ready.
       const activate = async (): Promise<void> => {
         if (sessions.durability) await sessions.durability.start(() => {
+          if (admission && !admission.isCurrent()) diagnostic("hostCredentialExpired");
           void stop().catch(() => undefined);
         });
         if (isStopped()) throw new Error(HOST_STOPPED);
@@ -521,6 +666,9 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
         await relay?.start();
         if (isStopped()) throw new Error(HOST_STOPPED);
         watchCoordination();
+        clearTimeout(credentialTimer);
+        watchCredential();
+        if (isStopped()) throw new Error(HOST_STOPPED);
         phase = "active";
         if (topology !== undefined) diagnostic("hostActive");
         if (topology?.adoption === "automatic") void sweep();

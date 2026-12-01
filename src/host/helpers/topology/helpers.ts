@@ -90,7 +90,7 @@ export const captureHostTopology = (options: AHPServerOptions): CapturedTopology
       namespaceId, instanceId, shared, leaseMs,
       // Declared application configuration is part of the digest, so one revision can never mean two configurations.
       policy: admission === undefined ? { revision: 0, digest: "" } : admission.policy,
-      ...(admission === undefined ? {} : { credentialId: admission.credentialId() }),
+      ...(admission === undefined ? {} : { credentialId: admission.credentialId(), currentCredentialId: admission.credentialId.bind(admission) }),
       ...(admission?.maxInstances === undefined ? {} : { maxInstances: admission.maxInstances }),
       ...(routing === undefined ? {} : { endpoint: routing.endpoint }),
       capabilities: { providers },

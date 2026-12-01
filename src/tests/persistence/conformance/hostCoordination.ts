@@ -34,6 +34,23 @@ export async function assertHostCoordinationConformance(fresh: () => Promise<() 
   // H2-01 H1-03 H1-10: membership, namespace binding and store mode.
   {
     const open = await fresh();
+    const host = await acquire(open(), "host-a", claim(namespaceId, "a-1", { requireAuthorityRefresh: true }));
+    const coordination = host.coordination;
+    assert.ok(coordination);
+    await assert.rejects(createWorkSessionFixture(host));
+    coordination.acknowledgeAuthority(0);
+    await createWorkSessionFixture(host);
+    const first = await coordination.revokeAuthority();
+    const second = await coordination.revokeAuthority();
+    coordination.acknowledgeAuthority(first);
+    await assert.rejects(createWorkSessionFixture(host));
+    coordination.acknowledgeAuthority(second);
+    await createWorkSessionFixture(host);
+    await release();
+  }
+
+  {
+    const open = await fresh();
     const a = await acquire(open(), "host-a", claim(namespaceId, "a-1"));
     const coordination = a.coordination;
     assert.ok(coordination);
@@ -55,13 +72,22 @@ export async function assertHostCoordinationConformance(fresh: () => Promise<() 
     assert.equal(await coordination.isCurrentMember("host-b", "b-1", "999999"), false);
     assert.equal(await coordination.isCurrentMember("host-b", "b-2", b.coordination?.generation ?? ""), false);
     assert.notEqual(a.coordination.generation, b.coordination?.generation);
+    assert.ok(coordination.withSender && b.coordination);
+    const admitted = await coordination.withSender(b.coordination, () => true, () => createWorkSessionFixture(a));
+    const before = await a.sessions.listRecoverable();
+    assert.deepEqual(before.map((entry) => entry.ref), [admitted.ref]);
     // H1-06 H2-02: an instance limit counts live instances, and a released membership frees its place.
     await assert.rejects(open().acquire("host-d", () => undefined, claim(namespaceId, "d-1", { maxInstances: 0 })));
     await b.release();
-    assert.equal(await coordination.isCurrentMember("host-b", "b-1", b.coordination?.generation ?? ""), false);
+    assert.equal(await coordination.isCurrentMember("host-b", "b-1", b.coordination.generation), false);
     const again = await acquire(open(), "host-b", claim(namespaceId, "b-1"));
     assert.equal(BigInt(again.epoch), BigInt(b.epoch) + 1n);
-    assert.notEqual(again.coordination?.generation, b.coordination?.generation);
+    assert.notEqual(again.coordination?.generation, b.coordination.generation);
+    // An invocation retains the original generation even if the same logical name and instance rejoin.
+    await assert.rejects(coordination.withSender(b.coordination, () => true, () => createWorkSessionFixture(a)));
+    assert.deepEqual(await a.sessions.listRecoverable(), before);
+    assert.ok(again.coordination);
+    await coordination.withSender(again.coordination, () => true, () => createWorkSessionFixture(a));
     assert.equal(b.isOpen(), false);
     await release();
   }
@@ -213,11 +239,15 @@ export async function assertHostCoordinationConformance(fresh: () => Promise<() 
     });
     const session = await createWorkSessionFixture(old);
     const next = await acquire(open(), "host-b", claim(namespaceId, "b-1", { policy: { revision: 2, digest: "digest-2" } }));
-    await assert.rejects(old.sessions.commitState({ ref: session.ref, expectedRevision: "1", state: {}, serverSeq: (await next.coordination?.allocateServerSeq(1) ?? [0])[0] ?? 0,
+    assert.ok(next.coordination && old.coordination);
+    assert.equal(await next.coordination.isCurrentMember("host-a", "a-1", old.coordination.generation), false);
+    await assert.rejects(old.sessions.commitState({ ref: session.ref, expectedRevision: "1", state: {}, serverSeq: (await next.coordination.allocateServerSeq(1))[0] ?? 0,
       modifiedAt: new Date().toISOString() }, () => true));
     await until(() => lost === 1 && !old.isOpen(), "stale member fenced");
     await assert.rejects(open().acquire("host-a", () => undefined, claim(namespaceId, "a-2")));
     const rejoined = await acquire(open(), "host-a", claim(namespaceId, "a-2", { policy: { revision: 2, digest: "digest-2" } }));
+    assert.ok(rejoined.coordination);
+    assert.equal(await next.coordination.isCurrentMember("host-a", "a-2", rejoined.coordination.generation), true);
     assert.deepEqual((await rejoined.sessions.listRecoverable()).map((row) => row.ref), [session.ref]);
     await release();
   }

@@ -1,7 +1,7 @@
 import { sameResource } from "@authorization/helpers/context";
 import { isDeepStrictEqual } from "node:util";
 import type { ResourceRef } from "@authorization";
-import { atomic, canRetrySessionStart, captureData, captureRef, memoryResourceKey as key, resourceOrder } from "./helpers";
+import { atomic, canRetrySessionStart, captureData, captureRef, createSenderContext, memoryResourceKey as key, resourceOrder } from "./helpers";
 import { createMemoryWorkRepository } from "./memoryWork";
 import { memoryWorkPages } from "./workPages";
 import { fenceHostWork } from "./workFences";
@@ -116,8 +116,9 @@ export function createMemoryDurableStorage(work = new Map<string, StoredWork>(),
       members.set(memberKey(id, instanceId), { ...member, role: "active" });
       const owned = ++lease.epoch;
       const policyRevision = namespace.revision;
-      let acknowledged = namespace.authority;
+      let acknowledged = claim?.requireAuthorityRefresh ? -1 : namespace.authority;
       let observed = namespace.authority;
+      const senderContext = createSenderContext();
       let lostReported = false;
       // Rebuilt from the rows themselves at each acquisition, for every host at once.
       index = memoryWorkPages(work);
@@ -158,6 +159,12 @@ export function createMemoryDurableStorage(work = new Map<string, StoredWork>(),
       };
       const guard = (admit: Admission = () => true): void => {
         if (!isOpen()) unavailable();
+        claim?.currentCredentialId?.();
+        const sender = senderContext.read();
+        if (sender) {
+          const peer = members.get(memberKey(sender.hostId, sender.instanceId));
+          if (!sender.current() || peer?.generation !== sender.generation || peer.role === "standby" || peer.policyRevision !== namespace.revision) unavailable();
+        }
         observeAuthority();
         if (namespace.authority !== acknowledged) throw new RepositoryError("unauthorized", "Namespace authority was revoked.");
         const decision = admit();
@@ -267,12 +274,17 @@ export function createMemoryDurableStorage(work = new Map<string, StoredWork>(),
         throw new RepositoryError("conflict", "This store is not shared between logical hosts.");
       };
       const coordination: HostCoordination = {
+        withSender: senderContext.withSender,
         namespaceId: claim?.namespaceId ?? "", hostId: id, instanceId, generation: member.generation, shared: claim?.shared === true,
         members: () => atomic(() => structuredClone([...members.values()].map((row): HostMember => ({
           hostId: row.hostId, instanceId: row.instanceId, generation: row.generation, role: row.role,
           ...(row.endpoint === undefined ? {} : { endpoint: row.endpoint }), capabilities: row.capabilities, policyRevision: row.policyRevision }))
           .sort((a, b) => a.hostId.localeCompare(b.hostId) || a.instanceId.localeCompare(b.instanceId)))),
-        isCurrentMember: (host, instance, generation) => atomic(() => members.get(memberKey(host, instance))?.generation === generation),
+        isCurrentMember: (host, instance, generation, revision) => atomic(() => {
+          const peer = members.get(memberKey(host, instance));
+          return isOpen() && peer?.generation === generation && peer.role !== "standby" && peer.policyRevision === namespace.revision
+            && (revision === undefined || namespace.authority === revision);
+        }),
         setRole: (role) => atomic(() => {
           const current = members.get(memberKey(id, instanceId));
           if (current?.token !== token || !isOpen()) unavailable();
@@ -328,7 +340,7 @@ export function createMemoryDurableStorage(work = new Map<string, StoredWork>(),
           return namespace.authority;
         }),
         acknowledgeAuthority(revision) {
-          if (Number.isSafeInteger(revision) && revision <= observed && revision > acknowledged) acknowledged = revision;
+          if (isOpen() && Number.isSafeInteger(revision) && revision === observed) acknowledged = revision;
         },
         allocateServerSeq: (count) => atomic(() => {
           if (claim?.shared !== true) notShared();

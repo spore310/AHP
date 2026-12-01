@@ -54,10 +54,13 @@ export interface ExampleNodeOptions {
   readonly routing?: HostRoutingOptions;
   /** Per-connection initial authority, for example to withhold sequence consent from one subject. */
   readonly initialAuthority?: import("@websocket/helpers/security").InitialAuthoritySource;
+  readonly reviewSubjects?: (sourceRevision: string) => Promise<readonly string[] | undefined>;
   /** Longest wait for one provider lifecycle callback. */
   readonly callbackDeadlineMs?: number;
   /** Requires TLS endpoints in the membership policy and on the internal listener. */
   readonly requireTls?: boolean;
+  readonly credentialClock?: () => number;
+  readonly credentialSource?: () => HostCredential;
   readonly instanceId?: string;
   readonly leaseMs?: number;
   readonly standbyRetryMs?: number;
@@ -68,11 +71,13 @@ export interface ExampleNodeOptions {
 
 /** One example review host configured for a multi-host topology. */
 export const createExampleNode = (options: ExampleNodeOptions) => {
-  const credential = options.membership?.credentials.get(options.hostId);
+  const credential = options.credentialSource ?? options.membership?.credentials.get(options.hostId);
   if (options.membership !== undefined && credential === undefined) throw new Error("No example credential for that host.");
   return createReviewHost("direct", {
     durability: { storage: options.storage, hostId: options.hostId, ...(options.callbackDeadlineMs === undefined ? {} : { callbackDeadlineMs: options.callbackDeadlineMs }) },
     ...(options.initialAuthority === undefined ? {} : { initialAuthority: options.initialAuthority }),
+    ...(options.reviewSubjects && { reviewSubjects: options.reviewSubjects }),
+    ...(options.onDiagnostic && { onDiagnostic: options.onDiagnostic }),
     provider: options.provider ?? mockProvider,
     persistence: options.persistence,
     autoGrant: true,
@@ -85,7 +90,10 @@ export const createExampleNode = (options: ExampleNodeOptions) => {
       ...(options.leaseMs === undefined ? {} : { leaseMs: options.leaseMs }),
       ...(options.standbyRetryMs === undefined ? {} : { standbyRetryMs: options.standbyRetryMs }),
       ...(options.adoption === undefined ? {} : { adoption: options.adoption }),
-      ...(options.membership === undefined || credential === undefined ? {} : { admission: { policy: options.membership.policy, credential, ...(options.requireTls === undefined ? {} : { requireTls: options.requireTls }) } }),
+      ...(options.membership === undefined || credential === undefined
+        ? {}
+        : { admission: { policy: options.membership.policy, credential,
+            ...(options.credentialClock && { now: options.credentialClock }), ...(options.requireTls === undefined ? {} : { requireTls: options.requireTls }) } }),
       ...(options.routing === undefined ? {} : { routing: options.routing }),
     },
   });

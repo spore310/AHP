@@ -2,5 +2,5 @@ export { createConnectionSetupAdapter, setupCount, setupDeadline } from "./helpe
 export type {
   AHPServerSecurityOptions, ConnectionAttachment, ConnectionFence, ConnectionSecuritySnapshot,
   ConnectionSetupAdapter, InitialAuthoritySource, InitialBindingScope, InitialScopeAuthority,
-  PreparedConnectionSetup, PreparedInitialScopes,
+  NamespaceActivation, PreparedNamespaceAuthority, PreparedConnectionSetup, PreparedInitialScopes,
 } from "./types";

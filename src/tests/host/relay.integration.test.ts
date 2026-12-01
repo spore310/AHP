@@ -1,9 +1,10 @@
 import WebSocket from "ws";
 import { describe, expect, it } from "vitest";
-import { HOST_PROTOCOL_VERSION, bindDigest, createHostAdmission, generateHostCredential } from "@host";
+import { bindDigest, createHostAdmission, generateHostCredential } from "@host";
 import { parseUnknownJson } from "@jsonrpc";
 import { createExampleNode, sessionUri } from "../../../examples/host/support";
 import { createCluster, eventually, onCleanup, type Cluster } from "./cluster";
+import { createGates } from "./instrument";
 
 const PROOF = "x-ahp-host-proof";
 const FORWARDED = "x-ahp-host-forwarded";
@@ -74,6 +75,68 @@ function memberB(cluster: Cluster) {
 }
 
 describe("internal host endpoint", () => {
+  it("disposes a prepared caller once when its sending member leaves during setup", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const gates = createGates();
+    const setup = gates.hold("caller setup");
+    let releases = 0;
+    await cluster.start("review-a", { initialAuthority: { async prepare({ signal }) {
+      await gates.pass("caller setup");
+      return { signal, scopes: [], validUntil: Date.now() + 60_000, isCurrent: () => true, release() {
+        releases += 1;
+      } };
+    } } });
+    const sender = await cluster.start("review-b");
+    const forwarded = forwardedFor("senior");
+    const socket = new WebSocket(cluster.endpoints.get("review-a") ?? "", { headers: {
+      [PROOF]: memberB(cluster).sign(forwarded), [FORWARDED]: forwarded,
+    } });
+    const closed = new Promise<number>((resolve, reject) => {
+      socket.once("error", reject);
+      socket.once("close", resolve);
+    });
+    onCleanup(() => {
+      setup.release();
+      socket.terminate();
+      return Promise.resolve();
+    });
+    await setup.reached;
+    await sender.stop();
+    setup.release();
+    // No application frames were sent. The owner rejects the pending setup itself.
+    expect(await closed).toBe(1008);
+    expect(releases).toBe(1);
+  });
+
+  it("checks the current member when preparing a relay and when serving an ordinary request", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const checks: string[] = [];
+    await cluster.start("review-a", { storage: { async acquire(...args) {
+      const lease = await cluster.storage.acquire(...args);
+      const coordination = lease.coordination;
+      if (!coordination) throw new Error("Expected namespace coordination");
+      return { ...lease, coordination: { ...coordination, isCurrentMember(...member) {
+        checks.push(member.join("/"));
+        return coordination.isCurrentMember(...member);
+      } } };
+    } } });
+    const sender = await cluster.start("review-b");
+    const { instanceId, generation } = sender.host.status();
+    const member = ["review-b", instanceId, generation].join("/");
+    const forwarded = forwardedFor("senior");
+    const outcome = await dial(cluster.endpoints.get("review-a") ?? "", { [PROOF]: memberB(cluster).sign(forwarded), [FORWARDED]: forwarded });
+    const socket = outcome.socket;
+    if (!socket) throw new Error("Expected an admitted relay");
+    // Both setup boundaries and initialize consult the store.
+    expect(checks.filter((key) => key === member).length).toBeGreaterThanOrEqual(3);
+    checks.length = 0;
+    expect((await rpc(socket, 2, "listSessions", { channel: "ahp-root://" })).result).toMatchObject({ items: [] });
+    expect(checks.filter((key) => key === member).length).toBeGreaterThanOrEqual(2);
+    checks.length = 0;
+    expect((await rpc(socket, 3, "x-ahp-host/sync", { version: 1 })).result).toEqual({ version: 1 });
+    expect(checks.filter((key) => key === member).length).toBeGreaterThanOrEqual(2);
+  });
+
   it("H5-02 H5-03 H1-05 H1-07 admits only a current member relaying a caller the owner authenticates itself", async () => {
     const cluster = await createCluster(["review-a", "review-b"]);
     const endpoint = cluster.endpoints.get("review-a") ?? "";
@@ -123,7 +186,7 @@ describe("internal host endpoint", () => {
     const created = await rpc(socket, 2, "createSession", { channel: sessionUri("forged") });
     expect(created.error).toBeDefined();
     expect(cluster.node("review-a").host.sessions.getSessionSnapshot(sessionUri("forged"))).toBeUndefined();
-    expect((await rpc(socket, 3, "x-ahp-host/sync", { version: 1 })).result).toEqual({ version: HOST_PROTOCOL_VERSION });
+    expect((await rpc(socket, 3, "x-ahp-host/sync", { version: 1 })).result).toEqual({ version: 1 });
     // No agent presence can be attached for a caller the owner did not authenticate as that agent.
     expect((await rpc(socket, 4, "x-ahp-host/agents/attach", { version: 1, agentKey: "review-worker-v1", executionEpoch: "1" })).error).toBeDefined();
   });

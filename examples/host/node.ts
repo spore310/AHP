@@ -16,6 +16,9 @@ import { namespaceSchemaName, type HostCredential, type HostTopologyMode, type N
 import type { PersistenceProvider } from "@persistence";
 import { createExamplePersistence } from "../advanced/persistence";
 import { createExampleNode } from "./support";
+import { Pool } from "pg";
+import { parseUnknownJson } from "@jsonrpc";
+import { createExampleGrantAuthority } from "./application-authority";
 
 const env = (name: string): string | undefined => {
   const value = process.env[name];
@@ -56,17 +59,48 @@ const storage = provider.durability;
 if (storage === undefined) throw new Error("The configured persistence has no durable storage.");
 
 // Each host reads the shared policy and only its own secret, as a secret provider would supply them.
+const credentialPath = membershipDirectory && (env("AHP_CREDENTIAL_FILE") ?? join(membershipDirectory, "secrets", `${hostId}.json`));
+let capturedCredential: HostCredential | undefined;
+let rereadAt = 0;
+const credentialSource = () => {
+  if (!credentialPath) throw new Error("Missing host credential.");
+  if (!capturedCredential || performance.now() >= rereadAt) {
+    try {
+      const parsed = parseUnknownJson(readFileSync(credentialPath, "utf8"));
+      if (!parsed || typeof parsed !== "object" || !("id" in parsed) || typeof parsed.id !== "string"
+        || !("secret" in parsed) || typeof parsed.secret !== "string") throw new Error();
+      capturedCredential = { id: parsed.id, secret: parsed.secret };
+    } catch {
+      throw new Error("Host credential could not be loaded.");
+    }
+    rereadAt = performance.now() + 250;
+  }
+  return capturedCredential;
+};
 const membership = membershipDirectory === undefined
   ? undefined
   : {
       policy: JSON.parse(readFileSync(join(membershipDirectory, "policy.json"), "utf8")) as NamespacePolicy,
       // A platform that mounts exactly one credential per pod names that file directly.
-      credentials: new Map([[hostId, JSON.parse(readFileSync(env("AHP_CREDENTIAL_FILE") ?? join(membershipDirectory, "secrets", `${hostId}.json`), "utf8")) as HostCredential]]),
+      credentials: new Map([[hostId, credentialSource()]]),
     };
 const routingPort = integer("AHP_ROUTING_PORT");
+const schema = env("AHP_DATABASE_SCHEMA") ?? namespaceSchemaName(namespaceId);
+if (!/^[a-z_][a-z0-9_]{0,62}$/u.test(schema)) throw new Error("Invalid namespace schema.");
+const authorityPool = mode === "distributed" && databaseUrl
+  ? new Pool({ connectionString: databaseUrl, max: 2,
+      options: `-c search_path=${schema}`, connectionTimeoutMillis: 5000, statement_timeout: 10000 })
+  : undefined;
+authorityPool?.on("error", () => {
+  log("application-authority-disconnected");
+});
+const authority = authorityPool && createExampleGrantAuthority(authorityPool, namespaceId);
 const node = createExampleNode({
   hostId, mode, namespaceId, instanceId, storage, persistence: provider,
-  ...(membership === undefined ? {} : { membership }),
+  ...(authority && { reviewSubjects: authority.reviewSubjects.bind(authority), initialAuthority: { prepareNamespace: authority.prepareNamespace.bind(authority),
+    prepare: ({ signal }) => Promise.resolve({ signal, scopes: [], allowGlobalSequence: true, validUntil: Date.now() + 60_000,
+      isCurrent: () => !signal.aborted, release() {} }) } }),
+  ...(membership === undefined ? {} : { membership, credentialSource }),
   publicHost: env("AHP_PUBLIC_HOST") ?? "127.0.0.1", publicPort: integer("AHP_PUBLIC_PORT") ?? 0,
   ...(routingPort === undefined
     ? {}
@@ -104,6 +138,7 @@ const shutdown = (signal: string): void => {
   // A rolling replacement drains: unready first, optional handoff, then release. Nothing durable is retired.
   const transferTo = env("AHP_DRAIN_TRANSFER_TO");
   void host.drain(transferTo === undefined ? undefined : { transferTo }).catch(() => undefined).finally(() => {
+    void authorityPool?.end().catch(() => undefined);
     control?.close();
     process.exitCode = 0;
   });
@@ -135,7 +170,14 @@ const control = controlPort === undefined
           await host.transferSession(url.searchParams.get("session") ?? "", url.searchParams.get("to") ?? "");
           return { transferred: true };
         }
-        if (url.pathname === "/revoke") return { revision: await host.revokeNamespaceAuthority() };
+        if (url.pathname === "/revoke") {
+          if (!authority) return { revision: await host.revokeNamespaceAuthority() };
+          const basis = await authority.basis();
+          if (!basis || !host.status().ready) throw new Error("Application authority unavailable.");
+          const next = await authority.invalidateNamespace(basis.source);
+          if (!await authority.finishWithdrawal(next.source)) throw new Error("Application withdrawal pending.");
+          return { revision: Number(next.namespace) };
+        }
         throw new Error("Unknown control request.");
       };
       run().then((body) => {

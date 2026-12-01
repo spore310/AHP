@@ -5,9 +5,14 @@ import { RpcError, parseUnknownJson } from "@jsonrpc";
 import type { HostCoordination } from "@persistence/helpers/durability/types";
 import { createWebSocketServer } from "@websocket/helpers/server";
 import type { ConnectionSetupAdapter } from "@websocket/helpers/security/types";
-import type { JsonRpcHandlers, WebSocketConnectionContext, WebSocketServerOptions } from "@websocket/types";
+import type { JsonRpcHandler, JsonRpcHandlers, WebSocketConnectionContext, WebSocketServerOptions } from "@websocket/types";
 import { HOST_FORWARDED_HEADER, HOST_FORWARDED_MAX_BYTES, HOST_PROOF_HEADER } from "../../constants";
 import { bindDigest, type HostAdmission, type VerifiedHost } from "../admission";
+
+interface RelaySender {
+  readonly sender: VerifiedHost;
+  readonly coordination: HostCoordination;
+}
 
 const forwardedSchema = z.strictObject({
   v: z.literal(1), hop: z.literal(1),
@@ -41,64 +46,123 @@ export interface RelayListenerOptions extends Pick<WebSocketServerOptions, "host
  * sender's claim about the caller is never read.
  */
 export const createRelayListener = (options: RelayListenerOptions): { start(): Promise<AddressInfo>; stop(): Promise<void>; sender(connectionId: string): VerifiedHost | undefined } => {
-  const senders = new Map<string, VerifiedHost>();
+  const senders = new Map<string, RelaySender>();
   const prepare = options.setup.prepare.bind(options.setup);
-  const requireRelay = (context: WebSocketConnectionContext): void => {
-    if (!senders.has(context.connectionId)) throw new RpcError(JsonRpcErrorCodes.MethodNotFound, "Method not found");
+  const locallyCurrent = ({ sender, coordination }: RelaySender): boolean =>
+    options.admission.isCurrent() && options.admission.isCredentialCurrent?.(sender.hostId, sender.credentialId) === true
+    && options.admitting() && options.coordination() === coordination;
+  const currentMember = async (relay: RelaySender): Promise<boolean> => {
+    const { sender, coordination } = relay;
+    try {
+      if (!locallyCurrent(relay)) return false;
+      const current: unknown = await coordination.isCurrentMember(sender.hostId, sender.instanceId, sender.generation);
+      return current === true && locallyCurrent(relay);
+    } catch {
+      return false;
+    }
+  };
+  const requireCurrent = async (context: WebSocketConnectionContext): Promise<void> => {
+    const relay = senders.get(context.connectionId);
+    if (relay !== undefined && await currentMember(relay) && context.isSecurityCurrent?.() === true) return;
+    senders.delete(context.connectionId);
+    context.close();
+    throw new RpcError(JsonRpcErrorCodes.InvalidRequest, "Relay unavailable");
+  };
+  const handlers: JsonRpcHandlers = {
+    ...options.handlers,
+    "x-ahp-host/sync": async (params, context) => {
+      syncSchema.parse(params);
+      await options.settle(context.connectionId);
+      return { version: 1 };
+    },
+    "x-ahp-host/agents/attach": async (params, context) => {
+      const parsed = attachSchema.parse(params);
+      if (options.attachAgent === undefined) throw new RpcError(JsonRpcErrorCodes.MethodNotFound, "Method not found");
+      try {
+        await options.attachAgent(context, parsed.agentKey, parsed.executionEpoch);
+      } catch {
+        throw new RpcError(JsonRpcErrorCodes.InvalidRequest, "Agent presence unavailable");
+      }
+      return { version: 1 };
+    },
+  };
+  const checkReply = (handler: JsonRpcHandler): JsonRpcHandler => async (params, context, invocation) => {
+    try {
+      const relay = senders.get(context.connectionId);
+      if (!relay?.coordination.withSender) throw new RpcError(JsonRpcErrorCodes.InvalidRequest, "Relay unavailable");
+      return await relay.coordination.withSender(relay.sender, () => context.isSecurityCurrent?.() === true && locallyCurrent(relay),
+        () => Promise.resolve(handler(params, context, invocation)));
+    } finally {
+      // A request can outlive its sender's membership while its handler awaits.
+      if (invocation.kind === "request") await requireCurrent(context);
+    }
   };
   const server = createWebSocketServer({
     host: options.host, port: options.port, path: options.path, authentication: "required",
     ...(options.tls === undefined ? {} : { tls: options.tls }),
     transportLimits: options.transportLimits, setupDeadlineMs: options.setupDeadlineMs,
     admission: options.admitting,
-    beforeDispatch: options.beforeDispatch,
+    async beforeDispatch(dispatch) {
+      await requireCurrent(dispatch.context);
+      const preparation = options.beforeDispatch?.(dispatch);
+      if (preparation !== undefined) {
+        await preparation;
+        await requireCurrent(dispatch.context);
+      }
+    },
     connectionSetup: {
       async prepare(input) {
         const proof = single(input.handshake.headers[HOST_PROOF_HEADER]);
         const forwarded = single(input.handshake.headers[HOST_FORWARDED_HEADER]);
         if (proof === undefined || forwarded === undefined || forwarded.length > HOST_FORWARDED_MAX_BYTES) return undefined;
         const sender = options.admission.verify(proof, { purpose: "relay", bind: bindDigest(forwarded), operation: "route" });
-        if (sender === undefined) return undefined;
-        // A valid signature from a replaced or expired instance is still refused.
-        if (await options.coordination()?.isCurrentMember(sender.hostId, sender.instanceId, sender.generation) !== true) return undefined;
+        const coordination = options.coordination();
+        if (sender === undefined || coordination === undefined) return undefined;
+        const relay = { sender, coordination };
+        const cancelled = (): boolean => input.signal.aborted;
+        if (!await currentMember(relay) || cancelled()) return undefined;
         const original = forwardedSchema.parse(parseUnknownJson(Buffer.from(forwarded, "base64url").toString("utf8")));
         const prepared = await prepare({ ...input, handshake: Object.freeze({ headers: Object.freeze(original.headers),
           ...(original.remoteAddress === undefined ? {} : { remoteAddress: original.remoteAddress }) }) });
-        if (prepared !== undefined && !input.signal.aborted) {
-          senders.set(input.fence.connectionId, sender);
-          input.signal.addEventListener("abort", () => {
-            senders.delete(input.fence.connectionId);
-          }, { once: true });
-        }
-        return prepared;
-      },
-    },
-    onConnection(context) {
-      context.onClose(() => {
-        senders.delete(context.connectionId);
-      });
-      options.onConnection?.(context);
-    },
-    handlers: {
-      ...options.handlers,
-      "x-ahp-host/sync": async (params, context) => {
-        requireRelay(context);
-        syncSchema.parse(params);
-        await options.settle(context.connectionId);
-        return { version: 1 };
-      },
-      "x-ahp-host/agents/attach": async (params, context) => {
-        requireRelay(context);
-        const parsed = attachSchema.parse(params);
-        if (options.attachAgent === undefined) throw new RpcError(JsonRpcErrorCodes.MethodNotFound, "Method not found");
+        if (prepared === undefined) return undefined;
+        const id = input.fence.connectionId;
+        let released = false;
+        const release = (): void => {
+          if (released) return;
+          released = true;
+          input.signal.removeEventListener("abort", release);
+          senders.delete(id);
+          try {
+            prepared.release();
+          } catch {
+            // A custom adapter's disposal failure cannot keep the relay alive.
+          }
+        };
+        input.signal.addEventListener("abort", release, { once: true });
+        let retained = false;
         try {
-          await options.attachAgent(context, parsed.agentKey, parsed.executionEpoch);
-        } catch {
-          throw new RpcError(JsonRpcErrorCodes.InvalidRequest, "Agent presence unavailable");
+          if (cancelled() || !await currentMember(relay) || !prepared.isCurrent() || cancelled()) return undefined;
+          senders.set(id, relay);
+          const register = prepared.registerReply?.bind(prepared);
+          const result = { snapshot: prepared.snapshot, release,
+            ...(register && { async registerReply(method: string, params: unknown, encoded: string) {
+              const pending = await register(method, params, encoded);
+              if (pending && (!await currentMember(relay) || cancelled())) {
+                await pending.settle();
+                return undefined;
+              }
+              return pending;
+            } }),
+            isCurrent: () => prepared.isCurrent() && locallyCurrent(relay) && senders.get(id) === relay && !input.signal.aborted };
+          retained = true;
+          return result;
+        } finally {
+          if (!retained) release();
         }
-        return { version: 1 };
       },
     },
+    onConnection: options.onConnection,
+    handlers: Object.fromEntries(Object.entries(handlers).map(([method, handler]) => [method, checkReply(handler)])),
   });
-  return { start: () => server.start(), stop: () => server.stop(), sender: (connectionId) => senders.get(connectionId) };
+  return { start: () => server.start(), stop: () => server.stop(), sender: (connectionId) => senders.get(connectionId)?.sender };
 };

@@ -33,6 +33,8 @@ export interface WebSocketConnectionContext {
    * result is local enqueue failure, not proof a peer received nothing.
    */
   send(message: JsonRpcMessage, admission?: () => boolean): boolean;
+  /** A configured distributed source holds a pending registration through final response enqueue. */
+  sendReply?(message: JsonRpcMessage, method: string, params: unknown, admission?: () => boolean): Promise<boolean>;
   /** Registers a handler to run when the socket closes. */
   onClose(handler: () => void): void;
   /** Begins socket closure. Buffered text frames are still flushed by the socket. */
@@ -127,9 +129,9 @@ export interface WebSocketServerOptions {
   /**
    * Optional guard invoked before method lookup. A thrown `RpcError` becomes
    * the request's error response. A throw on a notification skips the handler
-   * and sends no response.
+   * and sends no response. Asynchronous guards settle before the handler runs.
    */
-  readonly beforeDispatch?: (dispatch: WebSocketDispatchContext) => void;
+  readonly beforeDispatch?: (dispatch: WebSocketDispatchContext) => void | Promise<void>;
   /**
    * Opts selected request methods into deferred replies so matching completion
    * notifications can be processed on the same socket. All other methods retain
