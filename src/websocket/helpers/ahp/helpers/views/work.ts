@@ -83,6 +83,18 @@ export function createWorkViewHandlers(binding: ProtectedWorkBinding, factory: S
     const caller = workConnection(s.peer.context);
     const current = () => active(s) && s.phase === "active" && projections.streamEpoch() === s.epoch;
     const proofs: WorkApproval[] = [];
+    let pendingSend = false;
+    let finished = false;
+    let released = false;
+    const release = (): void => {
+      if (released || pendingSend || !finished) return;
+      released = true;
+      for (const proof of proofs) {
+        try {
+          proof.release();
+        } catch { /* Release all retained proofs. */ }
+      }
+    };
     try {
       const visible = await delivery.authorizeWork(s.peer, s.target);
       proofs.push(visible);
@@ -101,7 +113,18 @@ export function createWorkViewHandlers(binding: ProtectedWorkBinding, factory: S
           workId: event.workId, revision: event.revision, change: event.type, ...(global && { serverSeq: seq }),
         },
       };
-      if (!s.peer.context.send(message, check)) {
+      pendingSend = true;
+      let sent: boolean;
+      try {
+        sent = s.peer.context.send(message, check, () => {
+          pendingSend = false;
+          release();
+        });
+      } catch (error) {
+        pendingSend = false;
+        throw error;
+      }
+      if (!sent) {
         if (current()) reset(s);
         return;
       }
@@ -122,7 +145,8 @@ export function createWorkViewHandlers(binding: ProtectedWorkBinding, factory: S
     } catch {
       if (current()) reset(s);
     } finally {
-      for (const proof of proofs) proof.release();
+      finished = true;
+      release();
     }
   }
   const stop = projections.events.subscribe((event) => {

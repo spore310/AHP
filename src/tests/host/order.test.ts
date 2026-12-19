@@ -69,6 +69,35 @@ describe("order gate", () => {
     expect(gate.idle()).toBe(true);
   });
 
+  it.each(["delivered", "refused", "timeout", "close", "overflow"] as const)("DH02-08 settles %s exactly once", async (scenario) => {
+    vi.useFakeTimers();
+    try {
+      const pending = deferred();
+      const settlement = vi.fn();
+      const overflow = vi.fn();
+      const gate = createOrderGate({ timeoutMs: 200, maxHeld: 1, onStalled: () => {} });
+      gate.push("a", 5, () => scenario !== "refused", [pending.promise], settlement);
+      if (scenario === "timeout") await vi.advanceTimersByTimeAsync(201);
+      else if (scenario === "close") gate.close();
+      else if (scenario === "overflow") gate.push("a", 6, () => true, [], overflow);
+      else {
+        pending.resolve();
+        await settle();
+      }
+      gate.close();
+      pending.resolve();
+      await vi.advanceTimersByTimeAsync(201);
+      expect(settlement).toHaveBeenCalledTimes(1);
+      expect(settlement).toHaveBeenCalledWith(scenario === "timeout" || scenario === "close" || scenario === "overflow" ? "discarded" : scenario);
+      if (scenario === "overflow") {
+        expect(overflow).toHaveBeenCalledOnce();
+        expect(overflow).toHaveBeenCalledWith("discarded");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("DH02-08 clears a pending confirmation timer when the gate closes", async () => {
     vi.useFakeTimers();
     try {

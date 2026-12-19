@@ -409,13 +409,15 @@ export const attachConnection = (
       }
     },
     ...(principal !== undefined ? { principal } : {}),
-    send: (message, admission) => {
-      if (!socketOpen()) return false;
+    send: (message, admission, settled) => {
+      let sent = false;
       try {
-        return sendEncoded(JSON.stringify(message), admission);
-      } catch {
-        return false;
-      }
+        if (socketOpen()) sent = sendEncoded(JSON.stringify(message), admission);
+      } catch { /* Failed encoding or enqueue is a refusal. */ }
+      try {
+        settled?.(sent ? "delivered" : "refused");
+      } catch { /* Settlement cannot change the send outcome. */ }
+      return sent;
     },
     ...(register && { async sendReply(message: JsonRpcMessage, method: string, params: unknown, admission?: () => boolean) {
       if (!socketOpen()) return false;

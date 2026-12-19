@@ -9,6 +9,21 @@ import { createGates, gatedLinks, instrumentStorage } from "./instrument";
 
 // Keep the real view service and pause only the observer's refresh snapshot when a test arms it.
 const refreshBarrier = vi.hoisted(() => ({ wait: undefined as (() => Promise<void>) | undefined, after: undefined as (() => Promise<void>) | undefined }));
+const workReceipts = vi.hoisted(() => ({ target: "", releases: 0 }));
+vi.mock("@work/helpers/views", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@work/helpers/views")>();
+  return { ...original, createWorkViews: (...args: Parameters<typeof original.createWorkViews>) => {
+    const views = original.createWorkViews(...args);
+    return { ...views, async hint(...input: Parameters<typeof views.hint>) {
+      const proof = await views.hint(...input);
+      if (!proof || input[2].workId !== workReceipts.target) return proof;
+      return { ...proof, release() {
+        workReceipts.releases++;
+        proof.release();
+      } };
+    } };
+  } };
+});
 vi.mock("@sessions/views", async (importOriginal) => {
   const original = await importOriginal<typeof import("@sessions/views")>();
   return { ...original, createResourceViews: (...args: Parameters<typeof original.createResourceViews>) => {
@@ -308,6 +323,97 @@ describe("delivery races", () => {
     } };
     return { revoked, source };
   };
+
+  it("DH02-06 delivers a valid work hint held behind local ordering exactly once", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const { gates, armed } = gatesFor();
+    const owner = await cluster.start("review-a", { routing: routingFor(cluster, "review-a", { connect: gatedLinks(gates) }) });
+    await cluster.start("review-b");
+    armed();
+    await owner.provision();
+    const beta = sessionUri("work-hint-ordering");
+    const writer = await cluster.peer("review-a", "senior", "work-writer");
+    const remote = await cluster.peer("review-b", "senior");
+    await remote.call("createSession", { channel: beta });
+    await writer.call("subscribe", { channel });
+    const watcher = await cluster.peer("review-a", "senior", "work-watcher");
+    await watcher.call("subscribe", { channel });
+    await watcher.call("subscribe", { channel: beta });
+    const resource = { kind: "session", id: channel };
+    await watcher.call("x-ahp/work/subscribe", { version: 1, resource });
+    const hold = gates.hold("forward:x-ahp-host/sync");
+    writer.notify("dispatchAction", title(channel, "Hold work hint"));
+    await hold.reached;
+    await eventually(() => owner.host.routingStats().held > 0 ? true : undefined, "work hint ordering barrier");
+    const work = owner.host.work;
+    if (!work) throw new Error("Work service unavailable");
+    const caller = { context: owner.connection("senior").context, signal: new AbortController().signal, isCurrent: () => true };
+    const job = await work.submit(caller, { kind: "code.review", requestKey: "held-valid-hint", input: {},
+      scope: [{ resource, include: true }], announce: [{ resource, include: true }] });
+    await eventually(() => owner.host.routingStats().held > 1 ? true : undefined, "work hint held behind action");
+    hold.release();
+    await eventually(() => owner.host.routingStats().held === 0 ? true : undefined, "work hint ordering released");
+    await watcher.call("x-ahp/work/list", { version: 1, session: resource });
+    expect(watcher.frames.filter((frame) => frame.method === "x-ahp/work/changed" && frame.params?.workId === job.id)).toHaveLength(1);
+  });
+
+  it("DH02-06 withholds a held work hint after withdrawal without freeing execution capacity", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const { gates, armed } = gatesFor();
+    const initial = authority();
+    const owner = await cluster.start("review-a", { initialAuthority: initial.source, routing: routingFor(cluster, "review-a", { connect: gatedLinks(gates) }) });
+    await cluster.start("review-b");
+    armed();
+    onCleanup(() => {
+      workReceipts.target = "";
+      return Promise.resolve();
+    });
+    await owner.provision();
+    const beta = sessionUri("withdraw-work-hint");
+    const writer = await cluster.peer("review-a", "senior", "withdraw-writer");
+    const worker = await cluster.peer("review-a", "junior", "withdraw-worker");
+    const remote = await cluster.peer("review-b", "senior");
+    await remote.call("createSession", { channel: beta });
+    await writer.call("subscribe", { channel });
+    const { agentId } = await worker.call<{ agentId: string }>("x-ahp/agents/register", { version: 1, agentKey: reviewWorkerKey });
+    const resource = { kind: "session", id: channel };
+    const work = owner.host.work;
+    if (!work) throw new Error("Work service unavailable");
+    const caller = { context: owner.connection("senior").context, signal: new AbortController().signal, isCurrent: () => true };
+    const jobs = [];
+    for (let i = 0; i < 4; i++) jobs.push(await work.submit(caller, { kind: "code.review", requestKey: `capacity-${String(i)}`, input: {},
+      targetAgentId: agentId, scope: [{ resource, include: true }], announce: [{ resource, include: true }] }));
+    const claim = { version: 1, session: resource };
+    const claimed: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const result = await worker.call<{ status: string; lease: { workId: string } }>("x-ahp/work/claim", claim);
+      expect(result.status).toBe("claimed");
+      claimed.push(result.lease.workId);
+    }
+    expect(await worker.call("x-ahp/work/claim", claim)).toEqual({ version: 1, status: "capacity" });
+    const watcher = await cluster.peer("review-a", "senior", "withdraw-watcher");
+    await watcher.call("subscribe", { channel });
+    await watcher.call("subscribe", { channel: beta });
+    await watcher.call("x-ahp/work/subscribe", { version: 1, resource });
+    const job = jobs.find((item) => item.id === claimed[0]);
+    if (!job) throw new Error("Missing claimed work item");
+    workReceipts.target = job.id;
+    workReceipts.releases = 0;
+    const hold = gates.hold("forward:x-ahp-host/sync");
+    writer.notify("dispatchAction", title(channel, "Hold withdrawn work hint"));
+    await hold.reached;
+    await work.updateData(caller, job.id, { expectedDataRevision: "1", data: { changed: true } });
+    await eventually(() => owner.host.routingStats().held > 1 ? true : undefined, "withdrawn work hint held");
+    expect(workReceipts.releases).toBe(0);
+    expect(owner.registry.removeBinding({ bindingId: "demo-senior", scope: owner.origin(), revision: 1 })).toBe(true);
+    expect(initial.revoked.has("senior")).toBe(false);
+    hold.release();
+    await eventually(() => owner.host.routingStats().held === 0 ? true : undefined, "withdrawn work hint settled");
+    await watcher.request("x-ahp/work/list", { version: 1, session: resource });
+    expect(workReceipts.releases).toBe(1);
+    expect(await worker.call("x-ahp/work/claim", claim)).toEqual({ version: 1, status: "capacity" });
+    expect(watcher.frames.filter((frame) => frame.method === "x-ahp/work/changed" && frame.params?.workId === job.id)).toHaveLength(0);
+  });
 
   it("DH02-05 refuses a local snapshot reply when its resource binding is revoked after construction", async () => {
     const cluster = await createCluster(["review-a"], {}, false);

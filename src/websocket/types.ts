@@ -4,6 +4,8 @@ import type { AuthenticatedPrincipal, ConnectionAuthenticator } from "@agents";
 import type { JsonRpcMessage, JsonRpcParams } from "@jsonrpc";
 import type { ConnectionSecuritySnapshot, ConnectionSetupAdapter } from "./helpers/security/types";
 
+export type DeliverySettlement = "delivered" | "refused" | "discarded";
+
 /** Per-connection surface handed to JSON-RPC method handlers. */
 export interface WebSocketConnectionContext {
   /** Identifier for the connection, unique within the server. */
@@ -29,10 +31,11 @@ export interface WebSocketConnectionContext {
    */
   /**
    * Enqueue a JSON-RPC message for this connection.
-   * Returns whether the frame was accepted by the open socket. A `false`
-   * result is local enqueue failure, not proof a peer received nothing.
+   * Returns whether the frame was accepted for delivery, which may include an
+   * intermediate ordering queue. `settled` reports the terminal local enqueue,
+   * refusal or discard exactly once; it does not report peer receipt.
    */
-  send(message: JsonRpcMessage, admission?: () => boolean): boolean;
+  send(message: JsonRpcMessage, admission?: () => boolean, settled?: (outcome: DeliverySettlement) => void): boolean;
   /** A configured distributed source holds a pending registration through final response enqueue. */
   sendReply?(message: JsonRpcMessage, method: string, params: unknown, admission?: () => boolean): Promise<boolean>;
   /** Registers a handler to run when the socket closes. */

@@ -142,8 +142,17 @@ export const createHostRouter = (options: HostRouterOptions & {
     return link === undefined ? Promise.resolve() : link.request("x-ahp-host/sync", { version: 1 }, undefined, true).then(() => undefined);
   };
   /** Sends one notification from a source in an order no client can observe as descending. */
-  const emit = (route: Route, source: string, message: JsonRpcMessage, admission?: () => boolean): boolean => {
-    if (route.closed) return false;
+  const emit = (route: Route, source: string, message: JsonRpcMessage, admission?: () => boolean,
+    settled?: Parameters<WebSocketConnectionContext["send"]>[2]): boolean => {
+    const finish = (outcome: "delivered" | "refused" | "discarded"): void => {
+      try {
+        settled?.(outcome);
+      } catch { /* Settlement cannot change routing. */ }
+    };
+    if (route.closed) {
+      finish("discarded");
+      return false;
+    }
     const params = "method" in message && message.method === "action" && isRecord(message.params) ? message.params : undefined;
     const seq = typeof params?.serverSeq === "number" ? params.serverSeq : undefined;
     const action = params?.action;
@@ -169,7 +178,15 @@ export const createHostRouter = (options: HostRouterOptions & {
       if (sent && seq !== undefined) route.lastSeq = seq;
       return sent;
     };
-    if ((seq === undefined || route.open.size === 0) && route.gate.idle()) return deliver(admission);
+    if ((seq === undefined || route.open.size === 0) && route.gate.idle()) {
+      let sent = false;
+      try {
+        sent = deliver(admission);
+      } finally {
+        finish(sent ? "delivered" : "refused");
+      }
+      return sent;
+    }
     // Check the producer's guard before accepting the item and again at final enqueue. The closure
     // stays local to this route and remains bound to the exact producer and subscription generation.
     if (admission !== undefined) {
@@ -177,11 +194,14 @@ export const createHostRouter = (options: HostRouterOptions & {
       try {
         admitted = admission();
       } catch { /* Treated as a refusal. */ }
-      if (!admitted) return false;
+      if (!admitted) {
+        finish("refused");
+        return false;
+      }
     }
     const release = (): boolean => route.context.isOpen?.() !== false && route.context.isSecurityCurrent?.() !== false && deliver(admission);
-    if (seq === undefined || route.open.size === 0) route.gate.push(source, undefined, release, []);
-    else route.gate.push(source, seq, release, sources(route, source).map((other) => confirm(route, other)));
+    if (seq === undefined || route.open.size === 0) route.gate.push(source, undefined, release, [], finish);
+    else route.gate.push(source, seq, release, sources(route, source).map((other) => confirm(route, other)), finish);
     return true;
   };
   const linkFor = (route: Route, hostId: string): Promise<HostLink> => {
@@ -438,7 +458,9 @@ export const createHostRouter = (options: HostRouterOptions & {
         } }) };
       routes.set(context.connectionId, route);
       // Locally produced notifications join the same ordered stream as relayed ones.
-      context.send = (message, admission) => "method" in message && !("id" in message) ? emit(route, LOCAL, message, admission) : route.send(message, admission);
+      context.send = (message, admission, settled) => "method" in message && !("id" in message)
+        ? emit(route, LOCAL, message, admission, settled)
+        : route.send(message, admission, settled);
       context.onClose(() => {
         fail(route);
       });

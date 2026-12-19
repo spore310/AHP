@@ -1,3 +1,5 @@
+import type { DeliverySettlement } from "@websocket/types";
+
 /**
  * Merges notifications from several authoritative owners onto one public connection.
  *
@@ -10,13 +12,19 @@
  */
 export interface OrderGate {
   /** `seq` is undefined for notifications that only need to keep their place in their own source's stream. */
-  push(source: string, seq: number | undefined, deliver: () => unknown, confirmations: readonly Promise<void>[]): void;
+  push(source: string, seq: number | undefined, deliver: () => unknown, confirmations: readonly Promise<void>[],
+    settled?: (outcome: DeliverySettlement) => void): void;
   idle(): boolean;
   size(): number;
   close(): void;
 }
 
-interface Item { readonly seq: number | undefined; readonly deliver: () => unknown; ready: boolean }
+interface Item { readonly seq: number | undefined; readonly deliver: () => unknown; readonly settled?: (outcome: DeliverySettlement) => void; ready: boolean }
+const settle = (callback: Item["settled"], outcome: DeliverySettlement): void => {
+  try {
+    callback?.(outcome);
+  } catch { /* Settlement must not prevent other cleanup. */ }
+};
 
 export const createOrderGate = (options: { readonly timeoutMs: number; readonly maxHeld?: number; onStalled(): void }): OrderGate => {
   const queues = new Map<string, Item[]>();
@@ -29,12 +37,17 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
   let held = 0;
   let closed = false;
   let flushing = false;
+  const discard = (): void => {
+    const items = [...queues.values()].flat();
+    queues.clear();
+    held = 0;
+    for (const item of items) settle(item.settled, "discarded");
+  };
   const stall = (): void => {
     if (closed) return;
     closed = true;
     clearTimers();
-    queues.clear();
-    held = 0;
+    discard();
     options.onStalled();
   };
   const take = (source: string, queue: Item[]): void => {
@@ -42,9 +55,11 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
     if (queue.length === 0) queues.delete(source);
     if (item === undefined) return;
     held--;
+    let outcome: DeliverySettlement = "refused";
     try {
-      item.deliver();
+      outcome = item.deliver() === false ? "refused" : "delivered";
     } catch { /* A failed send is the connection's concern, not the order's. */ }
+    settle(item.settled, outcome);
   };
   const flush = (): void => {
     if (flushing) return;
@@ -54,6 +69,7 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
         progress = false;
         let lowest: { source: string; queue: Item[]; item: Item & { seq: number } } | undefined;
         for (const [source, queue] of [...queues]) {
+          if (queues.get(source) !== queue) continue;
           const head = queue[0];
           if (head === undefined) continue;
           if (head.seq === undefined) {
@@ -73,15 +89,19 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
     }
   };
   return {
-    push(source, seq, deliver, confirmations) {
+    push(source, seq, deliver, confirmations, settled) {
       // A confirmation can fail after this gate stopped listening, for example when its link closes.
       for (const confirmation of confirmations) confirmation.catch(() => undefined);
-      if (closed) return;
-      if (held >= maxHeld) {
-        stall();
+      if (closed) {
+        settle(settled, "discarded");
         return;
       }
-      const item: Item = { seq, deliver, ready: seq === undefined || confirmations.length === 0 };
+      if (held >= maxHeld) {
+        stall();
+        settle(settled, "discarded");
+        return;
+      }
+      const item: Item = { seq, deliver, settled, ready: seq === undefined || confirmations.length === 0 };
       const queue = queues.get(source) ?? [];
       queues.set(source, queue);
       queue.push(item);
@@ -108,8 +128,7 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
     close() {
       closed = true;
       clearTimers();
-      queues.clear();
-      held = 0;
+      discard();
     },
   };
 };
