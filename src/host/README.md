@@ -217,8 +217,8 @@ has already sent everything it committed, and no other source holds a lower
 value. No action is renumbered. A source that cannot confirm within
 `orderTimeoutMs` (10 seconds by default) ends the connection.
 
-A notification from another owner that actually waited in the gate is sent
-only after that owner answers the private request
+A notification from another owner that waited in the gate is sent only after
+that owner answers the private request
 `x-ahp-host/delivery/admit` for that exact notification, named by its method,
 its `channel` or `subscriptionId`, and its `serverSeq`. The owner keeps a
 bounded entry per relayed notification (at most 1,024 per relayed connection,
@@ -229,6 +229,8 @@ sent; later notifications keep their sequence values. Notifications that did
 not wait, and those without a `serverSeq`, are sent on the local checks alone.
 For a relayed notification that never waited, the owner holds the producer's
 proof until the entry expires.
+Every sequenced action from another owner waits for the local confirmation, so
+each one costs one such request and answer on the link.
 
 A confirmation waits behind that owner's in-flight relayed request on the
 same link and behind its ordered writes, so one slow request on an owner can

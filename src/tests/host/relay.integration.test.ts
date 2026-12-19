@@ -115,6 +115,47 @@ describe("internal host endpoint", () => {
     }
   });
 
+  it("bounds pending deliveries and replaces a repeated identity", async () => {
+    const cluster = await createCluster(["review-a", "review-b"]);
+    const forwarded = forwardedFor("senior");
+    const socket = (await dial(cluster.endpoints.get("review-a") ?? "", { [PROOF]: memberB(cluster).sign(forwarded), [FORWARDED]: forwarded })).socket;
+    const context = captured.context;
+    if (!socket || !context) throw new Error("Expected relay connection");
+    const channel = sessionUri("bounded");
+    const outcomes = new Map<number, string[]>();
+    const send = (serverSeq: number): boolean => context.send({ jsonrpc: "2.0", method: "action", params: { channel, serverSeq } }, () => true, (outcome) => {
+      outcomes.set(serverSeq, [...(outcomes.get(serverSeq) ?? []), outcome]);
+    });
+    const admit = async (serverSeq: number): Promise<unknown> =>
+      (await rpc(socket, serverSeq + 10, "x-ahp-host/delivery/admit", { version: 1, method: "action", scope: channel, serverSeq })).result;
+    for (let serverSeq = 1; serverSeq <= 1_025; serverSeq += 1) expect(send(serverSeq)).toBe(true);
+    // The oldest entry made room for the newest one and was settled once.
+    expect(outcomes.get(1)).toEqual(["refused"]);
+    expect(await admit(1)).toEqual({ version: 1, admitted: false });
+    expect(await admit(1_025)).toEqual({ version: 1, admitted: true });
+    expect(outcomes.get(1_025)).toEqual(["delivered"]);
+    expect(send(2_000)).toBe(true);
+    expect(send(2_000)).toBe(true);
+    expect(outcomes.get(2_000)).toEqual(["refused"]);
+    expect(await admit(2_000)).toEqual({ version: 1, admitted: true });
+    expect(outcomes.get(2_000)).toEqual(["refused", "delivered"]);
+  });
+
+  it("keeps pending deliveries per relayed connection", async () => {
+    const cluster = await createCluster(["review-a", "review-b"]);
+    const endpoint = cluster.endpoints.get("review-a") ?? "";
+    const forwarded = forwardedFor("senior");
+    const first = (await dial(endpoint, { [PROOF]: memberB(cluster).sign(forwarded), [FORWARDED]: forwarded })).socket;
+    const firstContext = captured.context;
+    const second = (await dial(endpoint, { [PROOF]: memberB(cluster).sign(forwarded), [FORWARDED]: forwarded })).socket;
+    if (!first || !second || !firstContext || captured.context === firstContext) throw new Error("Expected two relay connections");
+    const channel = sessionUri("isolated");
+    expect(firstContext.send({ jsonrpc: "2.0", method: "action", params: { channel, serverSeq: 7 } }, () => true)).toBe(true);
+    const params = { version: 1, method: "action", scope: channel, serverSeq: 7 };
+    expect((await rpc(second, 2, "x-ahp-host/delivery/admit", params)).result).toEqual({ version: 1, admitted: false });
+    expect((await rpc(first, 2, "x-ahp-host/delivery/admit", params)).result).toEqual({ version: 1, admitted: true });
+  });
+
   it("retains unguarded sequenced notifications for admission", async () => {
     const cluster = await createCluster(["review-a", "review-b"]);
     const forwarded = forwardedFor("senior");
