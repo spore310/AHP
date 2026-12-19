@@ -1,6 +1,6 @@
 # Execution ledger
 
-**P01 verified. P02 is next.** DH00-03 remains open by explicit user decision.
+**P01 verified. P02 in progress (DH02-01, 02, 04 pass).** DH00-03 remains open by explicit user decision.
 
 ## Packet progress
 
@@ -8,7 +8,7 @@
 | --- | --- | --- | --- | --- | --- |
 | [P00](packets/P00_Baseline_Reconciliation.md) | BLOCKED on DH00-03 | BASE-ENV | [P00 evidence](evidence/P00_INSPECTION.md) | Historical source hash mismatch | P01 exception granted |
 | [P01](packets/P01_Authority_Freshness.md) | VERIFIED | e54f308245dd | [P01 handoff](handoffs/P01.md) | None | Start P02 (record D05 first) |
-| [P02](packets/P02_Buffered_Delivery.md) | IN PROGRESS | b14b14a35a4b | [P02 handoff](handoffs/P02.md) | DH02-03..10 open | U2-U4 |
+| [P02](packets/P02_Buffered_Delivery.md) | IN PROGRESS | 0d85cb205839 | [P02 handoff](handoffs/P02.md) | DH02-03, 05-10 open | DH02-07, then 05, 06, 08, 09, 03, 10 |
 | [P03](packets/P03_Routing_Subscriptions.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P04](packets/P04_Authorized_Pagination.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P05](packets/P05_Horizontal_Scaling.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
@@ -22,7 +22,7 @@
 
 | Finding | State | Owner | Evidence/disposition |
 | --- | --- | --- | --- |
-| F01 | OPEN, historical diagnostic | P01/P02 | Queued final guard lost |
+| F01 | Local and remote held paths fixed and tested; replies and root counts remain | P01/P02 | Held output is rechecked at release (DH02-01, DH02-02) and remote held output needs the owner's answer (DH02-04). [P02 handoff](handoffs/P02.md) |
 | F02 | OPEN, historical diagnostic | P03 | Remote root unsubscribe absent |
 | F03 | OPEN, source and local catalogue measurement | P04 | Catalogue ceilings and unstable continuation |
 | F04 | OPEN, historical diagnostic | P03/P04 | Failed owner silently omitted |
