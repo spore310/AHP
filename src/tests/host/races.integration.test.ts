@@ -313,6 +313,60 @@ describe("routing races", () => {
 });
 
 describe("delivery races", () => {
+  const phase = async <T>(label: string, operation: Promise<T>): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([operation, new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Timed out: ${label}`));
+        }, 3_000);
+      })]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  it("DH02-09 advances after refusing an old subscription generation", async () => {
+    const cluster = await phase("create cluster", createCluster(["review-a", "review-b"], {}, false));
+    const { gates, armed } = gatesFor();
+    const owner = await phase("start owner", cluster.start("review-a", { routing: routingFor(cluster, "review-a", { connect: gatedLinks(gates) }) }));
+    await phase("start remote", cluster.start("review-b"));
+    armed();
+    const alpha = sessionUri("refused-generation");
+    const beta = sessionUri("authorized-same-owner");
+    const remoteUri = sessionUri("refusal-sync");
+    const writer = await phase("connect writer", cluster.peer("review-a", "senior"));
+    const remote = await phase("connect remote", cluster.peer("review-b", "senior"));
+    await phase("create alpha", writer.call("createSession", { channel: alpha }));
+    await phase("create beta", writer.call("createSession", { channel: beta }));
+    await phase("create remote", remote.call("createSession", { channel: remoteUri }));
+    await phase("subscribe writer alpha", writer.call("subscribe", { channel: alpha }));
+    await phase("subscribe writer beta", writer.call("subscribe", { channel: beta }));
+    const watcher = await phase("connect watcher", cluster.peer("review-a", "observer"));
+    await phase("subscribe watcher alpha", watcher.call("subscribe", { channel: alpha }));
+    await phase("subscribe watcher beta", watcher.call("subscribe", { channel: beta }));
+    await phase("subscribe watcher remote", watcher.call("subscribe", { channel: remoteUri }));
+    const hold = gates.hold("forward:x-ahp-host/sync");
+    writer.notify("dispatchAction", title(alpha, "Old generation"));
+    await phase("sync held", hold.reached);
+    await phase("old action held", eventually(() => owner.host.routingStats().held > 0 ? true : undefined, "old action held"));
+    watcher.notify("unsubscribe", { channel: alpha });
+    await phase("resubscribe alpha", watcher.call("subscribe", { channel: alpha }));
+    writer.notify("dispatchAction", title(beta, "Authorized queued", 2));
+    const queued = await phase("queued action committed", sawTitle(writer, beta, "Authorized queued"));
+    await phase("both actions held", eventually(() => owner.host.routingStats().held > 1 ? true : undefined, "both actions held"));
+    hold.release();
+    const delivered = await phase("queued action delivered", sawTitle(watcher, beta, "Authorized queued"));
+    expect(titled(watcher, alpha, "Old generation")).toBeUndefined();
+    expect(delivered.serverSeq).toBe(queued.serverSeq);
+    writer.notify("dispatchAction", title(beta, "Authorized later", 3));
+    const committed = await phase("later action committed", sawTitle(writer, beta, "Authorized later"));
+    const later = await phase("later action delivered", sawTitle(watcher, beta, "Authorized later"));
+    expect(later.serverSeq).toBe(committed.serverSeq);
+    expect(later.serverSeq).toBeGreaterThan(delivered.serverSeq);
+    expect(watcher.closed).toBe(false);
+    expect(owner.host.routingStats().held).toBe(0);
+  }, 15_000);
   /** Lets a test withdraw one subject's connection authority on one host, or withhold its sequence consent. */
   const authority = (settings: { readonly withoutSequence?: ReadonlySet<string> } = {}) => {
     const revoked = new Set<string>();
@@ -472,6 +526,40 @@ describe("delivery races", () => {
     expect(workReceipts.releases).toBe(1);
     refreshBarrier.wait = undefined;
     refresh?.release();
+  }, 15_000);
+
+  it("DH02-05 sends a local subscribe reply before an action committed while its snapshot is held", async () => {
+    const cluster = await phase("create cluster", createCluster(["review-a"], {}, false));
+    const { gates, armed } = gatesFor();
+    const owner = await phase("start owner", cluster.start("review-a"));
+    armed();
+    await phase("provision owner", owner.provision());
+    const writer = await phase("connect writer", cluster.peer("review-a", "senior"));
+    await phase("subscribe writer", writer.call("subscribe", { channel }));
+    const watcher = await phase("connect watcher", cluster.peer("review-a", "observer"));
+    const hold = gates.hold("snapshot-reply");
+    refreshBarrier.after = () => gates.pass("snapshot-reply");
+    onCleanup(() => {
+      refreshBarrier.after = undefined;
+      return Promise.resolve();
+    });
+    const pending = watcher.request("subscribe", { channel });
+    await phase("snapshot constructed", hold.reached);
+    writer.notify("dispatchAction", title(channel, "During local subscribe"));
+    const committed = await phase("action committed", sawTitle(writer, channel, "During local subscribe"));
+    expect(titled(watcher, channel, "During local subscribe")).toBeUndefined();
+    refreshBarrier.after = undefined;
+    hold.release();
+    const reply = await phase("subscribe reply", pending);
+    expect(reply.error).toBeUndefined();
+    const delivered = await phase("action delivered", sawTitle(watcher, channel, "During local subscribe"));
+    expect(delivered.serverSeq).toBe(committed.serverSeq);
+    expect(delivered.serverSeq).toBeGreaterThan((reply.result as Snapshot).snapshot.fromSeq);
+    const replyAt = watcher.frames.findIndex((frame) => frame.id === reply.id && frame.method === undefined);
+    const actionAt = watcher.frames.findIndex((frame) => frame.method === "action" && frame.params?.serverSeq === delivered.serverSeq);
+    expect(replyAt).toBeGreaterThanOrEqual(0);
+    expect(actionAt).toBeGreaterThan(replyAt);
+    expect(watcher.closed).toBe(false);
   }, 15_000);
 
   it("DH02-05 refuses a local snapshot reply when its resource binding is revoked after construction", async () => {
