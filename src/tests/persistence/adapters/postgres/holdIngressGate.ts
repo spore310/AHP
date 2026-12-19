@@ -1,4 +1,6 @@
 import { Pool } from "pg";
+import WebSocket from "ws";
+import { parseUnknownJson } from "@jsonrpc";
 import { openHostLink, type HostLinkFactory } from "@host";
 import { setExampleRoutingConnect } from "../../../../../examples/host/support";
 import { createGates } from "../../../host/instrument";
@@ -6,6 +8,28 @@ import { createGates } from "../../../host/instrument";
 // The ordinary example node uses the real links; only named replies are delayed.
 const gates = createGates();
 const holds = new Map<string, ReturnType<typeof gates.hold>>();
+// Hold the owner's successful work-submit reply before it reaches the ingress socket.
+// eslint-disable-next-line @typescript-eslint/unbound-method -- Reflect.apply preserves the socket receiver.
+const send = WebSocket.prototype.send;
+WebSocket.prototype.send = new Proxy(send, {
+  apply(original, socket: unknown, args: unknown[]) {
+    const name = "reply:owner-work-submit";
+    if (gates.isHeld(name) && typeof args[0] === "string") {
+      try {
+        const frame = parseUnknownJson(args[0]);
+        if (frame && typeof frame === "object" && "id" in frame && "result" in frame
+          && frame.result && typeof frame.result === "object" && "workId" in frame.result) {
+          void gates.pass(name).then(() => {
+            Reflect.apply(original, socket, args);
+          });
+          return undefined;
+        }
+      } catch { /* Non-JSON output is not a work reply. */ }
+    }
+    const result: unknown = Reflect.apply(original, socket, args);
+    return result;
+  },
+});
 process.on("message", (message: unknown) => {
   if (typeof message !== "string") return;
   if (message.startsWith("hold ")) {
@@ -30,6 +54,8 @@ const connect: HostLinkFactory = async (options) => {
     process.send?.({ event: "notification", hostId: options.hostId, message });
   } });
   return { ...link, request(method, params, after, ordered, timeoutMs) {
+    const trace = `trace:${method}`;
+    if (gates.isHeld(trace)) process.send?.({ event: "forward", name: trace, hostId: options.hostId });
     return link.request(method, params, after, ordered, timeoutMs).then(async (result) => {
       const name = `reply:${method}`;
       if (gates.isHeld(name)) {

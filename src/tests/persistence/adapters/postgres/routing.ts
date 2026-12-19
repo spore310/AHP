@@ -31,21 +31,28 @@ export async function assertDistributedRouting(connectionString: string, schema:
     }));
     const membership = createExampleMembership(namespaceId, nodes);
     await save("policy.json", membership.policy);
+    const credentials = new Map<string, string>();
     const start = async (config: (typeof nodes)[number]) => {
-      const credential = await save(`${config.hostId}.json`, membership.credentials.get(config.hostId));
+      let credential = credentials.get(config.hostId);
+      if (!credential) {
+        credential = await save(`${config.hostId}.json`, membership.credentials.get(config.hostId));
+        credentials.set(config.hostId, credential);
+      }
       const controlPort = await freePort();
-      const child = spawn(process.execPath, [createRequire(import.meta.url).resolve("vite-node/cli"), "examples/host/node.ts"], {
+      const entry = config.hostId === "routing-joining" ? "examples/host/node.ts" : "src/tests/persistence/adapters/postgres/holdIngressGate.ts";
+      const child = spawn(process.execPath, [createRequire(import.meta.url).resolve("vite-node/cli"), entry], {
         windowsHide: true, stdio: ["ignore", "pipe", "ignore", "ipc"], env: { ...process.env, AHP_HOST_MODE: "distributed",
           AHP_HOST_ID: config.hostId, AHP_NAMESPACE_ID: namespaceId, AHP_DATABASE_URL: connectionString, AHP_DATABASE_SCHEMA: schema,
           AHP_MEMBERSHIP_DIR: directory, AHP_CREDENTIAL_FILE: credential, AHP_ROUTING_HOST: "127.0.0.1", AHP_ROUTING_ENDPOINT: config.endpoint,
           AHP_ROUTING_PORT: String(config.routingPort), AHP_PUBLIC_HOST: "127.0.0.1", AHP_PUBLIC_PORT: "0", AHP_CONTROL_HOST: "127.0.0.1",
-          AHP_CONTROL_PORT: String(controlPort), AHP_ADOPTION: "manual", AHP_LEASE_MS: "1500", AHP_EVENT_POLL_MS: "100" },
+          AHP_CONTROL_PORT: String(controlPort), AHP_ADOPTION: "manual", AHP_LEASE_MS: config.hostId === "routing-owner" ? "8000" : "1500", AHP_EVENT_POLL_MS: "100" },
       });
       const exited = once(child, "exit");
-      cleanup.push(async () => {
+      const stop = async () => {
         if (child.exitCode === null && child.signalCode === null) child.kill();
         await exited;
-      });
+      };
+      cleanup.push(stop);
       assert.ok(child.stdout);
       const ready = Promise.withResolvers<number>();
       createInterface({ input: child.stdout }).on("line", (line) => {
@@ -60,7 +67,7 @@ export async function assertDistributedRouting(connectionString: string, schema:
         const port = await Promise.race([ready.promise, exited.then(() => {
           throw new Error("Host exited before listening.");
         })]);
-        return { url: `ws://127.0.0.1:${String(port)}` };
+        return { url: `ws://127.0.0.1:${String(port)}`, stop, child };
       } finally {
         clearTimeout(timer);
       }
@@ -71,6 +78,10 @@ export async function assertDistributedRouting(connectionString: string, schema:
     assert.ok(ownerConfig && ingressConfig && joiningConfig);
     const owner = await start(ownerConfig);
     const ingress = await start(ingressConfig);
+    const events: { event?: string; name?: string; hostId?: string }[] = [];
+    ingress.child.on("message", (message: unknown) => {
+      if (message && typeof message === "object") events.push(message);
+    });
     const connect = async (url: string, subject: string): Promise<ExamplePeer> => {
       const peer = await ExamplePeer.connect(url, subject);
       try {
@@ -160,6 +171,127 @@ export async function assertDistributedRouting(connectionString: string, schema:
       await waitControl(joining.url);
       const list = await reconnected.call<{ items: { resource: string }[] }>("listSessions", { channel: "ahp-root://" });
       assert.ok(list.items.some((item) => item.resource === joinedSession));
+      await joining.stop();
+      await waitUntil(async () => (await sql.query("SELECT FROM host_members WHERE host_id=$1 AND lease_expires_at>clock_timestamp()", [joiningConfig.hostId])).rowCount === 0,
+        "joining host lease expired");
+    }
+    // T20: mixed-owner scopes are rejected; a same-owner selection reaches the owner.
+    {
+      const localSession = "ahp-session:/routing-local";
+      const local = await connect(ingress.url, "senior");
+      await local.call("createSession", { channel: localSession });
+      const manager = await connect(ingress.url, "pm");
+      const selection = (id: string) => ({ resource: { kind: "session", id }, include: true });
+      const submit = (requestKey: string, scope: ReturnType<typeof selection>[]) => ({ version: 1, kind: "code.review", requestKey, input: {}, scope });
+      await bothServing();
+      const mixed = await manager.request("x-ahp/work/submit", submit("routing-mixed", [selection(session), selection(localSession)]));
+      await bothServing();
+      const unavailable = await manager.request("x-ahp/work/submit", submit("routing-unavailable", [selection(session), selection("ahp-session:/routing-missing")]));
+      assert.deepEqual(mixed.error, { code: -32602, message: "Request rejected" });
+      assert.deepEqual(mixed.error, unavailable.error);
+      assert.equal((await sql.query("SELECT FROM work_items WHERE request_key IN ('routing-mixed','routing-unavailable')")).rowCount, 0);
+      await bothServing();
+      const accepted = await manager.call<{ workId: string }>("x-ahp/work/submit", submit("routing-same", [selection(session), selection(session)]));
+      assert.deepEqual((await sql.query<{ id: string; owner_host_id: string }>(
+        "SELECT w.id::text,s.owner_host_id FROM work_items w JOIN sessions s ON s.session_instance_id=w.session_instance_id WHERE w.request_key=$1", ["routing-same"])).rows,
+      [{ id: accepted.workId, owner_host_id: ownerConfig.hostId }]);
+    }
+    // T18: the owner lease lasts 8 seconds; a live unreachable member cannot yield a partial aggregate.
+    {
+      const reader = await connect(ingress.url, "observer");
+      const stored = async (owners: string[]) => (await sql.query<{ session_uri: string }>(
+        "SELECT session_uri FROM sessions WHERE owner_host_id=ANY($1::text[]) AND lifecycle_status <> 'retired' ORDER BY session_uri", [owners])).rows.map((row) => row.session_uri);
+      await bothServing();
+      const list = await reader.call<{ items: { resource: string }[] }>("listSessions", { channel: "ahp-root://" });
+      assert.deepEqual(list.items.map((item) => item.resource).sort(), await stored([ownerConfig.hostId, ingressConfig.hostId]));
+      await bothServing();
+      const root = await reader.call<{ snapshot: { state: { activeSessions: number } } }>("subscribe", { channel: "ahp-root://" });
+      assert.equal(root.snapshot.state.activeSessions, list.items.length);
+      reader.notify("unsubscribe", { channel: "ahp-root://" });
+      await reader.call("ping", { channel: "ahp-root://" });
+      await owner.stop();
+      const live = async () => (await sql.query("SELECT FROM host_members WHERE host_id=$1 AND lease_expires_at>clock_timestamp()", [ownerConfig.hostId])).rowCount === 1;
+      await waitControl(ingress.url);
+      assert.equal(await live(), true, "owner lease still live before list");
+      assert.deepEqual((await reader.request("listSessions", { channel: "ahp-root://" })).error, { code: -32603, message: "Routed request unavailable" });
+      await waitControl(ingress.url);
+      assert.equal(await live(), true, "owner lease still live before subscribe");
+      assert.deepEqual((await reader.request("subscribe", { channel: "ahp-root://" })).error, { code: -32603, message: "Routed request unavailable" });
+      await waitUntil(async () => !await live(), "owner lease expired");
+      const recovered = await connect(ingress.url, "observer");
+      await waitControl(ingress.url);
+      const remaining = await recovered.call<{ items: { resource: string }[] }>("listSessions", { channel: "ahp-root://" });
+      assert.deepEqual(remaining.items.map((item) => item.resource).sort(), await stored([ingressConfig.hostId]));
+      await waitControl(ingress.url);
+      const fresh = await recovered.call<{ snapshot: { state: { activeSessions: number } } }>("subscribe", { channel: "ahp-root://" });
+      assert.equal(fresh.snapshot.state.activeSessions, remaining.items.length);
+      await recovered.close();
+    }
+    let activeOwner: Awaited<ReturnType<typeof start>>;
+    // T22: a sticky subscription id is tied to its old link, not a replacement generation.
+    {
+      const first = await start(ownerConfig);
+      await waitControl(first.url);
+      await waitControl(ingress.url);
+      const oldGeneration = (await sql.query<{ generation: string }>(
+        "SELECT generation::text FROM host_members WHERE host_id=$1 AND lease_expires_at>clock_timestamp()", [ownerConfig.hostId])).rows[0]?.generation;
+      assert.ok(oldGeneration);
+      const peer = await connect(ingress.url, "senior");
+      const params = { version: 1, resource: { kind: "session", id: session } };
+      await waitControl(first.url);
+      await waitControl(ingress.url);
+      const old = await peer.call<{ subscriptionId: string }>("x-ahp/work/subscribe", params);
+      assert.ok(old.subscriptionId);
+      await first.stop();
+      await waitUntil(async () => (await sql.query("SELECT FROM host_members WHERE host_id=$1 AND lease_expires_at>clock_timestamp()", [ownerConfig.hostId])).rowCount === 0,
+        "old generation lease expired");
+      const successor = await start(ownerConfig);
+      activeOwner = successor;
+      await waitControl(successor.url);
+      await waitControl(ingress.url);
+      const generation = (await sql.query<{ generation: string }>(
+        "SELECT generation::text FROM host_members WHERE host_id=$1 AND lease_expires_at>clock_timestamp()", [ownerConfig.hostId])).rows[0]?.generation;
+      assert.ok(generation && generation !== oldGeneration);
+      const fresh = await peer.call<{ subscriptionId: string }>("x-ahp/work/subscribe", params);
+      assert.ok(fresh.subscriptionId && fresh.subscriptionId !== old.subscriptionId);
+      const trace = "trace:x-ahp/work/unsubscribe";
+      let from = events.length;
+      ingress.child.send(`hold ${trace}`);
+      await waitUntil(() => Promise.resolve(events.slice(from).some((event) => event.event === "armed" && event.name === trace)), "trace armed");
+      from = events.length;
+      await waitControl(successor.url);
+      await waitControl(ingress.url);
+      assert.equal(await peer.call("x-ahp/work/unsubscribe", { version: 1, subscriptionId: old.subscriptionId }), null);
+      ingress.child.send(`release ${trace}`);
+      await waitUntil(() => Promise.resolve(events.slice(from).some((event) => event.event === "released" && event.name === trace)), "trace released");
+      assert.equal(events.slice(from).filter((event) => event.event === "forward" && event.name === trace).length, 0);
+    }
+    // T21: the owner commits, but its reply is held before it reaches the link; loss is not retried.
+    {
+      const ownerEvents: { event?: string; name?: string }[] = [];
+      activeOwner.child.on("message", (message: unknown) => {
+        if (message && typeof message === "object") ownerEvents.push(message);
+      });
+      const gate = "reply:owner-work-submit";
+      activeOwner.child.send(`hold ${gate}`);
+      await waitUntil(() => Promise.resolve(ownerEvents.some((event) => event.event === "armed" && event.name === gate)), "owner reply gate armed");
+      const trace = "trace:x-ahp/work/submit";
+      const from = events.length;
+      ingress.child.send(`hold ${trace}`);
+      await waitUntil(() => Promise.resolve(events.slice(from).some((event) => event.event === "armed" && event.name === trace)), "submit trace armed");
+      const manager = await connect(ingress.url, "pm");
+      await waitControl(activeOwner.url);
+      await waitControl(ingress.url);
+      const pending = manager.request("x-ahp/work/submit", { version: 1, kind: "code.review", requestKey: "routing-unknown", input: {},
+        scope: [{ resource: { kind: "session", id: session }, include: true }] }, 10_000);
+      await waitUntil(() => Promise.resolve(ownerEvents.some((event) => event.event === "reached" && event.name === gate)), "owner reply held");
+      assert.equal((await sql.query("SELECT FROM work_items WHERE request_key=$1", ["routing-unknown"])).rowCount, 1);
+      await activeOwner.stop();
+      assert.deepEqual((await pending).error, { code: -32603, message: "Routed request outcome unknown" });
+      ingress.child.send(`release ${trace}`);
+      await waitUntil(() => Promise.resolve(events.slice(from).some((event) => event.event === "released" && event.name === trace)), "submit trace released");
+      assert.equal(events.slice(from).filter((event) => event.event === "forward" && event.name === trace).length, 1);
+      assert.equal((await sql.query("SELECT FROM work_items WHERE request_key=$1", ["routing-unknown"])).rowCount, 1);
     }
   } finally {
     try {
