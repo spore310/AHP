@@ -216,7 +216,9 @@ generations. The ingress retains a sorted snapshot behind an opaque, single-use
 cursor; changed results or membership, owner failure, expiry, replay or use on
 another connection reset the traversal with `Cursor expired`. Cursors expire after
 30 seconds, are limited to 128 per connection and are cleared on disconnect.
-Each owner enforces its 1,024-row complete-list budget; the merged snapshot is
+Each owner enforces its 1,024-visible-row complete-list budget after authorization;
+hidden catalogue rows do not consume it. Owner scans stop authorizing further rows
+after their five-second deadline; unsettled work retains an admission slot. The merged snapshot is
 limited to 4,096 rows. Exceeding a budget returns an explicit error, never a
 truncated list. If there are no eligible remote owners, the router delegates
 pagination unchanged to the local owner.

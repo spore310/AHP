@@ -116,6 +116,19 @@ describe("P10 recipient view projections", () => {
     for (let i = 0; i < 128; i++) await f.views.list(f.recipient, params);
     await expect(f.views.list(f.recipient, { ...params, cursor: first.value.nextCursor })).rejects.toMatchObject({ code: -32602, message: "Cursor expired" });
   });
+  it("DH04-03 ignores hidden catalogue rows when enforcing the visible-row budget", async () => {
+    const f = fixture();
+    f.add("visible", true);
+    f.add("hidden", false);
+    const basis = f.source.catalogue();
+    const visible = basis.rows[0];
+    const hidden = basis.rows[1];
+    if (visible === undefined || hidden === undefined) throw new Error("Missing fixture rows");
+    vi.spyOn(f.source, "catalogue").mockReturnValue({ ...basis, rows: [visible, ...Array.from({ length: 1024 }, () => hidden)] });
+    const page = await f.views.list(f.recipient, { channel: "ahp-root://" });
+    expect(page.value.items.map((item) => item.resource)).toEqual([visible.resource.id]);
+    expect(page.value.nextCursor).toBeUndefined();
+  });
   it("DH04-08 explicitly refuses a scan beyond its budget", async () => {
     const f = fixture();
     f.add("one", true);
@@ -130,10 +143,11 @@ describe("P10 recipient view projections", () => {
     vi.useFakeTimers();
     try {
       const gate = Promise.withResolvers<undefined>();
-      const f = fixture({ resolve: async ({ resource }) => {
+      const resolve = vi.fn(async ({ resource }: Parameters<ResourceViewOptions["resolve"]>[0]) => {
         await gate.promise;
         return { route: { origin: resource, targets: [resource] } };
-      } });
+      });
+      const f = fixture({ resolve });
       f.add("one", true);
       f.add("two", true);
       const pending = f.views.list(f.recipient, { channel: "ahp-root://", limit: 1 }).catch(() => undefined);
@@ -145,6 +159,7 @@ describe("P10 recipient view projections", () => {
         expect(f.views.stats().active).toBe(0);
       });
       expect(f.views.stats().cursors).toBe(0);
+      expect(resolve).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }

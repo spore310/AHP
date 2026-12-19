@@ -128,7 +128,8 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
     active += 1;
     let waiting = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const pending = Promise.resolve().then(() => work(() => waiting && live(recipient))).finally(() => {
+    const expires = performance.now() + remaining;
+    const pending = Promise.resolve().then(() => work(() => waiting && live(recipient) && performance.now() < expires)).finally(() => {
       active -= 1;
     });
     try {
@@ -142,17 +143,19 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
       clearTimeout(timer);
     }
   };
-  const catalogue = async (recipient: ResourceViewRecipient, basis: ResourceViewCatalogue): Promise<ResourceViewProof<readonly SessionSummary[]>> => {
-    if (basis.rows.length > 1024) throw new ResourceViewListError("budget");
+  const catalogue = async (recipient: ResourceViewRecipient, basis: ResourceViewCatalogue, pending: () => boolean): Promise<ResourceViewProof<readonly SessionSummary[]>> => {
     const fence = captureFence();
     const stamps: LocalDecisionStamp[] = [];
     const rows: SessionSummary[] = [];
     for (let start = 0; start < basis.rows.length; start += 128) {
       for (const row of basis.rows.slice(start, start + 128)) {
+        if (!pending()) return deny();
         const current = source.record(row.summary.resource);
         if (current === undefined || !sameResource(current.resource, row.resource)) return deny();
         const stamp = await authorize(recipient, row);
+        if (!pending()) return deny();
         if (stamp !== undefined) {
+          if (rows.length >= 1024) throw new ResourceViewListError("budget");
           stamps.push(stamp);
           rows.push(row.summary);
         }
@@ -171,7 +174,7 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
       for (let attempt = 0; attempt < 3 && pending(); attempt++) {
         const basis = source.catalogue();
         try {
-          const proof = await catalogue(recipient, basis);
+          const proof = await catalogue(recipient, basis, pending);
           return mapProof(recipient, proof, { resource: uri, state: { agents: [], activeSessions: proof.value.length }, fromSeq: basis.fromSeq });
         } catch (error) {
           if (!(error instanceof SupersededCatalogue)) throw error;
@@ -211,7 +214,7 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
       if (!proof.current()) return deny();
       return proof;
     }, deadline),
-    catalogue: (recipient: ResourceViewRecipient, basis = source.catalogue()) => run(recipient, () => catalogue(recipient, basis)),
+    catalogue: (recipient: ResourceViewRecipient, basis = source.catalogue()) => run(recipient, (pending) => catalogue(recipient, basis, pending)),
     list: (recipient: ResourceViewRecipient, params: unknown) => run(recipient, async (pending) => {
       const parsed = z.object({ channel: z.literal("ahp-root://"), limit: z.number().int().min(1).optional(), cursor: z.unknown().optional() }).parse(params);
       const invalidCursor = (): never => {
@@ -227,7 +230,7 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
         if (prior === undefined || prior.recipient !== recipient || prior.limit !== limit || !prior.proof.current()) return invalidCursor();
         cursors.delete(id.data);
       }
-      const proof = prior?.proof ?? await catalogue(recipient, source.catalogue());
+      const proof = prior?.proof ?? await catalogue(recipient, source.catalogue(), pending);
       if (!pending() || !proof.current()) return id === undefined ? deny() : invalidCursor();
       const offset = prior?.offset ?? 0;
       const end = Math.min(proof.value.length, offset + (limit ?? proof.value.length));
