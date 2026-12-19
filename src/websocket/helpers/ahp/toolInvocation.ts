@@ -359,12 +359,15 @@ export function createToolInvocationBroker(factory: SessionsFactory, peers: Read
           actionContext.signal.addEventListener("abort", cancel, { once: true });
           const message: JsonRpcMessage = { jsonrpc: JSONRPC_VERSION, method: TOOL_INVOCATION_METHOD,
             params: jsonRpcParamsSchema.parse(privateInvocation) };
-          enqueued = selected.peer.context.send(message, handle.current);
-          if (enqueued) onEnqueued();
-          if (!enqueued) {
-            // A boolean enqueue failure is not a remote termination guarantee.
-            handle.cancel();
-          }
+          selected.peer.context.send(message, handle.current, (outcome) => {
+            if (outcome === "delivered") {
+              enqueued = true;
+              onEnqueued();
+            } else {
+              handle.cancel();
+              reject(new Error("Unavailable"));
+            }
+          });
           if (actionContext.signal.aborted) cancel();
         }),
       });

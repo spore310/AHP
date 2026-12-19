@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { HostRoutingOptions } from "@host";
 import type { InitialAuthoritySource } from "@websocket/helpers/security";
-import { channel, reviewWorkerKey } from "../../../examples/advanced/host";
+import { channel, clientTool, demoProof, reviewWorkerKey, selector } from "../../../examples/advanced/host";
 import { createExamplePersistence } from "../../../examples/advanced/persistence";
 import { createExampleMembership, createExampleNode, ExamplePeer, sessionUri, sharePersistence } from "../../../examples/host/support";
 import { createCluster, eventually, onCleanup, type Cluster } from "./cluster";
@@ -332,6 +332,67 @@ describe("delivery races", () => {
       if (timer) clearTimeout(timer);
     }
   };
+
+  it.each(["control", "withdrawn"] as const)("DH02-08 held client invocation: %s", async (scenario) => {
+    const cluster = await phase("create cluster", createCluster(["review-a", "review-b"], {}, false));
+    const { gates, armed } = gatesFor();
+    const owner = await phase("start owner", cluster.start("review-a", { routing: routingFor(cluster, "review-a", { connect: gatedLinks(gates) }) }));
+    await phase("start remote", cluster.start("review-b"));
+    armed();
+    await phase("provision owner", owner.provision());
+    const beta = sessionUri("held-tool-remote");
+    const remote = await phase("connect remote", cluster.peer("review-b", "senior"));
+    await phase("create remote", remote.call("createSession", { channel: beta }));
+    const caller = await phase("connect caller", cluster.peer("review-a", "senior"));
+    const executor = await phase("connect executor", cluster.peer("review-a", "junior"));
+    owner.allowClientExecutor("junior", clientTool);
+    for (const peer of [caller, executor]) {
+      await phase("negotiate", peer.call("x-ahp/tools/capabilities", { version: 1 }));
+      await phase("subscribe", peer.call("subscribe", { channel }));
+    }
+    await phase("subscribe remote", executor.call("subscribe", { channel: beta }));
+    const assigned = await phase("assigned", executor.call<{ viewRevision: string }>("x-ahp/tools/assigned", { version: 1, channel }));
+    await phase("advertise", executor.call("x-ahp/tools/advertise", { version: 1, channel, viewRevision: assigned.viewRevision, contracts: [selector(clientTool)] }));
+    const hold = gates.hold("reply:x-ahp-host/sync");
+    caller.notify("dispatchAction", title(channel, "Hold invocation"));
+    await phase("sync held", hold.reached);
+    await phase("action held", eventually(() => owner.host.routingStats().held > 0 ? true : undefined, "tool action held"));
+    const receipt = await phase("dispatch", caller.call<{ status: string; callId: string; continuationId: string }>("x-ahp/tools/dispatch", { version: 1, channel, contract: selector(clientTool), input: {} }));
+    expect(receipt.status).toBe("challenge-required");
+    const resumed = caller.request("x-ahp/tools/resume", { version: 1, continuationId: receipt.continuationId, proofRef: demoProof });
+    await phase("invocation held", eventually(() => owner.host.routingStats().held > 1 ? true : undefined, "invocation held"));
+    const invocations = () => executor.frames.filter((frame) => frame.method === "x-ahp/tools/invoke");
+    expect(invocations()).toHaveLength(0);
+    if (scenario === "withdrawn") {
+      executor.notify("unsubscribe", { channel });
+      await phase("unsubscribe processed", executor.call("ping", { channel: "ahp-root://" }));
+    }
+    hold.release();
+    await phase("gate settled", eventually(() => owner.host.routingStats().held === 0 ? true : undefined, "invocation gate settled"));
+    if (scenario === "control") {
+      const reply = await phase("resume accepted", resumed);
+      expect(reply.result).toMatchObject({ status: "accepted" });
+      await phase("invocation delivered", eventually(() => invocations().length === 1 ? true : undefined, "invocation delivered"));
+      const params = invocations()[0]?.params;
+      if (!params) throw new Error("Missing invocation parameters");
+      const { input: _input, ...correlation } = params;
+      expect(_input).toEqual({});
+      executor.notify("x-ahp/tools/complete", { ...correlation, output: { value: "done" } });
+      const completed = await phase("completed", eventually(async () => {
+        const status = await caller.call<{ status: string; output?: unknown }>("x-ahp/tools/status", { version: 1, callId: receipt.callId });
+        return status.status === "completed" ? status : undefined;
+      }, "tool completed"));
+      expect(completed.output).toEqual({ value: "done" });
+      expect(invocations()).toHaveLength(1);
+    } else {
+      const reply = await phase("resume denied", resumed);
+      expect(reply.result).toMatchObject({ status: "denied" });
+      expect(await phase("status after refusal", caller.call("x-ahp/tools/status", { version: 1, callId: receipt.callId }))).toEqual({ version: 1, status: "unavailable" });
+      expect(invocations()).toHaveLength(0);
+    }
+    await phase("capacity released", eventually(() => owner.host.toolExecutionStats().active === 0 ? true : undefined, "tool capacity released"));
+    expect(owner.host.toolExecutionStats()).toEqual({ active: 0, draining: 0, retainedOutputBytes: 0 });
+  }, 15_000);
 
   it.each(["control", "withdrawn"] as const)("DH02-07 held root row: %s", async (scenario) => {
     const cluster = await phase("create cluster", createCluster(["review-a", "review-b"], {}, false));
