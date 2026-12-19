@@ -1,10 +1,17 @@
 import { createServer } from "node:net";
 import WebSocket from "ws";
-import { generateHostCredential, type HostCredential, type HostRoutingOptions, type HostTopologyMode, type NamespacePolicy } from "@host";
+import { generateHostCredential, type HostCredential, type HostLinkFactory, type HostRoutingOptions, type HostTopologyMode, type NamespacePolicy } from "@host";
 import { parseUnknownJson } from "@jsonrpc";
 import type { DurableStorage, PersistenceProvider } from "@persistence";
 import { mockProvider } from "@sessions/mock";
 import { createReviewHost } from "../advanced/host";
+
+// An optional process-local transport hook for independently launched test fixtures.
+let routingConnect: HostLinkFactory | undefined;
+export const setExampleRoutingConnect = (connect: HostLinkFactory): void => {
+  routingConnect = connect;
+};
+export const exampleRoutingConnect = (): HostLinkFactory | undefined => routingConnect;
 
 /** Synthetic example credentials. A deployment supplies each host's secret from its own secret provider. */
 export interface ExampleMembership {

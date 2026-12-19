@@ -16,6 +16,7 @@ import { testWorkSettlement } from "./p1Work";
 import { checkDeadline } from "./p3Work";
 import { createExampleGrantAuthority } from "../../../../../examples/host/application-authority";
 import { assertPublicAuthority } from "./publicAuthority";
+import { assertRemoteDelivery } from "./remoteDelivery";
 
 const migrations = ["0001_session_tool_baseline", "0002_agent_work", "0003_durable_session_resources", "0004_work_policy_scheduling", "0005_host_coordination"];
 const namespaceId = "ahp-namespace:conformance/sql";
@@ -57,6 +58,7 @@ export async function testHostCoordination(input: string): Promise<void> {
   const storageFor = (schema: string): DurableStorage => createPostgresDurableStorage({ connectionString: base.href, schema, maxConnections: 3, eventPollMs: 50 });
   try {
     await assertPublicAuthority(base.href, await createSchema(), namespaceId);
+    await assertRemoteDelivery(base.href, await createSchema(), namespaceId);
     // Application-owned grants and registrations live beyond any one sender database connection.
     {
       const schema = await createSchema();

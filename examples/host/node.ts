@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { namespaceSchemaName, type HostCredential, type HostTopologyMode, type NamespacePolicy } from "@host";
 import type { PersistenceProvider } from "@persistence";
 import { createExamplePersistence } from "../advanced/persistence";
-import { createExampleNode } from "./support";
+import { createExampleNode, exampleRoutingConnect } from "./support";
 import { Pool } from "pg";
 import { parseUnknownJson } from "@jsonrpc";
 import { createExampleGrantAuthority } from "./application-authority";
@@ -85,6 +85,7 @@ const membership = membershipDirectory === undefined
       credentials: new Map([[hostId, credentialSource()]]),
     };
 const routingPort = integer("AHP_ROUTING_PORT");
+const connect = exampleRoutingConnect();
 const schema = env("AHP_DATABASE_SCHEMA") ?? namespaceSchemaName(namespaceId);
 if (!/^[a-z_][a-z0-9_]{0,62}$/u.test(schema)) throw new Error("Invalid namespace schema.");
 const authorityPool = mode === "distributed" && databaseUrl
@@ -105,6 +106,7 @@ const node = createExampleNode({
   ...(routingPort === undefined
     ? {}
     : { routing: { host: env("AHP_ROUTING_HOST") ?? "127.0.0.1", port: routingPort, endpoint: required("AHP_ROUTING_ENDPOINT"),
+        ...(connect === undefined ? {} : { connect }),
         ...(integer("AHP_ROUTE_TIMEOUT_MS") === undefined ? {} : { requestTimeoutMs: integer("AHP_ROUTE_TIMEOUT_MS") }) } }),
   ...(integer("AHP_LEASE_MS") === undefined ? {} : { leaseMs: integer("AHP_LEASE_MS") }),
   ...(integer("AHP_STANDBY_RETRY_MS") === undefined ? {} : { standbyRetryMs: integer("AHP_STANDBY_RETRY_MS") }),
