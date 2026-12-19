@@ -187,7 +187,7 @@ export async function assertPublicAuthority(connectionString: string, schema: st
       const eventsBefore = (await sql.query("SELECT FROM host_events")).rowCount;
       await original.stop();
       await waitFor(async () => (await memberC()).length === 0, "Old sender lease expired.");
-      await start(third, secretC);
+      const successor = await start(third, secretC);
       await waitFor(async () => (await memberC()).length === 1, "Successor sender joined.");
       const newMember = (await memberC())[0];
       assert.ok(newMember && newMember.generation !== oldMember.generation);
@@ -204,6 +204,9 @@ export async function assertPublicAuthority(connectionString: string, schema: st
         [{ owner_host_id: first.hostId }]);
       current.socket.close();
       retained.socket.terminate();
+      // Leave the two-host topology the remaining scenarios expect.
+      await successor.stop();
+      await waitFor(async () => (await memberC()).length === 0, "Successor sender lease expired.");
     }
     // Stop the already admitted title write on its session row. Observe each edge of the DB lock queue.
     await writable.call("subscribe", { channel: session });
@@ -263,8 +266,9 @@ export async function assertPublicAuthority(connectionString: string, schema: st
     const worker = await waitControl(b.url);
     const registration = await worker.call<{ agentId: string }>("x-ahp/agents/register", { version: 1, agentKey: "review-worker-v1" });
     assert.equal((await sql.query("SELECT FROM agent_registrations WHERE id=$1", [registration.agentId])).rowCount, 1);
-    await expectWithdrawn(b.url);
+    // A routed call needs the owner to have installed the withdrawn source as well as the ingress host.
     await waitControl(a.url);
+    await expectWithdrawn(b.url);
     const transfer = await fetch(a.control + "/transfer?session=" + encodeURIComponent(session) + "&to=reader-b", { method: "POST" });
     assert.ok(transfer.ok);
     assert.deepEqual(await stored(), [{ session_uri: session, owner_host_id: second.hostId }]);

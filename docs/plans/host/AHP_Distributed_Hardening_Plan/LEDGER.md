@@ -35,6 +35,7 @@
 | F11 | VERIFY BOUNDS | P06/P08 | Aggregate queue/resource budget |
 | F12 | REQUIRED NEW PROOF | P05/P08/P09 | Elastic encrypted deployment profile |
 | F13 | CORRECTED | P00/P08/P10 | [Tracked guide applied through 0005](evidence/P00_INSPECTION.md) |
+| F14 | OPEN, observed on real PostgreSQL processes | P03 | A relay connection the owner refuses during caller setup (before any request is dispatched) surfaces at the ingress as `Routed request outcome unknown` because the request frame was already sent. Decide whether a pre-attach refusal can be reported as retryable unavailability. [Capture](handoffs/P02.md) |
 
 ## Execution evidence index
 
