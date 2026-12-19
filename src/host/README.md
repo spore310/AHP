@@ -256,6 +256,11 @@ proof until the entry expires.
 Every sequenced action from another owner waits for the local confirmation, so
 each one costs one such request and answer on the link.
 
+A routed subscribe reply is not rechecked with the owner: a reply sent before
+the caller's access was removed can still arrive once. When the owner processes
+the removal, it closes the relayed connection and the ingress resets the caller,
+so no later output arrives.
+
 A confirmation waits behind that owner's in-flight relayed request on the
 same link and behind its ordered writes, so one slow request on an owner can
 delay, and after the timeout disconnect, callers that also receive from other
