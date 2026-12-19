@@ -10,6 +10,7 @@ import { createGates, gatedLinks, instrumentStorage } from "./instrument";
 // Keep the real view service and pause only the observer's refresh snapshot when a test arms it.
 const refreshBarrier = vi.hoisted(() => ({ wait: undefined as (() => Promise<void>) | undefined, after: undefined as (() => Promise<void>) | undefined, subject: "observer" }));
 const workReceipts = vi.hoisted(() => ({ target: "", releases: 0 }));
+const staleCatalogue = vi.hoisted(() => ({ enabled: false, attempts: 0 }));
 vi.mock("@work/helpers/views", async (importOriginal) => {
   const original = await importOriginal<typeof import("@work/helpers/views")>();
   return { ...original, createWorkViews: (...args: Parameters<typeof original.createWorkViews>) => {
@@ -27,7 +28,13 @@ vi.mock("@work/helpers/views", async (importOriginal) => {
 vi.mock("@sessions/views", async (importOriginal) => {
   const original = await importOriginal<typeof import("@sessions/views")>();
   return { ...original, createResourceViews: (...args: Parameters<typeof original.createResourceViews>) => {
-    const views = original.createResourceViews(...args);
+    const source = args[1];
+    const views = original.createResourceViews(args[0], { ...source, catalogue: () => {
+      const basis = source.catalogue();
+      if (!staleCatalogue.enabled) return basis;
+      staleCatalogue.attempts++;
+      return { ...basis, current: () => false };
+    } });
     return { ...views, snapshot: (...input: Parameters<typeof views.snapshot>) => {
       const wait = input[0].actor.actor.principal.subject === refreshBarrier.subject ? refreshBarrier.wait : undefined;
       const result = wait === undefined ? views.snapshot(...input) : wait().then(() => views.snapshot(...input));
@@ -388,8 +395,60 @@ describe("delivery races", () => {
     refresh?.release();
   }, 15_000);
 
+  it.each(["control", "withdrawn"] as const)("DH02-07 held root count: %s", async (scenario) => {
+    const cluster = await phase("create cluster", createCluster(["review-a", "review-b"], {}, false));
+    const { gates, armed } = gatesFor();
+    const owner = await phase("start owner", cluster.start("review-a", { routing: routingFor(cluster, "review-a", { connect: gatedLinks(gates) }) }));
+    await phase("start remote", cluster.start("review-b"));
+    armed();
+    await phase("provision owner", owner.provision());
+    const beta = sessionUri("count-remote");
+    const added = sessionUri("count-added");
+    const writer = await cluster.peer("review-a", "senior");
+    const remote = await cluster.peer("review-b", "senior");
+    await remote.call("createSession", { channel: beta });
+    await writer.call("subscribe", { channel });
+    const watcher = await cluster.peer("review-a", "observer");
+    await watcher.call("subscribe", { channel: "ahp-root://" });
+    await watcher.call("subscribe", { channel });
+    await watcher.call("subscribe", { channel: beta });
+    const start = watcher.frames.length;
+    const counts = () => watcher.frames.slice(start).filter((frame) => frame.method === "action" && frame.params?.channel === "ahp-root://" && (frame.params.action as { type?: string } | undefined)?.type === "root/activeSessionsChanged");
+    const hold = gates.hold("forward:x-ahp-host/sync");
+    writer.notify("dispatchAction", title(channel, "Hold count"));
+    await phase("sync held", hold.reached);
+    await phase("action held", eventually(() => owner.host.routingStats().held > 0 ? true : undefined, "action held"));
+    await phase("create added", writer.call("createSession", { channel: added }));
+    await phase("count held", eventually(() => owner.host.routingStats().held > 1 ? true : undefined, "count held"));
+    expect(counts()).toHaveLength(0);
+    let refresh: ReturnType<typeof gates.hold> | undefined;
+    if (scenario === "withdrawn") {
+      refresh = gates.hold("observer-count-refresh");
+      refreshBarrier.wait = () => gates.pass("observer-count-refresh");
+      onCleanup(() => {
+        refreshBarrier.wait = undefined;
+        return Promise.resolve();
+      });
+      expect(owner.registry.removeBinding({ bindingId: "demo-observer", scope: owner.origin(), revision: 1 })).toBe(true);
+      await phase("refresh held", refresh.reached);
+    }
+    hold.release();
+    await phase("gate settled", eventually(() => owner.host.routingStats().held === 0 ? true : undefined, "count gate settled"));
+    if (scenario === "control") {
+      await phase("count delivered", eventually(() => counts().length ? true : undefined, "count delivered"));
+      expect(counts()).toHaveLength(1);
+      expect(counts()[0]?.params?.action).toEqual({ type: "root/activeSessionsChanged", activeSessions: 3 });
+    } else {
+      await phase("delivery observation", new Promise((resolve) => setTimeout(resolve, 200)));
+      expect(counts()).toHaveLength(0);
+    }
+    expect(watcher.closed).toBe(false);
+    refreshBarrier.wait = undefined;
+    refresh?.release();
+  }, 15_000);
+
   // Tracked as finding F15 in the hardening plan ledger.
-  it.skip("F15 keeps a root watcher connected when another caller creates a session", async () => {
+  it("F15 keeps a root watcher connected when another caller creates a session", async () => {
     const cluster = await phase("create cluster", createCluster(["review-a", "review-b"], {}, false));
     await phase("start owner", cluster.start("review-a"));
     await phase("start remote", cluster.start("review-b"));
@@ -408,6 +467,27 @@ describe("delivery races", () => {
     await phase("row delivered", eventually(() => watcher.frames.some((frame) => frame.method === "root/sessionAdded" && JSON.stringify(frame.params).includes(added)) ? true : undefined, "row delivered"));
     await phase("refresh settles", new Promise((resolve) => setTimeout(resolve, 200)));
     expect(watcher.closed).toBe(false);
+    await writer.call("subscribe", { channel: alpha });
+    writer.notify("dispatchAction", title(alpha, "After creation"));
+    await phase("later action delivered", sawTitle(watcher, alpha, "After creation"));
+    expect(watcher.closed).toBe(false);
+  }, 15_000);
+
+  it("F15 closes after bounded retries when the catalogue never settles", async () => {
+    const cluster = await createCluster(["review-a"], {}, false);
+    const owner = await cluster.start("review-a");
+    await owner.provision();
+    const watcher = await cluster.peer("review-a", "observer");
+    await watcher.call("subscribe", { channel: "ahp-root://" });
+    onCleanup(() => {
+      staleCatalogue.enabled = false;
+      return Promise.resolve();
+    });
+    staleCatalogue.attempts = 0;
+    staleCatalogue.enabled = true;
+    expect(owner.registry.removeBinding({ bindingId: "demo-pm", scope: owner.origin(), revision: 1 })).toBe(true);
+    await eventually(() => watcher.closed ? true : undefined, "unstable catalogue closes watcher");
+    expect(staleCatalogue.attempts).toBe(3);
   }, 15_000);
 
   it("DH02-09 advances after refusing an old subscription generation", async () => {

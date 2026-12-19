@@ -17,6 +17,9 @@ const deny = (): never => {
   throw new Error("Protected view unavailable");
 };
 export class ResourceViewDenied extends Error {}
+class SupersededCatalogue extends Error {
+  constructor() { super("Protected view unavailable"); }
+}
 const limits = { maxBytes: 2 * 1024 * 1024, maxDepth: 64, maxKeys: 131072 };
 const capture = <T>(value: T): T => captureValue(value, limits).value as T;
 const clientView = (client: SessionActiveClient): SessionActiveClient => ({ clientId: client.clientId,
@@ -147,14 +150,24 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
       }
     }
     const proof = makeProof(recipient, rows, stamps, fence, basis.current.bind(basis), basis.rows.map((row) => row.resource));
-    if (!proof.current()) return deny();
+    if (!proof.current()) {
+      if ((!basis.current() || !fence()) && live(recipient) && exact(recipient.current()) && exact(recipient.fence())) throw new SupersededCatalogue();
+      return deny();
+    }
     return proof;
   };
-  const snapshot = (recipient: ResourceViewRecipient, uri: string): Promise<ResourceViewProof<Snapshot>> => run(recipient, async () => {
+  const snapshot = (recipient: ResourceViewRecipient, uri: string): Promise<ResourceViewProof<Snapshot>> => run(recipient, async (pending) => {
     if (uri === "ahp-root://") {
-      const basis = source.catalogue();
-      const proof = await catalogue(recipient, basis);
-      return mapProof(recipient, proof, { resource: uri, state: { agents: [], activeSessions: proof.value.length }, fromSeq: basis.fromSeq });
+      for (let attempt = 0; attempt < 3 && pending(); attempt++) {
+        const basis = source.catalogue();
+        try {
+          const proof = await catalogue(recipient, basis);
+          return mapProof(recipient, proof, { resource: uri, state: { agents: [], activeSessions: proof.value.length }, fromSeq: basis.fromSeq });
+        } catch (error) {
+          if (!(error instanceof SupersededCatalogue)) throw error;
+        }
+      }
+      return deny();
     }
     const record = source.record(uri);
     if (record === undefined) return deny();

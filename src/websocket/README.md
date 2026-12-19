@@ -413,7 +413,9 @@ Pending and active delivery share 256-record/2-MiB per-peer bounds; at most 128
 native views are admitted per peer. Queued intents reauthorize at delivery, then
 check aggregate proof freshness and the exact subscription generation/sequence at
 the final transport guard. Unsubscribe invalidates in-flight delivery/refresh and
-releases retained channel state. Revoked views close.
+releases retained channel state. Revoked views close. Root snapshots retry a
+superseded catalogue or registry basis at most three times within the existing
+five-second deadline; a still-unstable basis closes the view.
 Failed replacement snapshots also close the existing view, including a final
 reply veto: events suppressed while replacement was pending cannot leave an old
 subscription silently out of sync. Root membership comparisons
