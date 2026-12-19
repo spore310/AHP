@@ -1,6 +1,6 @@
 # Execution ledger
 
-**P01 verified. P02 partial (DH02-01, 02, 03, 04, 09, 10 pass). P03 awaits a decision on the open P02 rows.** DH00-03 remains open by explicit user decision.
+**P01 verified. P02 partial (DH02-01, 02, 03, 04, 09, 10 pass). P03 is next by explicit user decision; the open P02 rows are carried into P04, P06 and P07.** DH00-03 remains open by explicit user decision.
 
 ## Packet progress
 
@@ -8,7 +8,7 @@
 | --- | --- | --- | --- | --- | --- |
 | [P00](packets/P00_Baseline_Reconciliation.md) | BLOCKED on DH00-03 | BASE-ENV | [P00 evidence](evidence/P00_INSPECTION.md) | Historical source hash mismatch | P01 exception granted |
 | [P01](packets/P01_Authority_Freshness.md) | VERIFIED | e54f308245dd | [P01 handoff](handoffs/P01.md) | None | Start P02 (record D05 first) |
-| [P02](packets/P02_Buffered_Delivery.md) | PARTIAL | 36a10c6d1ad2 | [P02 handoff](handoffs/P02.md) | Open parts of DH02-05, 06, 07, 08 | Decide whether P03 may start; otherwise close the open parts |
+| [P02](packets/P02_Buffered_Delivery.md) | PARTIAL | 36a10c6d1ad2 | [P02 handoff](handoffs/P02.md) | Open parts of DH02-05, 06, 07, 08 | P03 exception granted; close the open parts in P04, P06, P07 |
 | [P03](packets/P03_Routing_Subscriptions.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P04](packets/P04_Authorized_Pagination.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P05](packets/P05_Horizontal_Scaling.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
