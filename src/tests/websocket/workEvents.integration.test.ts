@@ -140,6 +140,48 @@ it("withdraws the work grant at the actual socket send and emits only a known-su
   } finally { await f.close(); }
 });
 
+it.each(["current", "stale"] as const)("delivers a reset the transport held past the subscription's teardown only while the connection is %s", async (security) => {
+  const f = await watch();
+  try {
+    const ctx = taps.context;
+    assert.ok(ctx);
+    const original = ctx.send.bind(ctx);
+    let cut = false;
+    let release: (() => boolean) | undefined;
+    vi.spyOn(ctx, "send").mockImplementation((message, guard, settled) => {
+      if (!cut && "method" in message && message.method === "x-ahp/work/changed") {
+        cut = true;
+        f.demo.registry.invalidateExternal("work-view-withdrawn");
+      }
+      if ("method" in message && message.method === "x-ahp/work/reset" && release === undefined) {
+        // Stands in for the host order gate: accepted now, guard checked again when it is released.
+        if (guard?.() === false) return false;
+        release = () => original(message, guard, settled);
+        return true;
+      }
+      return original(message, guard, settled);
+    });
+    await f.submit();
+    await vi.waitFor(() => {
+      expect(release).toBeDefined();
+    });
+    await wait(20);
+    expect(f.peer.frames.frames.some(methodFrame("x-ahp/work/reset"))).toBe(false);
+    if (security === "stale") vi.spyOn(ctx, "isSecurityCurrent").mockReturnValue(false);
+    expect(release?.()).toBe(security === "current");
+    if (security === "current") {
+      expect(await f.peer.frames.waitFor(methodFrame("x-ahp/work/reset"))).toEqual({ jsonrpc: "2.0", method: "x-ahp/work/reset",
+        params: { version: 1, subscriptionId: f.page.subscriptionId, streamEpoch: f.page.streamEpoch } });
+    } else {
+      await wait(50);
+      expect(f.peer.frames.frames.some(methodFrame("x-ahp/work/reset"))).toBe(false);
+    }
+  } finally {
+    vi.restoreAllMocks();
+    await f.close();
+  }
+});
+
 it("closes a stalled peer when native actions and work hints together exceed the shared entry budget", async () => {
   const f = await watch();
   const resume = Promise.withResolvers<undefined>();

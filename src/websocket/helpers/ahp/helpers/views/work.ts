@@ -66,12 +66,19 @@ export function createWorkViewHandlers(binding: ProtectedWorkBinding, factory: S
     s.phase = "resetting";
     delivery.removeWork(s.peer, s.id);
     delivery.enqueueWork(s.peer, s.id, 256, () => {
+      // The reset tears its own subscription down as soon as it is accepted. A transport that holds it and
+      // checks the guard again must still find it deliverable while the connection itself is current.
+      let accepted = false;
       try {
-        if (active(s) && !s.peer.context.send({
-          jsonrpc: "2.0", method: "x-ahp/work/reset",
-          params: { version: 1, subscriptionId: s.id, streamEpoch: s.epoch },
-        },
-        () => s.peer.context.isSecurityCurrent?.() === true && active(s))) fail(s.peer);
+        if (active(s)) {
+          accepted = s.peer.context.send({
+            jsonrpc: "2.0", method: "x-ahp/work/reset",
+            params: { version: 1, subscriptionId: s.id, streamEpoch: s.epoch },
+          },
+          () => s.peer.context.isSecurityCurrent?.() === true
+            && (accepted ? ready(s.peer) && s.peer.context.isOpen?.() === true : active(s)));
+          if (!accepted) fail(s.peer);
+        }
       } finally {
         remove(s);
       }
