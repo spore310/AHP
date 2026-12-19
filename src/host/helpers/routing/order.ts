@@ -99,16 +99,19 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
           if (queues.get(source) !== queue) continue;
           const head = queue[0];
           if (head === undefined) continue;
-          if (head.seq === undefined) {
-            if (!head.releasing) {
-              take(source, queue);
-              progress = true;
-            }
-          } else if (lowest === undefined || head.seq < lowest.item.seq) {
-            lowest = { source, queue, item: head as Item & { seq: number } };
+          if (head.seq === undefined && !head.releasing) {
+            take(source, queue);
+            progress = true;
+            continue;
+          }
+          // Behind an unsequenced head that is still being released, this source's next sequenced item
+          // still bounds what other sources may send.
+          const bound = head.seq === undefined ? queue.find((item) => item.seq !== undefined) : head;
+          if (bound?.seq !== undefined && (lowest === undefined || bound.seq < lowest.item.seq)) {
+            lowest = { source, queue, item: bound as Item & { seq: number } };
           }
         }
-        if (!progress && lowest?.item.ready === true && !lowest.item.releasing) {
+        if (!progress && lowest !== undefined && lowest.item === lowest.queue[0] && lowest.item.ready && !lowest.item.releasing) {
           take(lowest.source, lowest.queue);
           progress = true;
         }

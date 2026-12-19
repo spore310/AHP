@@ -50,6 +50,29 @@ describe("order gate", () => {
     expect(stalled).not.toHaveBeenCalled();
   });
 
+  it("keeps other sources behind a sequenced item that waits behind an unsequenced async release", async () => {
+    const decision = Promise.withResolvers<boolean>();
+    const sent: (number | string)[] = [];
+    const gate = createOrderGate({ timeoutMs: 1_000, onStalled: vi.fn() });
+    gate.push("a", undefined, () => decision.promise.then((admitted) => {
+      sent.push("row");
+      return admitted;
+    }), []);
+    gate.push("a", 11, () => {
+      sent.push(11);
+    }, []);
+    gate.push("b", 12, () => {
+      sent.push(12);
+    }, []);
+    await settle();
+    // Source a still holds 11 behind its pending row, so 12 from source b may not go first.
+    expect(sent).toEqual([]);
+    decision.resolve(true);
+    await settle();
+    expect(sent).toEqual(["row", 11, 12]);
+    expect(gate.size()).toBe(0);
+  });
+
   it("holds an async release at its source head until delivery completes", async () => {
     const decision = Promise.withResolvers<boolean>();
     const sent: number[] = [];
