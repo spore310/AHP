@@ -1,6 +1,6 @@
 # Acceptance ledger
 
-**P01 verified; P02 next.** The user authorized P01 with DH00-03 open. T08 passed on product candidate `e54f308245dd4f8e3315c178abd4078c3353a881ab1df63008535ff32ce9036e`. Only rows with candidate-specific evidence may pass.
+**P01 verified; P02 in progress (U1 local guard).** The user authorized P01 with DH00-03 open. T08 passed on product candidate `e54f308245dd4f8e3315c178abd4078c3353a881ab1df63008535ff32ce9036e`. Only rows with candidate-specific evidence may pass.
 
 Use status `NOT RUN` / `IN PROGRESS` / `PASS` / `FAIL` / `BLOCKED` / `STALE` / `DEFERRED`. PASS requires exact evidence for the final candidate. Required deferred/blocked rows prevent a complete VERIFIED result. Record evidence IDs in this table and detail them in the packet handoff; do not replace expected proof with a test-count assertion.
 
@@ -44,15 +44,15 @@ Historical multi-host criteria use H/PF identifiers. This plan uses DH identifie
 
 | ID | Required outcome | Required proof | Tests | Status | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| DH02-01 | The queued local-resource revocation counterexample no longer discloses payload. | Hold ordering, enqueue, remove resource binding, pause refresh, release; initial connection authority stays valid; no frame. | T10 | NOT RUN | — |
-| DH02-02 | Old queued events cannot cross subscription generations. | Unsubscribe then resubscribe same URI; old event absent and new valid event delivered. | T11 | NOT RUN | — |
-| DH02-03 | Valid queued output arrives exactly once with correct cursors. | Positive control catches disposed-proof/advanced-fromSeq false rejection; subsequent replay reconciles correctly. | T12 | NOT RUN | — |
+| DH02-01 | The queued local-resource revocation counterexample no longer discloses payload. | Hold ordering, enqueue, remove resource binding, pause refresh, release; initial connection authority stays valid; no frame. | T10 | PASS | LOCAL-GUARD: races.integration DH02-01 holds observer refresh, revokes only the binding; watcher stays open; no frame. Sabotage (guard replay removed) received `Revoked while held` serverSeq 9. Candidate b14b14a35a4b. [U1](handoffs/P02.md) |
+| DH02-02 | Old queued events cannot cross subscription generations. | Unsubscribe then resubscribe same URI; old event absent and new valid event delivered. | T11 | PASS | LOCAL-GEN: races.integration DH02-02 RED received `Old generation` serverSeq 9 after resubscribe; GREEN after guard replay. Candidate b14b14a35a4b. [U1](handoffs/P02.md) |
+| DH02-03 | Valid queued output arrives exactly once with correct cursors. | Positive control catches disposed-proof/advanced-fromSeq false rejection; subsequent replay reconciles correctly. | T12 | IN PROGRESS | Local delayed valid event delivered once above the watermark. Replay reconciliation and remote path unproven. [U1](handoffs/P02.md) |
 | DH02-04 | Remote buffered output receives a fresh owner disclosure decision after buffering, with final ingress identity checks. | Independent processes: revoke before the fresh owner decision and deny; in the complementary order, only an already-admitted bounded delivery may finish. | T13, T55 | NOT RUN | — |
 | DH02-05 | Replies and initial snapshots retain disclosure-admission guards and final local identity checks. | Delay before applicable disclosure admission, revoke/change incarnation, then assert no protected reply or stale subscription success. | T14 | NOT RUN | — |
 | DH02-06 | Work and tool output obey the same defined disclosure-admission and lifetime rules. | Withdraw before local enqueue or fresh remote owner decision; no leak; valid execution accounting remains intact. | T15 | NOT RUN | — |
 | DH02-07 | Root counts, rows and cursors obey the defined current-authority admission boundary. | Revoke before local enqueue or fresh remote owner disclosure decision; no unauthorized aggregate/cursor escapes. | T28 | NOT RUN | — |
-| DH02-08 | Pending delivery releases resources exactly once on every terminal path. | Counters/proof disposal callbacks verified for delivery, denial, timeout, abort, close and stop. | T16 | NOT RUN | — |
-| DH02-09 | Ordering remains native and source-consistent after refusal/cancellation. | No renumbering, descending output, stuck gate or skipped unrelated authorized message. | T12, T16, T39 | NOT RUN | — |
+| DH02-08 | Pending delivery releases resources exactly once on every terminal path. | Counters/proof disposal callbacks verified for delivery, denial, timeout, abort, close and stop. | T16 | IN PROGRESS | Order-gate close/stall now clears confirmation timers (RED: one timer left). Other terminal paths unproven. [U1](handoffs/P02.md) |
+| DH02-09 | Ordering remains native and source-consistent after refusal/cancellation. | No renumbering, descending output, stuck gate or skipped unrelated authorized message. | T12, T16, T39 | IN PROGRESS | Gate test: refused held event, later event unrenumbered, gate idle. Router-level refusal not socket-proven. [U1](handoffs/P02.md) |
 | DH02-10 | Single-host/immediate delivery and public SDK behavior remain compatible. | Existing client tests plus new delayed positive/negative cases pass through real sockets. | T12, T14 | NOT RUN | — |
 
 ## DH03

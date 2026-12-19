@@ -106,7 +106,10 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
       const envelope = params as unknown as ActionEnvelope;
       if (envelope.rejectionReason !== undefined) return unavailable();
       if (envelope.serverSeq <= (state.fromSeq.get(intent.channel) ?? -1)) return;
-      const eventCurrent = (): boolean => owned() && envelope.serverSeq > (state.fromSeq.get(intent.channel) ?? -1);
+      // A routed send may check the same guard again after it accepted the event for ordering.
+      // The cursor has already advanced in that case; subscription and authority still must hold.
+      let accepted = false;
+      const eventCurrent = (): boolean => owned() && (accepted || envelope.serverSeq > (state.fromSeq.get(intent.channel) ?? -1));
       if (intent.channel === root) {
         if (envelope.action.type !== ACTION_TYPE_ROOT_ACTIVE_SESSIONS_CHANGED || intent.catalogue === undefined) return unavailable();
         const proof = await views.catalogue(state.recipient, intent.catalogue);
@@ -119,6 +122,7 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
         if (!send(peer, state, { ...message, params: { channel: envelope.channel, action, serverSeq: envelope.serverSeq, origin: envelope.origin } }, proof, eventCurrent)) return;
         state.proofs.set(intent.channel, proof);
       }
+      accepted = true;
       state.fromSeq.set(intent.channel, envelope.serverSeq);
       return;
     }

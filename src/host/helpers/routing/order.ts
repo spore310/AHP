@@ -20,6 +20,11 @@ interface Item { readonly seq: number | undefined; readonly deliver: () => unkno
 
 export const createOrderGate = (options: { readonly timeoutMs: number; readonly maxHeld?: number; onStalled(): void }): OrderGate => {
   const queues = new Map<string, Item[]>();
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  const clearTimers = (): void => {
+    for (const timer of timers) clearTimeout(timer);
+    timers.clear();
+  };
   const maxHeld = options.maxHeld ?? 1_024;
   let held = 0;
   let closed = false;
@@ -27,6 +32,7 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
   const stall = (): void => {
     if (closed) return;
     closed = true;
+    clearTimers();
     queues.clear();
     held = 0;
     options.onStalled();
@@ -82,12 +88,15 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
       held++;
       if (!item.ready) {
         const timer = setTimeout(stall, options.timeoutMs);
+        timers.add(timer);
         Promise.all(confirmations).then(() => {
           clearTimeout(timer);
+          timers.delete(timer);
           item.ready = true;
           flush();
         }, () => {
           clearTimeout(timer);
+          timers.delete(timer);
           // An owner that cannot confirm may still hold an older value. The connection ends instead of guessing.
           stall();
         });
@@ -98,6 +107,7 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
     size: () => held,
     close() {
       closed = true;
+      clearTimers();
       queues.clear();
       held = 0;
     },

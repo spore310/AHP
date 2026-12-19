@@ -50,6 +50,46 @@ describe("order gate", () => {
     expect(stalled).not.toHaveBeenCalled();
   });
 
+  it("DH02-09 advances past a refused held event without renumbering a later event", async () => {
+    const sent: number[] = [];
+    const gate = createOrderGate({ timeoutMs: 1_000, onStalled: () => {
+      throw new Error("unexpected stall");
+    } });
+    const pending = deferred();
+    let allowed = true;
+    gate.push("local", 10, () => {
+      if (allowed) sent.push(10);
+      return allowed;
+    }, [pending.promise]);
+    gate.push("other", 12, () => sent.push(12), []);
+    allowed = false;
+    pending.resolve();
+    await settle();
+    expect(sent).toEqual([12]);
+    expect(gate.idle()).toBe(true);
+  });
+
+  it("DH02-08 clears a pending confirmation timer when the gate closes", async () => {
+    vi.useFakeTimers();
+    try {
+      const stalled = vi.fn();
+      const deliver = vi.fn();
+      const gate = createOrderGate({ timeoutMs: 200, onStalled: stalled });
+      const pending = deferred();
+      gate.push("a", 5, deliver, [pending.promise]);
+      expect(vi.getTimerCount()).toBe(1);
+      gate.close();
+      expect(gate.size()).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      pending.resolve();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(deliver).not.toHaveBeenCalled();
+      expect(stalled).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("H6-10 ends the connection instead of guessing when an owner cannot confirm, times out or the hold limit is reached", async () => {
     vi.useFakeTimers();
     try {

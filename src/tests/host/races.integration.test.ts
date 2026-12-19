@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { HostRoutingOptions } from "@host";
 import type { InitialAuthoritySource } from "@websocket/helpers/security";
 import { channel, reviewWorkerKey } from "../../../examples/advanced/host";
@@ -6,6 +6,19 @@ import { createExamplePersistence } from "../../../examples/advanced/persistence
 import { createExampleMembership, createExampleNode, ExamplePeer, sessionUri, sharePersistence } from "../../../examples/host/support";
 import { createCluster, eventually, onCleanup, type Cluster } from "./cluster";
 import { createGates, gatedLinks, instrumentStorage } from "./instrument";
+
+// Keep the real view service and pause only the observer's refresh snapshot when a test arms it.
+const refreshBarrier = vi.hoisted(() => ({ wait: undefined as (() => Promise<void>) | undefined }));
+vi.mock("@sessions/views", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@sessions/views")>();
+  return { ...original, createResourceViews: (...args: Parameters<typeof original.createResourceViews>) => {
+    const views = original.createResourceViews(...args);
+    return { ...views, snapshot: (...input: Parameters<typeof views.snapshot>) => {
+      const wait = input[0].actor.actor.principal.subject === "observer" ? refreshBarrier.wait : undefined;
+      return wait === undefined ? views.snapshot(...input) : wait().then(() => views.snapshot(...input));
+    } };
+  } };
+});
 
 const title = (uri: string, value: string, clientSeq = 1) => ({ channel: uri, clientSeq, action: { type: "session/titleChanged", title: value } });
 const routingFor = (cluster: Cluster, hostId: string, extra: Partial<HostRoutingOptions> = {}): HostRoutingOptions => {
@@ -289,6 +302,109 @@ describe("delivery races", () => {
     } };
     return { revoked, source };
   };
+
+  it("DH02-01 refuses a locally held action after only its resource binding is revoked", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const { gates, armed } = gatesFor();
+    const initial = authority();
+    const owner = await cluster.start("review-a", { initialAuthority: initial.source, routing: routingFor(cluster, "review-a", { connect: gatedLinks(gates) }) });
+    await cluster.start("review-b");
+    armed();
+    await owner.provision();
+    const alpha = channel;
+    const beta = sessionUri("remote-guard");
+    const writer = await cluster.peer("review-a", "senior");
+    const remote = await cluster.peer("review-b", "senior");
+    await remote.call("createSession", { channel: beta });
+    await writer.call("subscribe", { channel: alpha });
+    const watcher = await cluster.peer("review-a", "observer");
+    const control = await cluster.peer("review-a", "pm");
+    await watcher.call("subscribe", { channel: alpha });
+    await watcher.call("subscribe", { channel: beta });
+    await control.call("subscribe", { channel: alpha });
+    const hold = gates.hold("forward:x-ahp-host/sync");
+    writer.notify("dispatchAction", title(alpha, "Revoked while held"));
+    await hold.reached;
+    await eventually(() => owner.host.routingStats().held > 0 ? true : undefined, "local action held in order gate");
+    await sawTitle(control, alpha, "Revoked while held");
+    const refresh = gates.hold("observer-refresh");
+    refreshBarrier.wait = () => gates.pass("observer-refresh");
+    onCleanup(() => {
+      refreshBarrier.wait = undefined;
+      return Promise.resolve();
+    });
+    expect(owner.registry.removeBinding({ bindingId: "demo-observer", scope: owner.origin(), revision: 1 })).toBe(true);
+    await refresh.reached;
+    expect(initial.revoked.has("observer")).toBe(false);
+    expect(watcher.closed).toBe(false);
+    hold.release();
+    await eventually(() => owner.host.routingStats().held === 0 ? true : undefined, "revoked action settled");
+    expect(watcher.closed).toBe(false);
+    writer.notify("dispatchAction", title(alpha, "Control after refusal", 2));
+    await sawTitle(control, alpha, "Control after refusal");
+    expect(titled(watcher, alpha, "Revoked while held")).toBeUndefined();
+    refreshBarrier.wait = undefined;
+    refresh.release();
+  });
+
+  it("DH02-03 delivers an authorized local action once after ordering clears", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const { gates, armed } = gatesFor();
+    const owner = await cluster.start("review-a", { routing: routingFor(cluster, "review-a", { connect: gatedLinks(gates) }) });
+    await cluster.start("review-b");
+    armed();
+    const alpha = sessionUri("local-valid");
+    const beta = sessionUri("remote-valid");
+    const writer = await cluster.peer("review-a", "senior");
+    const remote = await cluster.peer("review-b", "senior");
+    await writer.call("createSession", { channel: alpha });
+    await remote.call("createSession", { channel: beta });
+    await writer.call("subscribe", { channel: alpha });
+    const watcher = await cluster.peer("review-a", "observer");
+    const snapshot = await watcher.call<Snapshot>("subscribe", { channel: alpha });
+    await watcher.call("subscribe", { channel: beta });
+    const hold = gates.hold("forward:x-ahp-host/sync");
+    writer.notify("dispatchAction", title(alpha, "Valid while held"));
+    await hold.reached;
+    await eventually(() => owner.host.routingStats().held > 0 ? true : undefined, "valid action held in order gate");
+    const committed = await sawTitle(writer, alpha, "Valid while held");
+    expect(titled(watcher, alpha, "Valid while held")).toBeUndefined();
+    hold.release();
+    const delivered = await sawTitle(watcher, alpha, "Valid while held");
+    expect(delivered.serverSeq).toBe(committed.serverSeq);
+    expect(delivered.serverSeq).toBeGreaterThan(snapshot.snapshot.fromSeq);
+    expect(watcher.actions(alpha).filter((action) => action.action.title === "Valid while held")).toHaveLength(1);
+  });
+
+  it("DH02-02 refuses an old held action after resubscribing to the same URI", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const { gates, armed } = gatesFor();
+    const owner = await cluster.start("review-a", { routing: routingFor(cluster, "review-a", { connect: gatedLinks(gates) }) });
+    await cluster.start("review-b");
+    armed();
+    const alpha = sessionUri("local-generation");
+    const beta = sessionUri("remote-generation");
+    const writer = await cluster.peer("review-a", "senior");
+    const remote = await cluster.peer("review-b", "senior");
+    await writer.call("createSession", { channel: alpha });
+    await remote.call("createSession", { channel: beta });
+    await writer.call("subscribe", { channel: alpha });
+    const watcher = await cluster.peer("review-a", "observer");
+    await watcher.call("subscribe", { channel: alpha });
+    await watcher.call("subscribe", { channel: beta });
+    const hold = gates.hold("forward:x-ahp-host/sync");
+    writer.notify("dispatchAction", title(alpha, "Old generation"));
+    await hold.reached;
+    await eventually(() => owner.host.routingStats().held > 0 ? true : undefined, "old action held in order gate");
+    watcher.notify("unsubscribe", { channel: alpha });
+    await watcher.call("subscribe", { channel: alpha });
+    hold.release();
+    await eventually(() => owner.host.routingStats().held === 0 ? true : undefined, "old action settled");
+    writer.notify("dispatchAction", title(alpha, "New generation", 2));
+    await sawTitle(watcher, alpha, "New generation");
+    expect(titled(watcher, alpha, "Old generation")).toBeUndefined();
+    expect(watcher.actions(alpha).filter((action) => action.action.title === "New generation")).toHaveLength(1);
+  });
 
   it("H5-06 H6-09 an action held before the final send is not delivered to a recipient revoked in the meantime", async () => {
     const cluster = await createCluster(["review-a", "review-b"], {}, false);

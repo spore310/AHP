@@ -170,9 +170,8 @@ export const createHostRouter = (options: HostRouterOptions & {
       return sent;
     };
     if ((seq === undefined || route.open.size === 0) && route.gate.idle()) return deliver(admission);
-    // A held notification is admitted now, by the producer's own final guard, because that guard
-    // describes this instant. At release only the connection's current security is checked again;
-    // the hold is bounded by the order timeout.
+    // Check the producer's guard before accepting the item and again at final enqueue. The closure
+    // stays local to this route and remains bound to the exact producer and subscription generation.
     if (admission !== undefined) {
       let admitted = false;
       try {
@@ -180,7 +179,7 @@ export const createHostRouter = (options: HostRouterOptions & {
       } catch { /* Treated as a refusal. */ }
       if (!admitted) return false;
     }
-    const release = (): boolean => route.context.isOpen?.() !== false && route.context.isSecurityCurrent?.() !== false && deliver();
+    const release = (): boolean => route.context.isOpen?.() !== false && route.context.isSecurityCurrent?.() !== false && deliver(admission);
     if (seq === undefined || route.open.size === 0) route.gate.push(source, undefined, release, []);
     else route.gate.push(source, seq, release, sources(route, source).map((other) => confirm(route, other)));
     return true;
