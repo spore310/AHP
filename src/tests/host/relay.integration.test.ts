@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import WebSocket from "ws";
 import { describe, expect, it, vi } from "vitest";
 import type { WebSocketConnectionContext } from "@websocket/types";
@@ -154,6 +155,34 @@ describe("internal host endpoint", () => {
     const params = { version: 1, method: "action", scope: channel, serverSeq: 7 };
     expect((await rpc(second, 2, "x-ahp-host/delivery/admit", params)).result).toEqual({ version: 1, admitted: false });
     expect((await rpc(first, 2, "x-ahp-host/delivery/admit", params)).result).toEqual({ version: 1, admitted: true });
+  });
+
+  it("keeps identical root rows side by side and names no other unsequenced notification", async () => {
+    const cluster = await createCluster(["review-a", "review-b"]);
+    const forwarded = forwardedFor("senior");
+    const socket = (await dial(cluster.endpoints.get("review-a") ?? "", { [PROOF]: memberB(cluster).sign(forwarded), [FORWARDED]: forwarded })).socket;
+    const context = captured.context;
+    if (!socket || !context) throw new Error("Expected relay connection");
+    const params = { channel: "ahp-root://", session: sessionUri("row"), changes: { title: "Same" } };
+    const digest = createHash("sha256").update(JSON.stringify(params)).digest("base64url");
+    let current = true;
+    const row = (): boolean => context.send({ jsonrpc: "2.0", method: "root/sessionSummaryChanged", params }, () => current);
+    const admit = async (id: number): Promise<unknown> =>
+      (await rpc(socket, id, "x-ahp-host/delivery/admit", { version: 1, method: "root/sessionSummaryChanged", digest })).result;
+    expect(row()).toBe(true);
+    expect(row()).toBe(true);
+    expect(await admit(2)).toEqual({ version: 1, admitted: true });
+    expect(await admit(3)).toEqual({ version: 1, admitted: true });
+    expect(await admit(4)).toEqual({ version: 1, admitted: false });
+    // The guard is rerun when the owner is asked, not when the row was sent.
+    expect(row()).toBe(true);
+    current = false;
+    expect(await admit(5)).toEqual({ version: 1, admitted: false });
+    // A reset is a control signal: it is settled by the send and leaves nothing to ask about.
+    const outcomes: string[] = [];
+    expect(context.send({ jsonrpc: "2.0", method: "x-ahp/work/reset", params: { version: 1, subscriptionId: "s" } }, () => true, (outcome) => outcomes.push(outcome))).toBe(true);
+    expect(outcomes).toEqual(["delivered"]);
+    expect((await rpc(socket, 6, "x-ahp-host/delivery/admit", { version: 1, method: "x-ahp/work/reset", scope: "s", serverSeq: 0 })).result).toEqual({ version: 1, admitted: false });
   });
 
   it("retains unguarded sequenced notifications for admission", async () => {

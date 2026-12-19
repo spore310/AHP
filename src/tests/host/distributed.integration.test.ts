@@ -58,7 +58,10 @@ describe("distributed namespace routing", () => {
       for (const envelope of watcher.actions(snapshot.resource)) expect(envelope.serverSeq).toBeGreaterThan(snapshot.fromSeq);
     }
     expect(titles(alpha).map((envelope) => envelope.action.title)).toEqual(Array.from({ length: rounds }, (_, index) => `alpha ${String(index + 1)}`));
-    expect(node("review-b").host.routingStats().held).toBe(0);
+    // The last root row from the other owner is sent once that owner has answered for it: well inside the
+    // five seconds after which an unanswered request would give up, and the row itself must arrive.
+    await watcher.wait(() => node("review-b").host.routingStats().held === 0 ? true : undefined, 2_000, "gate drained");
+    await watcher.wait(() => watcher.frames.some((frame) => frame.method === "root/sessionSummaryChanged" && JSON.stringify(frame.params).includes(`alpha ${String(rounds)}`)) ? true : undefined, 2_000, "last root row");
 
     // H6-08: one merged, authorization-filtered catalogue through either ingress, with stable pagination.
     const listed = await onA.call<{ items: { resource: string }[]; nextCursor?: string }>("listSessions", { channel: "ahp-root://" });

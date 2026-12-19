@@ -219,15 +219,18 @@ value. No action is renumbered. A source that cannot confirm within
 
 A notification from another owner that waited in the gate is sent only after
 that owner answers the private request
-`x-ahp-host/delivery/admit` for that exact notification, named by its method,
-its `channel` or `subscriptionId`, and its `serverSeq`. The owner keeps a
+`x-ahp-host/delivery/admit` for that exact notification. It is named by its method,
+its `channel` or `subscriptionId`, and its `serverSeq`; a root catalogue row
+(`root/sessionAdded`, `root/sessionSummaryChanged`) has no `serverSeq` and is
+named by its method and a SHA-256 digest of its serialized parameters. The owner keeps a
 bounded entry per relayed notification (at most 1,024 per relayed connection,
 expiring after `orderTimeoutMs`), reruns the producer's guard and answers once.
 A missing or expired entry, a refusal, no answer within half of
 `orderTimeoutMs`, a malformed answer, a lost
 link or a peer that does not know the request all mean the notification is not
 sent; later notifications keep their sequence values. Notifications that did
-not wait, and those without a `serverSeq`, are sent on the local checks alone.
+not wait, and other unsequenced notifications (a work reset, a tool cancellation
+or assignment change), are sent on the local checks alone.
 For a relayed notification that never waited, the owner holds the producer's
 proof until the entry expires.
 Every sequenced action from another owner waits for the local confirmation, so

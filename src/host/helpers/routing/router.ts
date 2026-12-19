@@ -200,7 +200,7 @@ export const createHostRouter = (options: HostRouterOptions & {
       }
     }
     const release = (): boolean => route.context.isOpen?.() !== false && route.context.isSecurityCurrent?.() !== false && deliver(admission);
-    // An item that waited in the gate needs the owner's decision on that exact notification first.
+    // A named notification from another owner that waited in the gate needs that owner's decision on it first.
     const identity = source === LOCAL ? undefined : deliveryIdentity(message);
     const releaseRemote = async (): Promise<boolean> => {
       const link = route.open.get(source);

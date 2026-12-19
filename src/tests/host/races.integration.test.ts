@@ -816,6 +816,56 @@ describe("delivery races", () => {
     expect(JSON.stringify(observer.frames)).not.toContain("fromSeq");
   });
 
+  const remoteHeldSummary = async (scenario: "control" | "withdrawn") => {
+    const cluster = await phase("create cluster", createCluster(["review-a", "review-b"], {}, false));
+    const { gates, armed } = gatesFor();
+    const owner = await phase("start owner", cluster.start("review-a"));
+    const ingress = await phase("start ingress", cluster.start("review-b", { routing: routingFor(cluster, "review-b", { connect: gatedLinks(gates) }) }));
+    armed();
+    await phase("provision owner", owner.provision());
+    const beta = sessionUri("remote-summary-gate");
+    const writer = await phase("connect writer", cluster.peer("review-a", "senior"));
+    const local = await phase("connect local", cluster.peer("review-b", "senior"));
+    await phase("create local", local.call("createSession", { channel: beta }));
+    await phase("subscribe writer", writer.call("subscribe", { channel }));
+    await phase("subscribe local", local.call("subscribe", { channel: beta }));
+    const watcher = await phase("connect watcher", cluster.peer("review-b", "observer"));
+    await phase("subscribe root", watcher.call("subscribe", { channel: "ahp-root://" }));
+    await phase("subscribe remote", watcher.call("subscribe", { channel }));
+    await phase("subscribe local watcher", watcher.call("subscribe", { channel: beta }));
+    const start = watcher.frames.length;
+    const rows = () => watcher.frames.slice(start).filter((frame) => frame.method === "root/sessionSummaryChanged" && frame.params?.session === channel && JSON.stringify(frame.params).includes("Held remote summary"));
+    const hold = gates.hold("reply:x-ahp-host/sync");
+    local.notify("dispatchAction", title(beta, "Hold ingress summary"));
+    await phase("sync held", hold.reached);
+    writer.notify("dispatchAction", title(channel, "Held remote summary"));
+    await phase("owner committed", sawTitle(writer, channel, "Held remote summary"));
+    await phase("summary held", eventually(() => ingress.host.routingStats().held > 2 ? true : undefined, "summary held"));
+    expect(rows()).toHaveLength(0);
+    let refresh: ReturnType<typeof gates.hold> | undefined;
+    if (scenario === "withdrawn") {
+      refresh = gates.hold("summary-observer-refresh");
+      refreshBarrier.wait = () => gates.pass("summary-observer-refresh");
+      onCleanup(() => {
+        refreshBarrier.wait = undefined;
+        return Promise.resolve();
+      });
+      expect(owner.registry.removeBinding({ bindingId: "demo-observer", scope: owner.origin(), revision: 1 })).toBe(true);
+      await phase("owner refresh held", refresh.reached);
+    }
+    hold.release();
+    await phase("gate settled", eventually(() => ingress.host.routingStats().held === 0 ? true : undefined, "summary gate settled"));
+    if (scenario === "control") await phase("summary delivered", eventually(() => rows().length === 1 ? true : undefined, "summary delivered"));
+    else await phase("delivery observation", new Promise((resolve) => setTimeout(resolve, 200)));
+    if (scenario === "control") expect(rows()).toHaveLength(1);
+    else expect(rows()).toEqual([]);
+    expect(watcher.closed).toBe(false);
+    refreshBarrier.wait = undefined;
+    refresh?.release();
+  };
+  it("DH02-04 remote held root summary: control", () => remoteHeldSummary("control"), 15_000);
+  it("DH02-04 remote held root summary: withdrawn", () => remoteHeldSummary("withdrawn"), 15_000);
+
   it.each(["control", "refresh-complete", "refresh-held", "reply-held"] as const)("DH02-04 remote held action: %s", async (scenario) => {
     const phase = async <T>(label: string, operation: Promise<T>): Promise<T> => {
       let timer: ReturnType<typeof setTimeout> | undefined;

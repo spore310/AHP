@@ -8,7 +8,7 @@ import type { ConnectionSetupAdapter } from "@websocket/helpers/security/types";
 import type { JsonRpcHandler, JsonRpcHandlers, WebSocketConnectionContext, WebSocketServerOptions } from "@websocket/types";
 import { HOST_FORWARDED_HEADER, HOST_FORWARDED_MAX_BYTES, HOST_PROOF_HEADER } from "../../constants";
 import { bindDigest, type HostAdmission, type VerifiedHost } from "../admission";
-import { deliveryIdentity } from "./link";
+import { deliveryIdentity, type DeliveryIdentity } from "./link";
 
 interface RelaySender {
   readonly sender: VerifiedHost;
@@ -21,8 +21,12 @@ const forwardedSchema = z.strictObject({
   remoteAddress: z.string().max(128).optional(),
 });
 const syncSchema = z.strictObject({ version: z.literal(1) });
-const admitSchema = z.strictObject({ version: z.literal(1), method: z.string().min(1).max(128), scope: z.string().min(1).max(2048), serverSeq: z.number() });
-const deliveryKey = (identity: { method: string; scope: string; serverSeq: number }): string => JSON.stringify([identity.method, identity.scope, identity.serverSeq]);
+const admitSchema = z.union([
+  z.strictObject({ version: z.literal(1), method: z.string().min(1).max(128), scope: z.string().min(1).max(2048), serverSeq: z.number() }),
+  z.strictObject({ version: z.literal(1), method: z.string().min(1).max(128), digest: z.string().length(43) }),
+]);
+const deliveryKey = (identity: DeliveryIdentity): string =>
+  JSON.stringify("digest" in identity ? [identity.method, identity.digest] : [identity.method, identity.scope, identity.serverSeq]);
 const MAX_PENDING_DELIVERIES = 1_024;
 const attachSchema = z.strictObject({ version: z.literal(1), agentKey: z.string().min(1).max(128), executionEpoch: z.string().regex(/^[1-9][0-9]{0,18}$/u) });
 const single = (value: string | string[] | undefined): string | undefined => typeof value === "string" ? value : undefined;
@@ -52,7 +56,8 @@ export interface RelayListenerOptions extends Pick<WebSocketServerOptions, "host
  */
 export const createRelayListener = (options: RelayListenerOptions): { start(): Promise<AddressInfo>; stop(): Promise<void>; sender(connectionId: string): VerifiedHost | undefined } => {
   const senders = new Map<string, RelaySender>();
-  const deliveries = new Map<string, Map<string, { admit: () => boolean; finish: (outcome: "delivered" | "refused" | "discarded") => void }>>();
+  interface PendingDelivery { readonly admit: () => boolean; finish(outcome: "delivered" | "refused" | "discarded"): void }
+  const deliveries = new Map<string, Map<string, PendingDelivery[]>>();
   const prepare = options.setup.prepare.bind(options.setup);
   const locallyCurrent = ({ sender, coordination }: RelaySender): boolean =>
     options.admission.isCurrent() && options.admission.isCredentialCurrent?.(sender.hostId, sender.credentialId) === true
@@ -82,15 +87,17 @@ export const createRelayListener = (options: RelayListenerOptions): { start(): P
       return { version: 1 };
     },
     "x-ahp-host/delivery/admit": (params, context) => {
-      const pending = deliveries.get(context.connectionId)?.get(deliveryKey(admitSchema.parse(params)));
-      let admitted = false;
-      if (pending !== undefined) {
+      const entries = deliveries.get(context.connectionId)?.get(deliveryKey(admitSchema.parse(params))) ?? [];
+      // Identical unsequenced rows share one name: the owner stands behind that content while any of them is current.
+      const current = entries.find((entry) => {
         try {
-          admitted = pending.admit();
-        } catch { /* A failed guard refuses delivery. */ }
-        pending.finish(admitted ? "delivered" : "refused");
-      }
-      return { version: 1, admitted };
+          return entry.admit();
+        } catch {
+          return false; // A failed guard refuses delivery.
+        }
+      });
+      (current ?? entries[0])?.finish(current === undefined ? "refused" : "delivered");
+      return { version: 1, admitted: current !== undefined };
     },
     "x-ahp-host/agents/attach": async (params, context) => {
       const parsed = attachSchema.parse(params);
@@ -179,42 +186,53 @@ export const createRelayListener = (options: RelayListenerOptions): { start(): P
       },
     },
     onConnection(context) {
-      const pending = new Map<string, { admit: () => boolean; finish: (outcome: "delivered" | "refused" | "discarded") => void }>();
+      const pending = new Map<string, PendingDelivery[]>();
+      let count = 0;
       deliveries.set(context.connectionId, pending);
       const send = context.send.bind(context);
       context.send = (message, admission, settled) => {
-        // Every identifiable notification is kept, guarded or not, so a missing entry means expired.
+        // Every named notification is kept, guarded or not, so a missing entry means expired.
         const identity = deliveryIdentity(message);
         if (identity === undefined) return send(message, admission, settled);
-        const sent = send(message, admission);
-        if (!sent) {
+        // Sequenced output keeps its producer waiting for the ingress outcome. Output named only by a
+        // digest is settled when this host enqueues it, as before; its entry keeps the guard alone.
+        const deferred = !("digest" in identity);
+        if (!deferred) {
+          if (!send(message, admission, settled)) return false;
+        } else if (!send(message, admission)) {
           try {
             settled?.("refused");
           } catch { /* Settlement cannot change routing. */ }
           return false;
         }
         const key = deliveryKey(identity);
-        pending.get(key)?.finish("refused");
-        if (pending.size >= MAX_PENDING_DELIVERIES) pending.values().next().value?.finish("refused");
+        // A sequence names one notification, so a repeat replaces it. Identical rows are kept side by side.
+        if (deferred) for (const earlier of [...(pending.get(key) ?? [])]) earlier.finish("refused");
+        if (count >= MAX_PENDING_DELIVERIES) pending.values().next().value?.[0]?.finish("refused");
         let finished = false;
         const timer = setTimeout(() => {
-          finish("refused");
+          entry.finish("refused");
         }, options.orderTimeoutMs);
-        const finish = (outcome: "delivered" | "refused" | "discarded"): void => {
+        const entry: PendingDelivery = { admit: admission ?? ((): boolean => true), finish(outcome) {
           if (finished) return;
           finished = true;
           clearTimeout(timer);
-          pending.delete(key);
+          count -= 1;
+          const rest = (pending.get(key) ?? []).filter((other) => other !== entry);
+          if (rest.length === 0) pending.delete(key);
+          else pending.set(key, rest);
+          if (!deferred) return;
           try {
             settled?.(outcome);
           } catch { /* Settlement cannot change routing. */ }
-        };
-        pending.set(key, { admit: admission ?? ((): boolean => true), finish });
+        } };
+        pending.set(key, [...(pending.get(key) ?? []), entry]);
+        count += 1;
         return true;
       };
       context.onClose(() => {
         deliveries.delete(context.connectionId);
-        for (const entry of pending.values()) entry.finish("discarded");
+        for (const entries of [...pending.values()]) for (const entry of entries) entry.finish("discarded");
       });
       options.onConnection?.(context);
     },

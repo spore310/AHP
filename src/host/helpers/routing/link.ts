@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import WebSocket from "ws";
 import { JsonRpcErrorCodes } from "@microsoft/agent-host-protocol";
 import { RpcError, parseUnknownJson, type JsonRpcMessage } from "@jsonrpc";
@@ -8,16 +9,31 @@ import type { HostLink, HostLinkOptions } from "./types";
 export const routeUnavailable = (): RpcError => new RpcError(JsonRpcErrorCodes.InternalError, "Routed request unavailable");
 /** The owner may have applied the request. Reconcile with an authorized read or an idempotent retry. */
 /**
- * Names one relayed notification the same way on the owner and on the ingress, from fields the
- * frame already carries. A notification without them has no identity and no owner decision.
+ * Names one relayed notification the same way on the owner and on the ingress, from what the frame
+ * already carries: its sequence within a channel or subscription when it has one. A root catalogue
+ * row has none and is named by a digest of its serialized parameters, the same bytes on both hosts.
+ * Other unsequenced notifications are control signals whose producer guard ends with the send (a work
+ * reset, a tool cancellation); they have no name and are sent on the ingress's own checks.
  */
-export const deliveryIdentity = (message: unknown): { method: string; scope: string; serverSeq: number } | undefined => {
+const UNSEQUENCED_ROWS: ReadonlySet<string> = new Set(["root/sessionAdded", "root/sessionSummaryChanged"]);
+export type DeliveryIdentity = { readonly method: string; readonly scope: string; readonly serverSeq: number }
+  | { readonly method: string; readonly digest: string };
+export const deliveryIdentity = (message: unknown): DeliveryIdentity | undefined => {
   if (typeof message !== "object" || message === null || "id" in message) return undefined;
   const { method, params } = message as { method?: unknown; params?: unknown };
-  if (typeof method !== "string" || typeof params !== "object" || params === null || Array.isArray(params)) return undefined;
-  const { channel, subscriptionId, serverSeq } = params as Record<string, unknown>;
-  const scope = typeof channel === "string" ? channel : subscriptionId;
-  return typeof scope === "string" && typeof serverSeq === "number" ? { method, scope, serverSeq } : undefined;
+  if (typeof method !== "string") return undefined;
+  if (typeof params === "object" && params !== null && !Array.isArray(params)) {
+    const { channel, subscriptionId, serverSeq } = params as Record<string, unknown>;
+    const scope = typeof channel === "string" ? channel : subscriptionId;
+    if (typeof scope === "string" && typeof serverSeq === "number") return { method, scope, serverSeq };
+  }
+  if (!UNSEQUENCED_ROWS.has(method)) return undefined;
+  try {
+    return { method, digest: createHash("sha256").update(JSON.stringify(params ?? null)).digest("base64url") };
+  } catch {
+    // Parameters that cannot be serialized cannot be sent either; the send itself reports that.
+    return undefined;
+  }
 };
 export const routeOutcomeUnknown = (): RpcError => new RpcError(JsonRpcErrorCodes.InternalError, "Routed request outcome unknown");
 
