@@ -58,6 +58,49 @@ const setup = async (options: Parameters<typeof createToolPolicyHost>[1] = {}) =
 };
 
 describe("P10 public host protected native egress", () => {
+  it.each([129, 300])("DH04-09 keeps root subscribers connected for %i visible sessions", async (count) => {
+    const phase = async <T>(label: string, operation: Promise<T>): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([operation, new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`Timed out: ${label}`));
+          }, 10000);
+        })]);
+      } catch (error) {
+        throw new Error(`Phase failed: ${label}`, { cause: error });
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const f = await phase("setup", setup({ creatorView: true, roles: { creator: ["discover"], reader: ["discover"] }, registryCaps: { maxResources: 1024, maxBindings: 1024 } }));
+    const creator = await phase("creator connect", f.raw("creator"));
+    await phase("creator initialize", creator.initialize());
+    for (let i = 0; i < count - 1; i++) {
+      expect(await phase(`create ${String(i)}`, creator.request("createSession", { channel: `ahp-session:/bulk-${String(i).padStart(3, "0")}`, config: { "x-ahp-session-type": f.sessionHeader } }, 10000))).toMatchObject({ result: null });
+    }
+    for (let i = 0; i < count - 1; i++) {
+      const scope = f.host.sessions.authorization?.getResource(`ahp-session:/bulk-${String(i).padStart(3, "0")}`);
+      if (scope === undefined) throw new Error("Fixture session missing");
+      f.registry.installBinding({ id: `reader-bulk-${String(i)}`, actor: { kind: "user", principal: { domainId: "local", subject: "reader" } }, scope,
+        roles: ["discover"], policies: [f.policy], revision: 1, authority: { kind: "host-policy", policy: f.policy } });
+    }
+    const reader = await phase("reader connect", f.raw("reader"));
+    expect(await phase("reader initialize root", reader.request("initialize", { channel: "ahp-root://", clientId: "reader", protocolVersions: ["1.0.0"], initialSubscriptions: ["ahp-root://"] }, 10000))).toMatchObject({ result: { snapshots: [{ state: { activeSessions: count } }] } });
+    const snapshot = await phase("creator subscribe root", creator.request("subscribe", { channel: "ahp-root://" }, 10000));
+    expect(snapshot).toMatchObject({ result: { snapshot: { state: { activeSessions: count } } } });
+    expect(creator.socket.readyState).toBe(WebSocket.OPEN);
+    const added = "ahp-session:/later-visible";
+    expect(await phase("create later visible", creator.request("createSession", { channel: added, config: { "x-ahp-session-type": f.sessionHeader } }, 10000))).toMatchObject({ result: null });
+    await phase("creator added notification", creator.frames.waitFor((frame) => typeof frame === "object" && frame !== null && "method" in frame && frame.method === "root/sessionAdded" && JSON.stringify(frame).includes(added), 10000));
+    await phase("dispatch summary", f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "Visible summary barrier" } }));
+    const summary = (frame: unknown) => typeof frame === "object" && frame !== null && "method" in frame && frame.method === "root/sessionSummaryChanged" && JSON.stringify(frame).includes("Visible summary barrier");
+    await phase("creator summary notification", creator.frames.waitFor(summary, 10000));
+    await phase("reader summary notification", reader.frames.waitFor(summary, 10000));
+    expect(JSON.stringify(reader.frames.frames)).not.toContain(added);
+    expect(creator.socket.readyState).toBe(WebSocket.OPEN);
+    expect(reader.socket.readyState).toBe(WebSocket.OPEN);
+  }, 30000);
   it.each([129, 300])("DH04-01 lists %i real protected sessions exactly once", async (count) => {
     const f = await setup({ creatorView: true, roles: { creator: ["discover"] }, registryCaps: { maxResources: 1024, maxBindings: 1024 } });
     const creator = await f.raw("creator");

@@ -8,7 +8,7 @@ import { createCluster, eventually, onCleanup, type Cluster } from "./cluster";
 import { createGates, gatedLinks, instrumentStorage } from "./instrument";
 
 // Keep the real view service and pause only the observer's refresh snapshot when a test arms it.
-const refreshBarrier = vi.hoisted(() => ({ wait: undefined as (() => Promise<void>) | undefined, after: undefined as (() => Promise<void>) | undefined, subject: "observer" }));
+const refreshBarrier = vi.hoisted(() => ({ wait: undefined as (() => Promise<void>) | undefined, after: undefined as (() => Promise<void>) | undefined, listAfter: undefined as (() => Promise<void>) | undefined, subject: "observer" }));
 const workReceipts = vi.hoisted(() => ({ target: "", releases: 0 }));
 const staleCatalogue = vi.hoisted(() => ({ enabled: false, attempts: 0 }));
 vi.mock("@work/helpers/views", async (importOriginal) => {
@@ -35,7 +35,11 @@ vi.mock("@sessions/views", async (importOriginal) => {
       staleCatalogue.attempts++;
       return { ...basis, current: () => false };
     } });
-    return { ...views, snapshot: (...input: Parameters<typeof views.snapshot>) => {
+    return { ...views, list: async (...input: Parameters<typeof views.list>) => {
+      const proof = await views.list(...input);
+      if (input[0].actor.actor.principal.subject === refreshBarrier.subject) await refreshBarrier.listAfter?.();
+      return proof;
+    }, snapshot: (...input: Parameters<typeof views.snapshot>) => {
       const wait = input[0].actor.actor.principal.subject === refreshBarrier.subject ? refreshBarrier.wait : undefined;
       const result = wait === undefined ? views.snapshot(...input) : wait().then(() => views.snapshot(...input));
       const after = input[0].actor.actor.principal.subject === refreshBarrier.subject ? refreshBarrier.after : undefined;
@@ -392,6 +396,40 @@ describe("delivery races", () => {
     }
     await phase("capacity released", eventually(() => owner.host.toolExecutionStats().active === 0 ? true : undefined, "tool capacity released"));
     expect(owner.host.toolExecutionStats()).toEqual({ active: 0, draining: 0, retainedOutputBytes: 0 });
+  }, 15_000);
+
+  it("DH04-06 refuses a held page and expires its issued cursor after withdrawal", async () => {
+    const cluster = await phase("create cluster", createCluster(["review-a"], {}, false));
+    const { gates, armed } = gatesFor();
+    const owner = await phase("start owner", cluster.start("review-a"));
+    armed();
+    await phase("provision first", owner.provision());
+    const second = sessionUri("paging-second");
+    await phase("provision second", owner.provision(undefined, second));
+    const watcher = await phase("connect watcher", cluster.peer("review-a", "observer"));
+    const first = await phase("first page", watcher.call<{ items: unknown[]; nextCursor: string }>("listSessions", { channel: "ahp-root://", limit: 1 }));
+    expect(first.items).toHaveLength(1);
+    expect(first.nextCursor).toEqual(expect.any(String));
+    const hold = gates.hold("page-reply");
+    refreshBarrier.listAfter = () => gates.pass("page-reply");
+    onCleanup(() => {
+      refreshBarrier.listAfter = undefined;
+      return Promise.resolve();
+    });
+    const pending = watcher.request("listSessions", { channel: "ahp-root://", limit: 1 });
+    await phase("page held", hold.reached);
+    expect(owner.registry.removeBinding({ bindingId: "demo-observer", scope: owner.origin(), revision: 1 })).toBe(true);
+    refreshBarrier.listAfter = undefined;
+    hold.release();
+    const reply = await phase("page refused", pending);
+    expect(reply.error).toBeDefined();
+    expect(reply.result).toBeUndefined();
+    expect(watcher.closed).toBe(false);
+    const stale = await phase("cursor reset", watcher.request("listSessions", { channel: "ahp-root://", limit: 1, cursor: first.nextCursor }));
+    expect(stale.error).toEqual({ code: -32602, message: "Cursor expired" });
+    expect(stale.result).toBeUndefined();
+    const fresh = await phase("fresh page", watcher.call<{ items: { resource: string }[] }>("listSessions", { channel: "ahp-root://", limit: 1 }));
+    expect(fresh.items.map((item) => item.resource)).toEqual([second]);
   }, 15_000);
 
   it.each(["control", "withdrawn"] as const)("DH02-07 held root row: %s", async (scenario) => {

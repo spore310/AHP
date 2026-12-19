@@ -421,7 +421,10 @@ reply veto: events suppressed while replacement was pending cannot leave an old
 subscription silently out of sync. Root membership comparisons
 use full incarnation sets: observed canonical additions retain native catalogue
 and count events; permission-only membership changes require a fresh connection.
-No synthetic native sequence or upstream removal action is emitted.
+The transport retains at most 1,024 known resource URIs per connection and at
+most 1,024 canonical additions for root reconciliation. Exceeding either bound
+fails the protected view and closes affected subscribers; the close has no
+specific reason. No synthetic native sequence or upstream removal action is emitted.
 
 `policyEgress.test.ts` exercises the supported public binding (an observation-only
 test wrapper retains actual transport contexts), real SDK transport/reducers,

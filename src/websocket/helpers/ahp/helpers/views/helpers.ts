@@ -11,6 +11,7 @@ import type { PeerViewState, ViewDeliveryIntent } from "./types";
 import type { WorkViewTarget } from "@work/helpers/views/types";
 
 const root = "ahp-root://";
+const catalogueLimit = 1024;
 const unavailable = (): never => {
   throw new Error("Protected view unavailable");
 };
@@ -69,7 +70,7 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
   };
   const remember = (state: PeerViewState, proof: ResourceViewProof<unknown>): void => {
     for (const stamp of proof.stamps) state.known.add(stamp.authority.route.origin.id);
-    if (state.known.size > 128) return unavailable();
+    if (state.known.size > catalogueLimit) return unavailable();
   };
   const close = (peer: AHPPeer, state: PeerViewState): void => {
     state.controller.abort();
@@ -277,7 +278,7 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
       const record = uri === undefined ? undefined : source.record(uri);
       if (message.method === "root/sessionRemoved" && uri !== undefined) additions.delete(uri);
       if (message.method === "root/sessionAdded" && record !== undefined) {
-        if (additions.size >= 128 && !additions.has(record.resource.id)) return unavailable();
+        if (additions.size >= catalogueLimit && !additions.has(record.resource.id)) return unavailable();
         additions.set(record.resource.id, record.resource);
       }
       const raw = channel === root && message.method === "action" ? source.catalogue() : undefined;
