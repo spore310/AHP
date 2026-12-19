@@ -188,7 +188,9 @@ caller's original connection.
   that no longer exists on the owner.
 - `initialize` subscriptions, `subscribe`, `listSessions` and the root
   session count are merged across owners. Each owner filters by its own
-  current authority first.
+  current authority first. Root unsubscribe uses an acknowledged private request
+  to each participating owner. Any partial cleanup closes the connection for
+  reconciliation. Held root notifications from the previous subscription are discarded.
 
 `routing.tls` makes the internal listener a TLS listener and
 `routing.clientTls` sets what this host trusts when it dials another member.

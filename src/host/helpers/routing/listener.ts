@@ -21,6 +21,7 @@ const forwardedSchema = z.strictObject({
   remoteAddress: z.string().max(128).optional(),
 });
 const syncSchema = z.strictObject({ version: z.literal(1) });
+const unsubscribeSchema = z.strictObject({ version: z.literal(1), channel: z.string().min(1).max(2048) });
 const admitSchema = z.union([
   z.strictObject({ version: z.literal(1), method: z.string().min(1).max(128), scope: z.string().min(1).max(2048), serverSeq: z.number() }),
   z.strictObject({ version: z.literal(1), method: z.string().min(1).max(128), digest: z.string().length(43) }),
@@ -84,6 +85,13 @@ export const createRelayListener = (options: RelayListenerOptions): { start(): P
     "x-ahp-host/sync": async (params, context) => {
       syncSchema.parse(params);
       await options.settle(context.connectionId);
+      return { version: 1 };
+    },
+    "x-ahp-host/unsubscribe": async (params, context, invocation) => {
+      const { channel } = unsubscribeSchema.parse(params);
+      const unsubscribe = options.handlers.unsubscribe;
+      if (unsubscribe === undefined) throw new RpcError(JsonRpcErrorCodes.MethodNotFound, "Method not found");
+      await unsubscribe({ channel }, context, { ...invocation, kind: "notification" });
       return { version: 1 };
     },
     "x-ahp-host/delivery/admit": (params, context) => {

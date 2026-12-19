@@ -8,6 +8,30 @@ const cluster = async (hostIds: readonly string[]) => {
 };
 
 describe("distributed namespace routing", () => {
+  it("DH03-01/02 stops remote root output and resubscribes without duplicates", async () => {
+    const { peer } = await cluster(["review-a", "review-b"]);
+    const alpha = sessionUri("alpha");
+    const owner = await peer("review-a", "senior");
+    await owner.call("createSession", { channel: alpha });
+    const watcher = await peer("review-b", "observer", "watcher", ["ahp-root://"]);
+    const rows = (title: string) => watcher.frames.filter((frame) => frame.method === "root/sessionSummaryChanged" && JSON.stringify(frame.params).includes(title));
+    const change = (seq: number, title: string): void => {
+      owner.notify("dispatchAction", { channel: alpha, clientSeq: seq, action: { type: "session/titleChanged", title } });
+    };
+    change(1, "before unsubscribe");
+    await watcher.wait(() => rows("before unsubscribe").length === 1 ? true : undefined, 5_000, "initial root row");
+    watcher.notify("unsubscribe", { channel: "ahp-root://" });
+    await watcher.call("ping", { channel: "ahp-root://" });
+    change(2, "while unsubscribed");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(rows("while unsubscribed")).toHaveLength(0);
+    const again = await watcher.call<{ snapshot: { state: { activeSessions: number } } }>("subscribe", { channel: "ahp-root://" });
+    expect(again.snapshot.state.activeSessions).toBe(1);
+    change(3, "after resubscribe");
+    await watcher.wait(() => rows("after resubscribe").length > 0 ? true : undefined, 5_000, "resubscribed root row");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(rows("after resubscribe")).toHaveLength(1);
+  });
   it("H5-01 reaches the owning host through a non-owner ingress and returns through the original connection", async () => {
     const { peer, node } = await cluster(["review-a", "review-b"]);
     const alpha = sessionUri("alpha");

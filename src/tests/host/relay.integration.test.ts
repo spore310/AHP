@@ -1,14 +1,14 @@
 import { createHash } from "node:crypto";
 import WebSocket from "ws";
 import { describe, expect, it, vi } from "vitest";
-import type { WebSocketConnectionContext } from "@websocket/types";
+import type { JsonRpcHandler, WebSocketConnectionContext } from "@websocket/types";
 import { bindDigest, createHostAdmission, generateHostCredential } from "@host";
 import { parseUnknownJson } from "@jsonrpc";
 import { createExampleNode, sessionUri } from "../../../examples/host/support";
 import { createCluster, eventually, onCleanup, type Cluster } from "./cluster";
 import { createGates } from "./instrument";
 
-const captured = vi.hoisted(() => ({ context: undefined as WebSocketConnectionContext | undefined }));
+const captured = vi.hoisted(() => ({ context: undefined as WebSocketConnectionContext | undefined, failUnsubscribe: false }));
 vi.mock("@websocket/helpers/server", async (importOriginal) => {
   const original = await importOriginal<typeof import("@websocket/helpers/server")>();
   return { ...original, createWebSocketServer: (options: Parameters<typeof original.createWebSocketServer>[0]) => original.createWebSocketServer({
@@ -17,6 +17,19 @@ vi.mock("@websocket/helpers/server", async (importOriginal) => {
       options.onConnection?.(context);
     },
   }) };
+});
+vi.mock("@websocket/helpers/ahp", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@websocket/helpers/ahp")>();
+  return { ...original, createAHPBinding: (...args: Parameters<typeof original.createAHPBinding>) => {
+    const binding = original.createAHPBinding(...args);
+    const unsubscribe = binding.handlers.unsubscribe;
+    if (unsubscribe === undefined) throw new Error("missing unsubscribe handler");
+    const scripted: JsonRpcHandler = (params, context, invocation) => {
+      if (captured.failUnsubscribe) throw new Error("scripted unsubscribe failure");
+      return unsubscribe(params, context, invocation);
+    };
+    return { ...binding, handlers: { ...binding.handlers, unsubscribe: scripted } };
+  } };
 });
 
 const PROOF = "x-ahp-host-proof";
@@ -88,6 +101,36 @@ function memberB(cluster: Cluster) {
 }
 
 describe("internal host endpoint", () => {
+  it("acknowledges owner unsubscribe only after the public handler succeeds", async () => {
+    const cluster = await createCluster(["review-a", "review-b"]);
+    const owner = await cluster.peer("review-a", "senior");
+    const alpha = sessionUri("unsubscribe-relay");
+    await owner.call("createSession", { channel: alpha });
+    const forwarded = forwardedFor("senior");
+    const socket = (await dial(cluster.endpoints.get("review-a") ?? "", { [PROOF]: memberB(cluster).sign(forwarded), [FORWARDED]: forwarded })).socket;
+    if (!socket) throw new Error("Expected relay connection");
+    const rows: string[] = [];
+    socket.on("message", (data) => {
+      rows.push(frameToText(data));
+    });
+    expect((await rpc(socket, 2, "subscribe", { channel: "ahp-root://" })).error).toBeUndefined();
+    expect((await rpc(socket, 7, "x-ahp-host/unsubscribe", { version: 1, channel: "ahp-root://", extra: true })).error).toBeDefined();
+    expect((await rpc(socket, 8, "x-ahp-host/unsubscribe", { version: 1, channel: "" })).error).toBeDefined();
+    captured.failUnsubscribe = true;
+    try {
+      expect((await rpc(socket, 3, "x-ahp-host/unsubscribe", { version: 1, channel: "ahp-root://" })).error).toBeDefined();
+      expect((await rpc(socket, 4, "x-ahp-host/sync", { version: 1 })).result).toEqual({ version: 1 });
+    } finally {
+      captured.failUnsubscribe = false;
+    }
+    owner.notify("dispatchAction", { channel: alpha, clientSeq: 1, action: { type: "session/titleChanged", title: "still subscribed" } });
+    await eventually(() => rows.some((row) => row.includes("still subscribed")) ? true : undefined, "root row after failed cleanup");
+    expect((await rpc(socket, 5, "x-ahp-host/unsubscribe", { version: 1, channel: "ahp-root://" })).result).toEqual({ version: 1 });
+    expect((await rpc(socket, 6, "x-ahp-host/unsubscribe", { version: 1, channel: "ahp-root://" })).result).toEqual({ version: 1 });
+    owner.notify("dispatchAction", { channel: alpha, clientSeq: 2, action: { type: "session/titleChanged", title: "after cleanup" } });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(rows.some((row) => row.includes("after cleanup"))).toBe(false);
+  });
   it.each(["admit", "expire", "close"] as const)("settles a relayed guarded notification once on %s", async (terminal) => {
     const cluster = await createCluster(["review-a", "review-b"], {}, false);
     const endpoint = cluster.endpoints.get("review-a") ?? "";

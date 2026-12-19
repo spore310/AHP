@@ -34,6 +34,7 @@ interface Route {
   /** Connection-scoped negotiation the caller completed here. Each owner must see the same negotiation. */
   readonly negotiated: Map<string, unknown>;
   rootSubscribed: boolean;
+  rootGeneration: number;
   /** Highest native sequence value already sent on this connection. */
   lastSeq: number;
   closed: boolean;
@@ -157,8 +158,10 @@ export const createHostRouter = (options: HostRouterOptions & {
     const seq = typeof params?.serverSeq === "number" ? params.serverSeq : undefined;
     const action = params?.action;
     const count = params?.channel === ROOT && isRecord(action) && action.type === ROOT_COUNT_ACTION && typeof action.activeSessions === "number" ? action.activeSessions : undefined;
+    const root = params?.channel === ROOT || ("method" in message && typeof message.method === "string" && message.method.startsWith("root/"));
+    const rootGeneration = route.rootGeneration;
     const deliver = (guard?: () => boolean): boolean => {
-      if (route.closed) return false;
+      if (route.closed || (root && (route.rootGeneration !== rootGeneration || (source !== LOCAL && !route.rootSubscribed)))) return false;
       // The final check for every sequenced action, whatever path it took: a value at or below one
       // already sent is never delivered. The connection ends and the caller reconciles from snapshots.
       if (seq !== undefined && seq <= route.lastSeq) {
@@ -473,7 +476,7 @@ export const createHostRouter = (options: HostRouterOptions & {
     attach(context) {
       if (closed || !handshakes.has(context.connectionId)) return;
       const route: Route = { context, send: context.send.bind(context), links: new Map(), open: new Map(), sticky: new Map(), channels: new Map(), counts: new Map(), negotiated: new Map(),
-        rootSubscribed: false, lastSeq: 0, closed: false,
+        rootSubscribed: false, rootGeneration: 0, lastSeq: 0, closed: false,
         gate: createOrderGate({ timeoutMs: options.orderTimeoutMs, onStalled: () => {
           fail(route);
         } }) };
@@ -500,6 +503,27 @@ export const createHostRouter = (options: HostRouterOptions & {
               route.rootSubscribed = true;
               const others = await subscribeRoot(route, invocation);
               return isRecord(result) ? { ...result, snapshot: withRootCount(route, result.snapshot, others) } : result;
+            });
+          }
+          if (channel === ROOT && method === "unsubscribe") {
+            const result = handler(params, context, invocation);
+            route.rootSubscribed = false;
+            route.rootGeneration++;
+            const owners = [...route.counts.keys()].filter((hostId) => hostId !== LOCAL);
+            route.counts.clear();
+            return Promise.resolve(result).then(async () => {
+              try {
+                await Promise.all(owners.map(async (hostId) => {
+                  const link = route.open.get(hostId);
+                  if (link === undefined) throw routeUnavailable();
+                  const reply = await link.request("x-ahp-host/unsubscribe", { version: 1, channel: ROOT }, undefined, true);
+                  if (!isRecord(reply) || Object.keys(reply).length !== 1 || reply.version !== 1) throw routeUnavailable();
+                }));
+              } catch {
+                fail(route);
+                throw routeUnavailable();
+              }
+              return result;
             });
           }
           if (NEGOTIATION_METHODS.has(method)) {

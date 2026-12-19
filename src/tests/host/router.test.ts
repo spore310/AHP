@@ -130,7 +130,7 @@ const createFixture = async (options: FixtureOptions = {}) => {
       request(method, params, after, ordered = false) {
         link.requests.push({ method, params, after, ordered });
         const script = scripts.get(`${linkOptions.hostId} ${method}`);
-        const fallback = method === "initialize" ? {} : { from: linkOptions.hostId, method };
+        const fallback = method === "initialize" ? {} : method === "x-ahp-host/unsubscribe" ? { version: 1 } : { from: linkOptions.hostId, method };
         const reply = script === undefined
           ? Promise.resolve(method === "x-ahp-host/delivery/admit" ? { version: 1, admitted: true } : fallback)
           : script(params);
@@ -206,14 +206,20 @@ const createFixture = async (options: FixtureOptions = {}) => {
   const handlers: JsonRpcHandlers = {
     initialize: () => ({ protocolVersion: "1.0.0", serverSeq: 0, snapshots: [] }),
     fetchTurns: serveLocally("fetchTurns"),
-    subscribe: serveLocally("subscribe"),
+    subscribe: (params) => {
+      localCalls.push({ method: "subscribe", params });
+      return params !== undefined && "channel" in params && params.channel === "ahp-root://"
+        ? { snapshot: { resource: "ahp-root://", state: { activeSessions: 0 } } }
+        : { local: "subscribe" };
+    },
+    unsubscribe: serveLocally("unsubscribe"),
   };
   const wrapped = router.wrapHandlers(handlers);
   /** One public request. `settle` simulates the transport enqueueing its reply. */
-  const invoke = (method: string, params: Record<string, unknown>): { readonly reply: Promise<unknown>; readonly settle: () => void } => {
+  const invoke = (method: string, params: Record<string, unknown>, kind: "request" | "notification" = "request"): { readonly reply: Promise<unknown>; readonly settle: () => void } => {
     const listeners: ((settlement: ReplySettlement) => void)[] = [];
     const invocation: JsonRpcInvocation = {
-      kind: "request",
+      kind,
       onReplySettled(listener) {
         listeners.push(listener);
       },
@@ -268,6 +274,46 @@ const createFixture = async (options: FixtureOptions = {}) => {
 };
 
 describe("host router", () => {
+  it("fans root unsubscribe to every subscribed owner and subscribes afresh", async () => {
+    const fixture = await createFixture();
+    for (const host of ["host-b", "host-c"]) fixture.script(host, "subscribe", () => Promise.resolve({ snapshot: { resource: "ahp-root://", state: { activeSessions: 2 } } }));
+    await fixture.request("subscribe", { channel: "ahp-root://" });
+    await fixture.invoke("unsubscribe", { channel: "ahp-root://" }, "notification").reply;
+    for (const host of ["host-b", "host-c"]) {
+      expect(fixture.link(host).requests.filter((entry) => entry.method === "x-ahp-host/unsubscribe").map((entry) => entry.params)).toEqual([{ version: 1, channel: "ahp-root://" }]);
+      fixture.script(host, "subscribe", () => Promise.resolve({ snapshot: { resource: "ahp-root://", state: { activeSessions: 0 } } }));
+    }
+    expect(await fixture.request("subscribe", { channel: "ahp-root://" })).toMatchObject({ snapshot: { state: { activeSessions: 0 } } });
+    for (const host of ["host-b", "host-c"]) expect(fixture.sends(host, "subscribe")).toBe(2);
+  });
+
+  it("discards a held root action even after resubscription", async () => {
+    const fixture = await createFixture();
+    await fixture.request("subscribe", { channel: "ahp-root://" });
+    const confirmation = deferred();
+    fixture.pauseNextSettle(confirmation.promise);
+    fixture.notifyFrom("host-b", action(1, "ahp-root://"));
+    expect(fixture.router.stats().held).toBe(1);
+    await fixture.invoke("unsubscribe", { channel: "ahp-root://" }, "notification").reply;
+    await fixture.request("subscribe", { channel: "ahp-root://" });
+    confirmation.resolve();
+    await turn();
+    expect(fixture.frames).toEqual([]);
+  });
+
+  it.each([
+    ["owner error", () => Promise.reject(refusal("host-b"))],
+    ["transport failure or timeout", () => Promise.reject(routeUnavailable())],
+    ["older peer", () => Promise.reject(new RpcError(-32601, "Method not found"))],
+    ["malformed reply", () => Promise.resolve({ version: 1, extra: true })],
+  ])("resets when root cleanup returns %s", async (_label, answer) => {
+    const fixture = await createFixture();
+    await fixture.request("subscribe", { channel: "ahp-root://" });
+    fixture.script("host-b", "x-ahp-host/unsubscribe", answer);
+    await settled(fixture.invoke("unsubscribe", { channel: "ahp-root://" }, "notification").reply);
+    expect(fixture.router.stats().connections).toBe(0);
+    expect(fixture.contextCloses()).toBe(1);
+  });
   it("H5-01 routes by owner and returns the owner's reply; local sessions never leave the host", async () => {
     const here = sessionUri("here");
     const mine = sessionUri("mine");

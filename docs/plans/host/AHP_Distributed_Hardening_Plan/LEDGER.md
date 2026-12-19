@@ -9,7 +9,7 @@
 | [P00](packets/P00_Baseline_Reconciliation.md) | BLOCKED on DH00-03 | BASE-ENV | [P00 evidence](evidence/P00_INSPECTION.md) | Historical source hash mismatch | P01 exception granted |
 | [P01](packets/P01_Authority_Freshness.md) | VERIFIED | e54f308245dd | [P01 handoff](handoffs/P01.md) | None | Start P02 (record D05 first) |
 | [P02](packets/P02_Buffered_Delivery.md) | PARTIAL | 36a10c6d1ad2 | [P02 handoff](handoffs/P02.md) | Open parts of DH02-05, 06, 07, 08 | P03 exception granted; close the open parts in P04, P06, P07 |
-| [P03](packets/P03_Routing_Subscriptions.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P03](packets/P03_Routing_Subscriptions.md) | IN PROGRESS | 4bbfbec07513 | [P03 handoff](handoffs/P03.md) | DH03-03..10 not run; T17 process proof open | U2 aggregate failure, then U3-U6 |
 | [P04](packets/P04_Authorized_Pagination.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P05](packets/P05_Horizontal_Scaling.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P06](packets/P06_Lifecycle_Capacity_Ordering.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
@@ -23,7 +23,7 @@
 | Finding | State | Owner | Evidence/disposition |
 | --- | --- | --- | --- |
 | F01 | Local and remote held paths fixed and tested; replies and root counts remain | P01/P02 | Held output is rechecked at release (DH02-01, DH02-02) and remote held output needs the owner's answer (DH02-04). [P02 handoff](handoffs/P02.md) |
-| F02 | OPEN, historical diagnostic | P03 | Remote root unsubscribe absent |
+| F02 | FIXED in memory; independent-process proof open | P03 | Root unsubscribe is acknowledged by every participating owner or the connection is reset. [P03 handoff](handoffs/P03.md) |
 | F03 | OPEN, source and local catalogue measurement | P04 | Catalogue ceilings and unstable continuation |
 | F04 | OPEN, historical diagnostic | P03/P04 | Failed owner silently omitted |
 | F05 | Verified for the example review-role grant | P01/P02 | [Grant withdrawal, canonical restoration and acknowledgement](evidence/P01_VERIFICATION.md). Held unsolicited output awaits P02. |
