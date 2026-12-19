@@ -1,11 +1,40 @@
 import WebSocket from "ws";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { setTimeout as wait } from "node:timers/promises";
+import type { WebSocketConnectionContext } from "@websocket";
 
 import { createWebSocketServer } from "@websocket";
 
-import { FrameLog, responseWithId } from "./helpers";
+import { FrameLog, methodFrame, responseWithId } from "./helpers";
 
 describe("deferred request queue", () => {
+  it("DH02-10 settles immediate guarded delivery and refusal once on a single connection", async () => {
+    const connected = Promise.withResolvers<WebSocketConnectionContext>();
+    const server = createWebSocketServer({
+      host: "127.0.0.1", port: 0, handlers: {},
+      onConnection: (context) => { connected.resolve(context); },
+    });
+    const address = await server.start();
+    const socket = new WebSocket(`ws://127.0.0.1:${String(address.port)}/`);
+    const frames = new FrameLog(socket);
+    try {
+      const context = await connected.promise;
+      const delivered = vi.fn();
+      const refused = vi.fn();
+      const notification = { jsonrpc: "2.0" as const, method: "delivery-test", params: {} };
+      expect(context.send(notification, () => true, delivered)).toBe(true);
+      expect(await frames.waitFor(methodFrame("delivery-test"))).toEqual(notification);
+      expect(context.send(notification, () => false, refused)).toBe(false);
+      await wait(50);
+      expect(frames.frames.filter(methodFrame("delivery-test"))).toEqual([notification]);
+      expect(delivered).toHaveBeenCalledExactlyOnceWith("delivered");
+      expect(refused).toHaveBeenCalledExactlyOnceWith("refused");
+    } finally {
+      socket.terminate();
+      await server.stop();
+    }
+  });
+
   it.each(["request", "notification"])("waits for asynchronous preparation of a %s", async (kind) => {
     const entered = Promise.withResolvers<undefined>();
     const release = Promise.withResolvers<undefined>();

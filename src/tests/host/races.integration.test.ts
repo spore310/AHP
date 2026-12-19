@@ -1066,6 +1066,56 @@ describe("delivery races", () => {
     expect(watcher.actions(alpha).filter((action) => action.action.title === "Valid while held")).toHaveLength(1);
   });
 
+  it.each(["delivered", "refused"] as const)("DH02-03 reconciles replay after a held action is %s", async (scenario) => {
+    const cluster = await phase("create cluster", createCluster(["review-a", "review-b"], {}, false));
+    const { gates, armed } = gatesFor();
+    const owner = await phase("start owner", cluster.start("review-a", { routing: routingFor(cluster, "review-a", { connect: gatedLinks(gates) }) }));
+    await phase("start remote", cluster.start("review-b"));
+    armed();
+    const alpha = sessionUri(`replay-${scenario}`);
+    const beta = sessionUri(`replay-remote-${scenario}`);
+    const writer = await phase("connect writer", cluster.peer("review-a", "senior"));
+    const remote = await phase("connect remote", cluster.peer("review-b", "senior"));
+    await phase("create session", writer.call("createSession", { channel: alpha }));
+    await phase("create remote session", remote.call("createSession", { channel: beta }));
+    await phase("subscribe writer", writer.call("subscribe", { channel: alpha }));
+    const watcher = await phase("connect watcher", cluster.peer("review-a", "observer"));
+    await phase("subscribe watcher", watcher.call("subscribe", { channel: alpha }));
+    await phase("subscribe remote", watcher.call("subscribe", { channel: beta }));
+    const hold = gates.hold("forward:x-ahp-host/sync");
+    writer.notify("dispatchAction", title(alpha, "Held replay title"));
+    await phase("sync held", hold.reached);
+    await phase("action held", eventually(() => owner.host.routingStats().held > 0 ? true : undefined, "action held"));
+    const committed = await phase("writer observed held action", sawTitle(writer, alpha, "Held replay title"));
+    expect(titled(watcher, alpha, "Held replay title")).toBeUndefined();
+    if (scenario === "refused") {
+      watcher.notify("unsubscribe", { channel: alpha });
+      await phase("resubscribe watcher", watcher.call("subscribe", { channel: alpha }));
+    }
+    hold.release();
+    await phase("gate settled", eventually(() => owner.host.routingStats().held === 0 ? true : undefined, "gate settled"));
+    if (scenario === "delivered") {
+      const delivered = await phase("held action delivered", sawTitle(watcher, alpha, "Held replay title"));
+      expect(delivered.serverSeq).toBe(committed.serverSeq);
+    }
+    await phase("first watcher observation", new Promise((resolve) => setTimeout(resolve, 100)));
+    expect(watcher.actions(alpha).filter((action) => action.action.title === "Held replay title")).toHaveLength(scenario === "delivered" ? 1 : 0);
+    await phase("close watcher", watcher.close());
+    const fresh = await phase("connect fresh watcher", cluster.peer("review-a", "observer", `fresh-${scenario}`));
+    const snapshot = await phase("subscribe fresh watcher", fresh.call<Snapshot>("subscribe", { channel: alpha }));
+    expect(snapshot.snapshot.state.title).toBe("Held replay title");
+    expect(snapshot.snapshot.fromSeq).toBeGreaterThanOrEqual(committed.serverSeq);
+    await phase("replay observation", new Promise((resolve) => setTimeout(resolve, 100)));
+    expect(fresh.actions(alpha).filter((action) => action.action.title === "Held replay title")).toHaveLength(0);
+    writer.notify("dispatchAction", title(alpha, "After replay", 2));
+    const laterCommitted = await phase("writer observed later action", sawTitle(writer, alpha, "After replay"));
+    const later = await phase("later action delivered", sawTitle(fresh, alpha, "After replay"));
+    expect(later.serverSeq).toBe(laterCommitted.serverSeq);
+    expect(later.serverSeq).toBeGreaterThan(committed.serverSeq);
+    await phase("later observation", new Promise((resolve) => setTimeout(resolve, 100)));
+    expect(fresh.actions(alpha).filter((action) => action.action.title === "After replay")).toHaveLength(1);
+  }, 15_000);
+
   it("DH02-02 refuses an old held action after resubscribing to the same URI", async () => {
     const cluster = await createCluster(["review-a", "review-b"], {}, false);
     const { gates, armed } = gatesFor();
