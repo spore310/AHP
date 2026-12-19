@@ -9,14 +9,14 @@
 | [P00](packets/P00_Baseline_Reconciliation.md) | BLOCKED on DH00-03 | BASE-ENV | [P00 evidence](evidence/P00_INSPECTION.md) | Historical source hash mismatch | P01 exception granted |
 | [P01](packets/P01_Authority_Freshness.md) | VERIFIED | e54f308245dd | [P01 handoff](handoffs/P01.md) | None | Start P02 (record D05 first) |
 | [P02](packets/P02_Buffered_Delivery.md) | IN PROGRESS | b14b14a35a4b | [P02 handoff](handoffs/P02.md) | DH02-03..10 open | U2-U4 |
-| [P03](packets/P03_Routing_Subscriptions.md) | NOT STARTED | Not yet captured locally | — | DH02-03..10 open | U2-U4 |
-| [P04](packets/P04_Authorized_Pagination.md) | NOT STARTED | Not yet captured locally | — | DH02-03..10 open | U2-U4 |
-| [P05](packets/P05_Horizontal_Scaling.md) | NOT STARTED | Not yet captured locally | — | DH02-03..10 open | U2-U4 |
-| [P06](packets/P06_Lifecycle_Capacity_Ordering.md) | NOT STARTED | Not yet captured locally | — | DH02-03..10 open | U2-U4 |
-| [P07](packets/P07_Work_Tools_Recovery.md) | NOT STARTED | Not yet captured locally | — | DH02-03..10 open | U2-U4 |
-| [P08](packets/P08_Production_Deployment.md) | NOT STARTED | Not yet captured locally | — | DH02-03..10 open | U2-U4 |
-| [P09](packets/P09_Conformance_Review.md) | NOT STARTED | Not yet captured locally | — | DH02-03..10 open | U2-U4 |
-| [P10](packets/P10_Archive_Final_Handoff.md) | NOT STARTED | Not yet captured locally | — | DH02-03..10 open | U2-U4 |
+| [P03](packets/P03_Routing_Subscriptions.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P04](packets/P04_Authorized_Pagination.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P05](packets/P05_Horizontal_Scaling.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P06](packets/P06_Lifecycle_Capacity_Ordering.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P07](packets/P07_Work_Tools_Recovery.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P08](packets/P08_Production_Deployment.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P09](packets/P09_Conformance_Review.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P10](packets/P10_Archive_Final_Handoff.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 
 ## Finding disposition
 
