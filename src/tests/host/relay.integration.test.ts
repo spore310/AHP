@@ -109,6 +109,41 @@ function memberB(cluster: Cluster) {
 }
 
 describe("internal host endpoint", () => {
+  it("DH03-09 refuses a proof for another purpose before accepting a relay", async () => {
+    const cluster = await createCluster(["review-a", "review-b"]);
+    const forwarded = forwardedFor("senior");
+    const { admission } = memberB(cluster);
+    const { instanceId, generation } = cluster.node("review-b").host.status();
+    const proof = admission.sign({ instanceId: instanceId ?? "", generation: generation ?? "", audience: "review-a", purpose: "probe", bind: bindDigest(forwarded) });
+    captured.context = undefined;
+    expect((await dial(cluster.endpoints.get("review-a") ?? "", { [PROOF]: proof, [FORWARDED]: forwarded })).accepted).toBe(false);
+    expect(captured.context).toBeUndefined();
+  });
+  it("DH03-09 does not forward a relayed request to a second owner", async () => {
+    const cluster = await createCluster(["review-a", "review-b", "review-c"]);
+    const owner = await cluster.peer("review-c", "senior");
+    const channel = sessionUri("no-second-hop");
+    await owner.call("createSession", { channel });
+    const forwarded = forwardedFor("senior");
+    const socket = (await dial(cluster.endpoints.get("review-a") ?? "", { [PROOF]: memberB(cluster).sign(forwarded), [FORWARDED]: forwarded })).socket;
+    if (!socket) throw new Error("Expected relay connection");
+    expect((await rpc(socket, 2, "subscribe", { channel })).error).toBeDefined();
+    expect(cluster.node("review-a").host.routingStats().links).toBe(0);
+  });
+  it("DH03-09 refuses oversized forwarded headers and relay frames", async () => {
+    const cluster = await createCluster(["review-a", "review-b"]);
+    const endpoint = cluster.endpoints.get("review-a") ?? "";
+    const oversized = "a".repeat(8_193);
+    captured.context = undefined;
+    expect((await dial(endpoint, { [PROOF]: memberB(cluster).sign(oversized), [FORWARDED]: oversized })).accepted).toBe(false);
+    expect(captured.context).toBeUndefined();
+    const forwarded = forwardedFor("senior");
+    const socket = (await dial(endpoint, { [PROOF]: memberB(cluster).sign(forwarded), [FORWARDED]: forwarded })).socket;
+    if (!socket) throw new Error("Expected relay connection");
+    const closed = new Promise<number>((resolve) => socket.once("close", resolve));
+    socket.send("a".repeat(1_048_577));
+    expect(await closed).toBe(1009);
+  });
   it("reports route unavailable when the owner refuses relayed caller setup", async () => {
     const cluster = await createCluster(["review-a", "review-b"]);
     const owner = await cluster.peer("review-a", "senior");
@@ -136,8 +171,16 @@ describe("internal host endpoint", () => {
       rows.push(frameToText(data));
     });
     expect((await rpc(socket, 2, "subscribe", { channel: "ahp-root://" })).error).toBeUndefined();
-    expect((await rpc(socket, 7, "x-ahp-host/unsubscribe", { version: 1, channel: "ahp-root://", extra: true })).error).toBeDefined();
-    expect((await rpc(socket, 8, "x-ahp-host/unsubscribe", { version: 1, channel: "" })).error).toBeDefined();
+    const malformed = [
+      { version: 2, channel: "ahp-root://" }, { version: 1, channel: "ahp-root://", extra: true },
+      { version: 1, channel: 1 }, { version: 1, channel: "a".repeat(2049) }, { version: 1, channel: "" },
+    ];
+    for (const [index, params] of malformed.entries()) {
+      expect((await rpc(socket, 10 + index, "x-ahp-host/unsubscribe", params)).error).toBeDefined();
+      const title = `still subscribed ${String(index)}`;
+      owner.notify("dispatchAction", { channel: alpha, clientSeq: index + 1, action: { type: "session/titleChanged", title } });
+      await eventually(() => rows.some((row) => row.includes(title)) ? true : undefined, `root row after malformed unsubscribe ${String(index)}`);
+    }
     captured.failUnsubscribe = true;
     try {
       expect((await rpc(socket, 3, "x-ahp-host/unsubscribe", { version: 1, channel: "ahp-root://" })).error).toBeDefined();
@@ -145,11 +188,11 @@ describe("internal host endpoint", () => {
     } finally {
       captured.failUnsubscribe = false;
     }
-    owner.notify("dispatchAction", { channel: alpha, clientSeq: 1, action: { type: "session/titleChanged", title: "still subscribed" } });
-    await eventually(() => rows.some((row) => row.includes("still subscribed")) ? true : undefined, "root row after failed cleanup");
+    owner.notify("dispatchAction", { channel: alpha, clientSeq: 6, action: { type: "session/titleChanged", title: "handler failure retained subscription" } });
+    await eventually(() => rows.some((row) => row.includes("handler failure retained subscription")) ? true : undefined, "root row after failed cleanup");
     expect((await rpc(socket, 5, "x-ahp-host/unsubscribe", { version: 1, channel: "ahp-root://" })).result).toEqual({ version: 1 });
     expect((await rpc(socket, 6, "x-ahp-host/unsubscribe", { version: 1, channel: "ahp-root://" })).result).toEqual({ version: 1 });
-    owner.notify("dispatchAction", { channel: alpha, clientSeq: 2, action: { type: "session/titleChanged", title: "after cleanup" } });
+    owner.notify("dispatchAction", { channel: alpha, clientSeq: 7, action: { type: "session/titleChanged", title: "after cleanup" } });
     await new Promise((resolve) => setTimeout(resolve, 500));
     expect(rows.some((row) => row.includes("after cleanup"))).toBe(false);
   });

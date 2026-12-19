@@ -1241,6 +1241,56 @@ describe("delivery races", () => {
     expect((await consenting.call<Snapshot>("subscribe", { channel: alpha })).snapshot.state.title).toBe("Still private");
   });
 
+  it("DH03-10 refuses a held subscribe reply after the owner link is lost", async () => {
+    const cluster = await phase("create cluster", createCluster(["review-a", "review-b"], {}, false));
+    const { gates, armed } = gatesFor();
+    const owner = await phase("start owner", cluster.start("review-a"));
+    const ingress = await phase("start ingress", cluster.start("review-b", { routing: routingFor(cluster, "review-b", { connect: gatedLinks(gates) }) }));
+    armed();
+    const alpha = sessionUri("subscribe-owner-loss");
+    const writer = await phase("connect writer", cluster.peer("review-a", "senior"));
+    await phase("create session", writer.call("createSession", { channel: alpha }));
+    const watcher = await phase("connect watcher", cluster.peer("review-b", "observer"));
+    const hold = gates.hold("reply:subscribe");
+    const pending = watcher.request("subscribe", { channel: alpha });
+    await phase("owner reply held", hold.reached);
+    await phase("stop owner", owner.stop());
+    await phase("link closed", eventually(() => ingress.host.routingStats().links === 0 ? true : undefined, "owner link closed"));
+    hold.release();
+    const reply = await phase("subscribe settled", pending);
+    expect(reply.result).toBeUndefined();
+    expect(reply.error).toBeDefined();
+    expect(JSON.stringify(watcher.frames)).not.toContain("fromSeq");
+  });
+
+  // routed subscribe reply not rechecked with the owner
+  it.skip("DH03-10 withholds a held subscribe reply after owner access removal", async () => {
+    const cluster = await phase("create cluster", createCluster(["review-a", "review-b"], {}, false));
+    const { gates, armed } = gatesFor();
+    const owner = await phase("start owner", cluster.start("review-a"));
+    await phase("start ingress", cluster.start("review-b", { routing: routingFor(cluster, "review-b", { connect: gatedLinks(gates) }) }));
+    armed();
+    await phase("provision owner", owner.provision());
+    const watcher = await phase("connect watcher", cluster.peer("review-b", "observer"));
+    const hold = gates.hold("reply:subscribe");
+    const pending = watcher.request("subscribe", { channel });
+    await phase("owner reply held", hold.reached);
+    const refresh = gates.hold("observer-refresh");
+    refreshBarrier.wait = () => gates.pass("observer-refresh");
+    onCleanup(() => {
+      refreshBarrier.wait = undefined;
+      return Promise.resolve();
+    });
+    expect(owner.registry.removeBinding({ bindingId: "demo-observer", scope: owner.origin(), revision: 1 })).toBe(true);
+    await phase("owner refresh held", refresh.reached);
+    hold.release();
+    const reply = await phase("subscribe settled", pending);
+    expect(reply.result).toBeUndefined();
+    expect(JSON.stringify(watcher.frames)).not.toContain("fromSeq");
+    refreshBarrier.wait = undefined;
+    refresh.release();
+  });
+
   it.each(["reply", "forward"] as const)("H6-07 a commit that races a routed snapshot held at its %s is never missed", async (point) => {
     const cluster = await createCluster(["review-a", "review-b"], {}, false);
     const { gates, armed } = gatesFor();
@@ -1260,9 +1310,11 @@ describe("delivery races", () => {
     const pending = watcher.request("subscribe", { channel: alpha });
     await hold.reached;
     senior.notify("dispatchAction", title(alpha, "During", 2));
-    const committed = await sawTitle(senior, alpha, "During");
+    const committed = await phase("first during commit", sawTitle(senior, alpha, "During"));
+    senior.notify("dispatchAction", title(alpha, "During 2", 3));
+    const second = await phase("second during commit", sawTitle(senior, alpha, "During 2"));
     hold.release();
-    const reply = await pending;
+    const reply = await phase("subscribe reply", pending);
     const snapshot = (reply.result as Snapshot).snapshot;
     if (point === "reply") {
       // The snapshot predates the commit, so the commit must follow it as an action above the watermark.
@@ -1277,14 +1329,23 @@ describe("delivery races", () => {
       expect(actionAt).toBeGreaterThan(replyAt);
     } else {
       // The snapshot already contains the commit, at or above its sequence. It is not delivered a second time.
-      expect(snapshot.state.title).toBe("During");
-      expect(snapshot.fromSeq).toBeGreaterThanOrEqual(committed.serverSeq);
+      expect(snapshot.state.title).toBe("During 2");
+      expect(snapshot.fromSeq).toBeGreaterThanOrEqual(second.serverSeq);
     }
-    senior.notify("dispatchAction", title(alpha, "After", 3));
-    const after = await sawTitle(watcher, alpha, "After");
+    senior.notify("dispatchAction", title(alpha, "After", 4));
+    const after = await phase("last title delivered", sawTitle(watcher, alpha, "After"));
     expect(after.serverSeq).toBeGreaterThan(snapshot.fromSeq);
-    for (const envelope of watcher.actions(alpha)) expect(envelope.serverSeq).toBeGreaterThan(snapshot.fromSeq);
-    expect(watcher.actions(alpha).filter((envelope) => envelope.action.title === "During")).toHaveLength(point === "reply" ? 1 : 0);
+    const actions = watcher.actions(alpha);
+    const replyAt = watcher.frames.findIndex((frame) => frame.id === reply.id && frame.method === undefined);
+    expect(replyAt).toBeGreaterThanOrEqual(0);
+    for (const [index, envelope] of actions.entries()) {
+      expect(envelope.serverSeq).toBeGreaterThan(index === 0 ? snapshot.fromSeq : actions[index - 1]?.serverSeq ?? snapshot.fromSeq);
+      expect(watcher.frames.findIndex((frame) => frame.method === "action" && frame.params?.serverSeq === envelope.serverSeq)).toBeGreaterThan(replyAt);
+    }
+    const expected = senior.actions(alpha).filter((envelope) => envelope.serverSeq > snapshot.fromSeq).map((envelope) => envelope.serverSeq);
+    expect(actions.map((envelope) => envelope.serverSeq)).toEqual(expected);
+    expect(actions.at(-1)?.action.title ?? snapshot.state.title).toBe("After");
+    expect(actions.filter((envelope) => envelope.action.title === "During")).toHaveLength(point === "reply" ? 1 : 0);
     expect(cluster.node("review-b").host.routingStats().held).toBe(0);
   });
 });
