@@ -207,7 +207,8 @@ export const createHostRouter = (options: HostRouterOptions & {
       if (link === undefined || identity === undefined) return false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const timeoutMs = Math.max(1, options.orderTimeoutMs - 1);
+        // Well inside the gate's own stall deadline, so a silent owner refuses this item instead of ending the connection.
+        const timeoutMs = Math.max(1, Math.floor(options.orderTimeoutMs / 2));
         const reply = await Promise.race([
           link.request("x-ahp-host/delivery/admit", { version: 1, ...identity }, undefined, false, timeoutMs),
           new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),

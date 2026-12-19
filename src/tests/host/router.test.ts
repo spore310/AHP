@@ -520,7 +520,7 @@ describe("host router", () => {
 
   it.each(["refused", "unsupported", "malformed", "timeout"] as const)("refuses a held remote action on %s admission and continues in order", async (outcome) => {
     const remote = sessionUri("admission");
-    const fixture = await createFixture({ orderTimeoutMs: 100 });
+    const fixture = await createFixture({ orderTimeoutMs: 400 });
     fixture.store.set(remote, "host-b");
     await fixture.request("fetchTurns", { channel: remote });
     const confirmation = deferred();
@@ -532,7 +532,8 @@ describe("host router", () => {
     });
     fixture.notifyFrom("host-b", action(11, remote));
     confirmation.resolve();
-    if (outcome === "timeout") await new Promise((resolve) => setTimeout(resolve, 150));
+    // The request gives up at half the order timeout (200 ms), well before the gate would stall (400 ms).
+    if (outcome === "timeout") await new Promise((resolve) => setTimeout(resolve, 300));
     await turn();
     expect(fixture.frames).toEqual([]);
     expect(fixture.link("host-b").requests).toContainEqual(expect.objectContaining({ method: "x-ahp-host/delivery/admit", params: { version: 1, method: "action", scope: remote, serverSeq: 11 } }));

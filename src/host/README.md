@@ -223,7 +223,8 @@ that owner answers the private request
 its `channel` or `subscriptionId`, and its `serverSeq`. The owner keeps a
 bounded entry per relayed notification (at most 1,024 per relayed connection,
 expiring after `orderTimeoutMs`), reruns the producer's guard and answers once.
-A missing or expired entry, a refusal, a timeout, a malformed answer, a lost
+A missing or expired entry, a refusal, no answer within half of
+`orderTimeoutMs`, a malformed answer, a lost
 link or a peer that does not know the request all mean the notification is not
 sent; later notifications keep their sequence values. Notifications that did
 not wait, and those without a `serverSeq`, are sent on the local checks alone.
