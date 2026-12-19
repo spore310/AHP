@@ -787,6 +787,42 @@ describe("delivery races", () => {
     expect(watcher.closed).toBe(false);
   }, 15_000);
 
+  it("DH02-05 refuses a snapshot constructed for an earlier session incarnation", async () => {
+    const cluster = await phase("create cluster", createCluster(["review-a"], {}, false));
+    const { gates, armed } = gatesFor();
+    const owner = await phase("start owner", cluster.start("review-a"));
+    armed();
+    await phase("provision owner", owner.provision());
+    const writer = await phase("connect writer", cluster.peer("review-a", "senior"));
+    await phase("subscribe writer", writer.call("subscribe", { channel }));
+    writer.notify("dispatchAction", title(channel, "Old incarnation"));
+    await phase("old title committed", sawTitle(writer, channel, "Old incarnation"));
+    writer.notify("unsubscribe", { channel });
+    await phase("writer unsubscribed", writer.call("ping", { channel: "ahp-root://" }));
+    const watcher = await phase("connect watcher", cluster.peer("review-a", "observer"));
+    const hold = gates.hold("incarnation-snapshot");
+    refreshBarrier.after = () => gates.pass("incarnation-snapshot");
+    onCleanup(() => {
+      refreshBarrier.after = undefined;
+      return Promise.resolve();
+    });
+    const pending = watcher.request("subscribe", { channel });
+    await phase("snapshot constructed", hold.reached);
+    await phase("dispose old session", writer.call("disposeSession", { channel }));
+    await phase("create new session", writer.call("createSession", { channel }));
+    refreshBarrier.after = undefined;
+    hold.release();
+    const reply = await phase("held reply", pending);
+    expect(reply.result).toBeUndefined();
+    expect(reply.error).toBeDefined();
+    expect(JSON.stringify(reply)).not.toContain("Old incarnation");
+    expect(JSON.stringify(reply)).not.toContain("fromSeq");
+    const freshWatcher = await phase("connect fresh watcher", cluster.peer("review-a", "observer", "fresh-incarnation"));
+    const fresh = await phase("fresh subscribe", freshWatcher.call<Snapshot>("subscribe", { channel }));
+    expect(fresh.snapshot.state.title).not.toBe("Old incarnation");
+    expect(fresh.snapshot.state.lifecycle).toBe("ready");
+  }, 15_000);
+
   it("DH02-05 refuses a local snapshot reply when its resource binding is revoked after construction", async () => {
     const cluster = await createCluster(["review-a"], {}, false);
     const { gates, armed } = gatesFor();
