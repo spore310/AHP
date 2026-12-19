@@ -78,6 +78,9 @@ export const createHostRouter = (options: HostRouterOptions & {
   let members: { readonly rows: readonly HostMember[]; readonly at: number } | undefined;
   let closed = false;
   const isClosed = (): boolean => closed;
+  const purgeListCursors = (route: Route, now: number): void => {
+    for (const [id, state] of route.listCursors) if (state.expires <= now) route.listCursors.delete(id);
+  };
 
   const activeMembers = async (fresh = false): Promise<readonly HostMember[]> => {
     const coordination = options.coordination();
@@ -503,8 +506,7 @@ export const createHostRouter = (options: HostRouterOptions & {
   };
   const list = async (route: Route, handler: JsonRpcHandler, params: JsonRpcParams, context: WebSocketConnectionContext, invocation: JsonRpcInvocation): Promise<unknown> => {
     if (!isRecord(params)) return handler(params, context, invocation);
-    const now = Date.now();
-    for (const [id, state] of route.listCursors) if (state.expires <= now) route.listCursors.delete(id);
+    purgeListCursors(route, Date.now());
     const id = typeof params.cursor === "string" ? params.cursor : undefined;
     const prior = id === undefined ? undefined : route.listCursors.get(id);
     if (prior !== undefined) route.listCursors.delete(id as string);
@@ -544,17 +546,53 @@ export const createHostRouter = (options: HostRouterOptions & {
     }
     const digests = groups.map((rows) => bindDigest(JSON.stringify(rows)));
     if (prior !== undefined && (digests.length !== prior.digests.length || digests.some((digest, index) => digest !== prior.digests[index]))) throw new ResourceViewListError("cursor");
-    const merged = prior?.items ?? groups.flat().sort((left, right) => {
+    const owners = [coordination?.hostId, ...remotes.map((member) => member.hostId)];
+    const occurrences = new Map<string, Set<number>>();
+    for (const [index, rows] of groups.entries()) {
+      for (const row of rows) {
+        const uri = text(row.resource);
+        if (uri === undefined) continue;
+        const indices = occurrences.get(uri) ?? new Set<number>();
+        indices.add(index);
+        occurrences.set(uri, indices);
+      }
+    }
+    const selected = new Map<string, number>();
+    try {
+      for (const [uri, indices] of occurrences) {
+        if (indices.size < 2) continue;
+        const hostId = await owner({ sessionUri: uri }, true, true);
+        const index = owners.indexOf(hostId);
+        if (hostId === undefined || !indices.has(index)) throw routeUnavailable();
+        selected.set(uri, index);
+      }
+    } catch {
+      if (prior !== undefined) throw new ResourceViewListError("cursor");
+      throw routeUnavailable();
+    }
+    const merged = groups.flatMap((rows, index) => rows.filter((row) => {
+      const uri = text(row.resource);
+      const chosen = uri === undefined ? undefined : selected.get(uri);
+      return chosen === undefined || chosen === index;
+    })).sort((left, right) => {
       const a = String(left.modifiedAt);
       const b = String(right.modifiedAt);
       if (a !== b) return a < b ? 1 : -1;
       return String(left.resource) < String(right.resource) ? -1 : String(left.resource) > String(right.resource) ? 1 : 0;
     });
+    if (prior !== undefined && bindDigest(JSON.stringify(merged)) !== bindDigest(JSON.stringify(prior.items))) throw new ResourceViewListError("cursor");
     if (merged.length > LIST_BUDGET) throw new ResourceViewListError(prior === undefined ? "budget" : "cursor");
     const offset = prior?.offset ?? 0;
     const page = merged.slice(offset, limit === undefined ? undefined : offset + limit);
     const next = offset + page.length;
     if (limit === undefined || next >= merged.length) return { items: page };
+    let liveCursors = 0;
+    const now = Date.now();
+    for (const current of routes.values()) {
+      purgeListCursors(current, now);
+      liveCursors += current.listCursors.size;
+    }
+    if (liveCursors >= 1_024) throw new ResourceViewListError(prior === undefined ? "budget" : "cursor");
     if (route.listCursors.size >= 8) {
       const oldest = route.listCursors.keys().next().value;
       if (oldest !== undefined) route.listCursors.delete(oldest);
@@ -711,6 +749,8 @@ export const createHostRouter = (options: HostRouterOptions & {
       return { connections: routes.size, links, pending, held };
     },
     async reconcile() {
+      const now = Date.now();
+      for (const route of routes.values()) purgeListCursors(route, now);
       await Promise.all([...routes.values()].filter((route) => route.rootSubscribed && !route.closed).map(async (route) => {
         try {
           await rootOperation(route, async () => {

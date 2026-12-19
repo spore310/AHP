@@ -17,7 +17,7 @@ const CONNECTION = "connection-1";
 const PROOF = "x-ahp-host-proof";
 const FORWARDED = "x-ahp-host-forwarded";
 const SYNC = "x-ahp-host/sync";
-const ENDPOINTS: Readonly<Record<string, string>> = { "host-b": "ws://b.test/", "host-c": "ws://c.test/" };
+const ENDPOINTS: Readonly<Record<string, string>> = { "host-b": "ws://b.test/", "host-c": "ws://c.test/", "host-d": "ws://d.test/", "host-e": "ws://e.test/" };
 const INITIALIZE = { channel: "ahp-root://", clientId: "c", protocolVersions: ["1.0.0"] };
 const REFUSAL_CODE = -32600;
 const REFUSAL_MESSAGE = "Protected view unavailable";
@@ -39,6 +39,7 @@ interface FixtureOptions {
   readonly local?: readonly string[];
   readonly orderTimeoutMs?: number;
   readonly noCoordination?: boolean;
+  readonly extraOwners?: boolean;
 }
 
 const routers: HostRouter[] = [];
@@ -86,11 +87,17 @@ const decodeForwarded = (value: string | undefined): unknown => {
  * ownership store, scripted links instead of sockets, and one attached public connection.
  */
 const createFixture = async (options: FixtureOptions = {}) => {
-  const credentials = { a: generateHostCredential("host-a-key"), b: generateHostCredential("host-b-key"), c: generateHostCredential("host-c-key") };
+  const credentials = { a: generateHostCredential("host-a-key"), b: generateHostCredential("host-b-key"), c: generateHostCredential("host-c-key"), d: generateHostCredential("host-d-key"), e: generateHostCredential("host-e-key") };
   const policy: NamespacePolicy = { namespaceId: NAMESPACE, revision: POLICY_REVISION, members: [
     { hostId: "host-a", credentials: [credentials.a.verifier] },
     { hostId: "host-b", credentials: [credentials.b.verifier], endpoints: ["ws://b.test/"] },
     { hostId: "host-c", credentials: [credentials.c.verifier], endpoints: ["ws://c.test/"] },
+    ...(options.extraOwners
+      ? [
+          { hostId: "host-d", credentials: [credentials.d.verifier], endpoints: ["ws://d.test/"] },
+          { hostId: "host-e", credentials: [credentials.e.verifier], endpoints: ["ws://e.test/"] },
+        ]
+      : []),
   ] };
   const admit = (hostId: string, key: keyof typeof credentials): HostAdmission => createHostAdmission({ hostId, policy, credential: credentials[key].credential });
   const admissions = { a: admit("host-a", "a"), b: admit("host-b", "b"), c: admit("host-c", "c") };
@@ -100,7 +107,7 @@ const createFixture = async (options: FixtureOptions = {}) => {
   const lookups: Locator[] = [];
   const resourceLookups: string[] = [];
   const pausedLookups: Promise<SessionLocation | undefined>[] = [];
-  const rows = [...(options.members ?? ((defaults) => defaults))([member("host-a"), member("host-b"), member("host-c")])];
+  const rows = [...(options.members ?? ((defaults) => defaults))([member("host-a"), member("host-b"), member("host-c"), ...(options.extraOwners ? [member("host-d"), member("host-e")] : [])])];
   let memberReads = 0;
   let failMembers = false;
   const coordination: Pick<HostCoordination, "hostId" | "instanceId" | "generation" | "members" | "locate" | "locateResource"> = {
@@ -242,7 +249,7 @@ const createFixture = async (options: FixtureOptions = {}) => {
   };
   const wrapped = router.wrapHandlers(handlers);
   /** One public request. `settle` simulates the transport enqueueing its reply. */
-  const invoke = (method: string, params: Record<string, unknown>, kind: "request" | "notification" = "request"): { readonly reply: Promise<unknown>; readonly settle: () => void } => {
+  const invoke = (method: string, params: Record<string, unknown>, kind: "request" | "notification" = "request", currentContext = context): { readonly reply: Promise<unknown>; readonly settle: () => void } => {
     const listeners: ((settlement: ReplySettlement) => void)[] = [];
     const invocation: JsonRpcInvocation = {
       kind,
@@ -255,7 +262,7 @@ const createFixture = async (options: FixtureOptions = {}) => {
     assert.ok(handler !== undefined, `no handler for ${method}`);
     // A handler may answer synchronously, with a promise, or by throwing.
     const reply = new Promise<unknown>((resolve) => {
-      resolve(handler(params, context, invocation));
+      resolve(handler(params, currentContext, invocation));
     });
     return { reply, settle: () => {
       for (const listener of listeners.splice(0)) listener({ outcome: "success", responseSent: true });
@@ -270,6 +277,26 @@ const createFixture = async (options: FixtureOptions = {}) => {
 
   return {
     admissions, router, context, store, lookups, resourceLookups, connects, frames, settles, localCalls, invoke, request, rows,
+    connection: async (connectionId: string) => {
+      const callbacks: (() => void)[] = [];
+      const nextContext: WebSocketConnectionContext = { ...context, connectionId, send: () => true, onClose: (handler) => {
+        callbacks.push(handler);
+      } };
+      await router.wrapSetup({ prepare: () => Promise.resolve(preparedStub) }).prepare({
+        handshake: { headers: options.handshakeHeaders ?? { authorization: "Bearer user-token" } },
+        fence: { connectionId, connectionGeneration: 1 }, authRevision: "r", signal: new AbortController().signal,
+      });
+      router.attach(nextContext);
+      const initialization = invoke("initialize", INITIALIZE, "request", nextContext);
+      await initialization.reply.finally(initialization.settle);
+      return {
+        request: (method: string, params: Record<string, unknown>) => {
+          const call = invoke(method, params, "request", nextContext);
+          return call.reply.finally(call.settle);
+        },
+        close: () => { for (const callback of callbacks.splice(0)) callback(); },
+      };
+    },
     memberReads: () => memberReads,
     failMembers: (fail: boolean) => { failMembers = fail; },
     link: (hostId: string): FakeLink => {
@@ -699,6 +726,87 @@ describe("host router", () => {
     expect(seen).toEqual([...a, ...b]);
   });
 
+  it("DH04 selects the current owner when owners list the same session", async () => {
+    const fixture = await createFixture();
+    const uri = sessionUri("transfer");
+    fixture.store.set(uri, "host-b");
+    fixture.scriptLocal("listSessions", () => ({ items: [{ resource: uri, modifiedAt: "1", title: "old" }] }));
+    fixture.script("host-b", "listSessions", () => Promise.resolve({ items: [{ resource: uri, modifiedAt: "2", title: "current" }] }));
+    expect(await fixture.request("listSessions", { channel: "ahp-root://" })).toEqual({ items: [{ resource: uri, modifiedAt: "2", title: "current" }] });
+    expect(fixture.lookups).toContainEqual({ sessionUri: uri });
+  });
+
+  it.each(["missing", "other", "failure"] as const)("DH04 refuses duplicate owners when location is %s", async (mode) => {
+    const fixture = await createFixture();
+    const uri = sessionUri("transfer");
+    fixture.scriptLocal("listSessions", () => ({ items: [{ resource: uri, modifiedAt: "2" }, { resource: sessionUri("other"), modifiedAt: "1" }] }));
+    fixture.script("host-b", "listSessions", () => Promise.resolve({ items: [{ resource: uri, modifiedAt: "2" }] }));
+    fixture.store.set(uri, "host-b");
+    const first = await fixture.request("listSessions", { channel: "ahp-root://", limit: 1 }) as { nextCursor: string };
+    if (mode === "missing") fixture.store.delete(uri);
+    if (mode === "other") fixture.store.set(uri, "host-c");
+    if (mode === "failure") fixture.pauseNextLookup(Promise.reject(new Error("unavailable")));
+    const later = rejection(await settled(fixture.request("listSessions", { channel: "ahp-root://", limit: 1, cursor: first.nextCursor })));
+    expect([later.code, later.message]).toEqual([-32602, "Cursor expired"]);
+    if (mode === "failure") fixture.pauseNextLookup(Promise.reject(new Error("unavailable")));
+    const initial = rejection(await settled(fixture.request("listSessions", { channel: "ahp-root://", limit: 1 })));
+    expect([initial.code, initial.message]).toEqual([routeUnavailable().code, routeUnavailable().message]);
+  });
+
+  it("DH04 forwards a remote owner budget error", async () => {
+    const fixture = await createFixture();
+    fixture.script("host-b", "listSessions", () => Promise.reject(new RpcError(-32602, "List budget exceeded; use an explicit limit")));
+    const error = rejection(await settled(fixture.request("listSessions", { channel: "ahp-root://" })));
+    expect([error.code, error.message]).toEqual([-32602, "List budget exceeded; use an explicit limit"]);
+  });
+
+  it.each(["join", "leave"] as const)("DH04 resets when an owner %ss mid-walk", async (change) => {
+    const fixture = await createFixture(change === "join" ? { members: (rows) => rows.filter((row) => row.hostId !== "host-c") } : {});
+    fixture.script("host-b", "listSessions", () => Promise.resolve({ items: [{ resource: sessionUri("a"), modifiedAt: "1" }, { resource: sessionUri("b"), modifiedAt: "1" }] }));
+    const first = await fixture.request("listSessions", { channel: "ahp-root://", limit: 1 }) as { nextCursor: string };
+    if (change === "join") fixture.rows.push(member("host-c"));
+    else fixture.rows.splice(fixture.rows.findIndex((row) => row.hostId === "host-c"), 1);
+    const error = rejection(await settled(fixture.request("listSessions", { channel: "ahp-root://", limit: 1, cursor: first.nextCursor })));
+    expect([error.code, error.message]).toEqual([-32602, "Cursor expired"]);
+  });
+
+  it("DH04 orders equal timestamps by URI across pages", async () => {
+    const fixture = await createFixture();
+    fixture.scriptLocal("listSessions", () => ({ items: [{ resource: sessionUri("z"), modifiedAt: "1" }] }));
+    fixture.script("host-b", "listSessions", () => Promise.resolve({ items: [{ resource: sessionUri("a"), modifiedAt: "1" }, { resource: sessionUri("m"), modifiedAt: "1" }] }));
+    const first = await fixture.request("listSessions", { channel: "ahp-root://", limit: 2 }) as { items: { resource: string }[]; nextCursor: string };
+    const second = await fixture.request("listSessions", { channel: "ahp-root://", limit: 2, cursor: first.nextCursor }) as { items: { resource: string }[] };
+    expect([...first.items, ...second.items].map((item) => item.resource)).toEqual([sessionUri("a"), sessionUri("m"), sessionUri("z")]);
+  });
+
+  it("DH04 rejects a cursor with a different limit", async () => {
+    const fixture = await createFixture();
+    fixture.script("host-b", "listSessions", () => Promise.resolve({ items: [{ resource: sessionUri("a"), modifiedAt: "2" }, { resource: sessionUri("b"), modifiedAt: "1" }] }));
+    const first = await fixture.request("listSessions", { channel: "ahp-root://", limit: 1 }) as { nextCursor: string };
+    const error = rejection(await settled(fixture.request("listSessions", { channel: "ahp-root://", limit: 2, cursor: first.nextCursor })));
+    expect([error.code, error.message]).toEqual([-32602, "Cursor expired"]);
+  });
+
+  it("DH04 rejects a merged catalogue over 4096 rows from bounded owners", async () => {
+    const fixture = await createFixture({ extraOwners: true });
+    const rows = (prefix: string) => Array.from({ length: 820 }, (_, i) => ({ resource: sessionUri(`${prefix}-${String(i)}`), modifiedAt: "1" }));
+    fixture.scriptLocal("listSessions", () => ({ items: rows("a") }));
+    for (const host of ["host-b", "host-c", "host-d", "host-e"]) fixture.script(host, "listSessions", () => Promise.resolve({ items: rows(host) }));
+    const error = rejection(await settled(fixture.request("listSessions", { channel: "ahp-root://", limit: 1 })));
+    expect([error.code, error.message]).toEqual([-32602, "List budget exceeded; use an explicit limit"]);
+  });
+
+  it("DH04 clears continuations when a connection closes", async () => {
+    const fixture = await createFixture();
+    fixture.script("host-b", "listSessions", () => Promise.resolve({ items: [{ resource: sessionUri("a"), modifiedAt: "2" }, { resource: sessionUri("b"), modifiedAt: "1" }] }));
+    const old = await fixture.connection("reused");
+    const first = await old.request("listSessions", { channel: "ahp-root://", limit: 1 }) as { nextCursor: string };
+    old.close();
+    const replacement = await fixture.connection("reused");
+    const error = rejection(await settled(replacement.request("listSessions", { channel: "ahp-root://", limit: 1, cursor: first.nextCursor })));
+    expect([error.code, error.message]).toEqual([-32602, "Cursor expired"]);
+  });
+
   it("DH04 resets a changed visible owner and accepts an unchanged visible contribution", async () => {
     const fixture = await createFixture();
     let visible = [{ resource: sessionUri("a"), modifiedAt: "2" }, { resource: sessionUri("b"), modifiedAt: "1" }, { resource: sessionUri("c"), modifiedAt: "0" }];
@@ -752,6 +860,39 @@ describe("host router", () => {
     await fixture.request("listSessions", { channel: "ahp-root://" });
     await fixture.request("listSessions", { channel: "ahp-root://" });
     expect(fixture.memberReads()).toBe(1);
+  });
+
+  it("DH04 bounds host-wide cursors without evicting another connection", async () => {
+    const fixture = await createFixture();
+    fixture.script("host-b", "listSessions", () => Promise.resolve({ items: [{ resource: sessionUri("a"), modifiedAt: "2" }, { resource: sessionUri("b"), modifiedAt: "1" }] }));
+    const connections = await Promise.all(Array.from({ length: 129 }, (_, i) => fixture.connection(`cap-${String(i)}`)));
+    let first = "";
+    for (const [index, connection] of connections.entries()) {
+      if (index === 128) break;
+      for (let i = 0; i < 8; i++) {
+        const page = await connection.request("listSessions", { channel: "ahp-root://", limit: 1 }) as { nextCursor: string };
+        if (index === 0 && i === 0) first = page.nextCursor;
+      }
+    }
+    const firstConnection = connections[0];
+    const extraConnection = connections[128];
+    assert.ok(firstConnection !== undefined && extraConnection !== undefined);
+    const error = rejection(await settled(extraConnection.request("listSessions", { channel: "ahp-root://", limit: 1 })));
+    expect([error.code, error.message]).toEqual([-32602, "List budget exceeded; use an explicit limit"]);
+    expect(await firstConnection.request("listSessions", { channel: "ahp-root://", limit: 1, cursor: first })).toEqual({ items: [{ resource: sessionUri("b"), modifiedAt: "1" }] });
+  });
+
+  it("DH04 purges expired cursors during reconcile", async () => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const fixture = await createFixture();
+    fixture.script("host-b", "listSessions", () => Promise.resolve({ items: [{ resource: sessionUri("a"), modifiedAt: "2" }, { resource: sessionUri("b"), modifiedAt: "1" }] }));
+    const first = await fixture.request("listSessions", { channel: "ahp-root://", limit: 1 }) as { nextCursor: string };
+    now += 30_000;
+    await fixture.router.reconcile();
+    now -= 30_000;
+    const error = rejection(await settled(fixture.request("listSessions", { channel: "ahp-root://", limit: 1, cursor: first.nextCursor })));
+    expect([error.code, error.message]).toEqual([-32602, "Cursor expired"]);
   });
 
   it("DH04 evicts the oldest cursor at the per-connection cap", async () => {

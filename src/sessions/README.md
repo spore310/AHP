@@ -461,8 +461,13 @@ on disconnect, and are limited to 128 per connection; eviction resets a traversa
 A stale, foreign, unknown, expired or replayed cursor returns `-32602`, `Cursor expired`;
 restart without a cursor. More than 1,024 visible rows fails explicitly with
 `-32602`, `List budget exceeded; use an explicit limit`, rather than truncating.
-The distributed router's target continuation contract is not yet implemented.
-List publication rechecks liveness and proof freshness after awaits; disposed or
+A host using the reference authorizer can list at most as many sessions as it can
+authorize: its stored resource and binding caps each default to 128, and the host
+can configure `caps.maxResources` and `caps.maxBindings` when calling
+`createReferenceAuthorizer`, up to 1,024 each. Other resources and bindings also
+consume those caps, so the actual session count may be lower. Listing larger
+catalogues requires an authorizer without that registry cap; the per-owner visible
+list budget of 1,024 still applies. List publication rechecks liveness and proof freshness after awaits; disposed or
 timed-out work cannot recreate cursor ownership when its resolver settles later.
 
 

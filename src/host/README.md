@@ -215,13 +215,22 @@ completely on every page and compares the caller-visible results and member
 generations. The ingress retains a sorted snapshot behind an opaque, single-use
 cursor; changed results or membership, owner failure, expiry, replay or use on
 another connection reset the traversal with `Cursor expired`. Cursors expire after
-30 seconds, are limited to 128 per connection and are cleared on disconnect.
+30 seconds, are limited to eight per connection and 1,024 per host, and are cleared
+on disconnect or by the existing reconciliation sweep after expiry. At the host-wide
+cap, a new traversal fails with `List budget exceeded; use an explicit limit` rather
+than evicting another connection's cursor. If multiple owners list the same session,
+the router uses a fresh coordination location lookup to select the current owner's
+row; an unavailable or inconsistent location fails the first page with `Routed request
+unavailable` and resets a continuation with `Cursor expired`. A change in that
+selection also resets the continuation.
 Each owner enforces its 1,024-visible-row complete-list budget after authorization;
 hidden catalogue rows do not consume it. Owner scans stop authorizing further rows
 after their five-second deadline; unsettled work retains an admission slot. The merged snapshot is
 limited to 4,096 rows. Exceeding a budget returns an explicit error, never a
 truncated list. If there are no eligible remote owners, the router delegates
-pagination unchanged to the local owner.
+pagination unchanged to the local owner. Single-host listings may use membership up
+to two seconds old; a joining owner is picked up within that window, and the existing
+reconciliation sweep resets root watchers when membership changes.
 
 `routing.tls` makes the internal listener a TLS listener and
 `routing.clientTls` sets what this host trusts when it dials another member.
