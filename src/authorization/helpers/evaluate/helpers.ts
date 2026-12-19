@@ -149,6 +149,10 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
   }
   const resources = new Map<string, StoredResource>();
   const bindings = new Map<string, InstalledBinding>();
+  const resourceDependents = new Map<string, Set<string>>();
+  const bindingResources = new Map<string, Set<string>>();
+  const bindingChildren = new Map<BindingInstallationToken, Set<string>>();
+  const pendingStale = new Set<string>();
   const resourceInstallations = new WeakMap<ResourceInstallationToken, ResourceInstallationState>();
   const bindingInstallations = new WeakMap<BindingInstallationToken, BindingInstallationState>();
   const bindingTokens = new WeakMap<CanonicalBindingToken, InstalledBinding>();
@@ -822,18 +826,70 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
     }
     return result;
   };
+  const unindexResources = (id: string): void => {
+    for (const key of bindingResources.get(id) ?? []) {
+      const dependents = resourceDependents.get(key);
+      dependents?.delete(id);
+      if (dependents?.size === 0) resourceDependents.delete(key);
+    }
+    bindingResources.delete(id);
+  };
+  const indexResources = (entry: InstalledBinding): void => {
+    const id = entry.binding.id;
+    unindexResources(id);
+    const keys = new Set(entry.relationships?.map((item) => resourceKey(item.resource)) ?? []);
+    const seen = new Set<string>();
+    let cursor: ResourceRef | undefined = entry.binding.scope;
+    while (cursor !== undefined) {
+      const key = resourceKey(cursor);
+      if (seen.has(key)) break;
+      seen.add(key);
+      keys.add(key);
+      cursor = resources.get(key)?.grantParent;
+    }
+    bindingResources.set(id, keys);
+    for (const key of keys) {
+      let dependents = resourceDependents.get(key);
+      if (dependents === undefined) {
+        dependents = new Set();
+        resourceDependents.set(key, dependents);
+      }
+      dependents.add(id);
+    }
+  };
+  const indexBinding = (entry: InstalledBinding): void => {
+    bindings.set(entry.binding.id, entry);
+    indexResources(entry);
+    if (entry.parent !== undefined) {
+      let children = bindingChildren.get(entry.parent);
+      if (children === undefined) {
+        children = new Set();
+        bindingChildren.set(entry.parent, children);
+      }
+      children.add(entry.binding.id);
+    }
+    // Host installations may already have a missing resource ancestry.
+    if (entry.parent !== undefined || entry.resourceInstallation !== undefined) pendingStale.add(entry.binding.id);
+  };
+  const markResourceDependents = (key: string): void => {
+    for (const id of resourceDependents.get(key) ?? []) pendingStale.add(id);
+  };
   const removeClosure = (seeds: ReadonlySet<string>, publish = true): boolean => {
     const removed = new Set(seeds);
-    for (let depth = 0; depth <= POLICY_LIMIT_ABSOLUTE.delegationDepth; depth += 1) {
-      let changed = false;
-      for (const [id, entry] of bindings) {
-        const parent = entry.parent === undefined ? undefined : bindingInstallations.get(entry.parent);
-        if (!removed.has(id) && parent !== undefined && removed.has(parent.binding.id)) {
-          removed.add(id);
-          changed = true;
+    let frontier = [...seeds];
+    for (let depth = 0; depth <= POLICY_LIMIT_ABSOLUTE.delegationDepth && frontier.length > 0; depth += 1) {
+      const next: string[] = [];
+      for (const id of frontier) {
+        const entry = bindings.get(id);
+        if (entry === undefined) continue;
+        for (const child of bindingChildren.get(entry.installation) ?? []) {
+          if (!removed.has(child)) {
+            removed.add(child);
+            next.push(child);
+          }
         }
       }
-      if (!changed) break;
+      frontier = next;
     }
     let changed = false;
     for (const id of removed) {
@@ -841,6 +897,14 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
       if (entry === undefined) continue;
       const receipt = bindingInstallations.get(entry.installation);
       if (receipt !== undefined) receipt.state = "retired";
+      unindexResources(id);
+      pendingStale.delete(id);
+      if (entry.parent !== undefined) {
+        const siblings = bindingChildren.get(entry.parent);
+        siblings?.delete(id);
+        if (siblings?.size === 0) bindingChildren.delete(entry.parent);
+      }
+      bindingChildren.delete(entry.installation);
       bindings.delete(id);
       changed = true;
     }
@@ -854,13 +918,20 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
     if (!finite(time)) return;
     const invalid = new Set<string>();
     for (const [id, entry] of bindings) {
-      if (bindingExpired(entry.binding, time)
-        || ((entry.parent !== undefined || entry.resourceInstallation !== undefined) && !bindingUsable(entry, time))) invalid.add(id);
+      if (bindingExpired(entry.binding, time)) invalid.add(id);
     }
+    for (const id of pendingStale) {
+      const entry = bindings.get(id);
+      if (entry === undefined) continue;
+      if ((entry.parent !== undefined || entry.resourceInstallation !== undefined) && !bindingUsable(entry, time)) invalid.add(id);
+      else indexResources(entry);
+    }
+    pendingStale.clear();
     if (invalid.size > 0) removeClosure(invalid);
   };
   const removeBindingById = (id: string): boolean => bindings.has(id) && removeClosure(new Set([id]));
   const teardown = (resource: ResourceRef): void => {
+    markResourceDependents(resourceKey(resource));
     const installed = resources.get(resourceKey(resource));
     if (installed !== undefined) {
       const receipt = resourceInstallations.get(installed.installation);
@@ -1037,7 +1108,7 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
               parent: state.parent.installation, relationships: basis.relationships, control });
             state.used = true;
             bindingInstallations.set(installation, { binding, resource: resource.installation, state: "installed", entry });
-            bindings.set(binding.id, entry);
+            indexBinding(entry);
             bump();
             return true;
           },
@@ -1203,6 +1274,7 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
       if (existing !== undefined && JSON.stringify(existing) === JSON.stringify(stored)) {
         return;
       }
+      markResourceDependents(key);
       resources.set(key, freeze({ ...stored, relationshipRevision: (existing?.relationshipRevision ?? 0) + 1 }));
       const installedReceipt = resourceInstallations.get(identity);
       if (installedReceipt !== undefined) installedReceipt.state = "installed";
@@ -1255,7 +1327,7 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
         ...(relationships === undefined ? {} : { relationships: freeze(relationships) }),
       });
       bindingInstallations.set(identity, { binding: stored, ...(resourceInstallation === undefined ? {} : { resource: resourceInstallation }), state: "installed", entry });
-      bindings.set(stored.id, entry);
+      indexBinding(entry);
       bump();
     },
     installTool(contract) {
