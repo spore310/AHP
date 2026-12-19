@@ -326,6 +326,90 @@ describe("delivery races", () => {
     }
   };
 
+  it.each(["control", "withdrawn"] as const)("DH02-07 held root row: %s", async (scenario) => {
+    const cluster = await phase("create cluster", createCluster(["review-a", "review-b"], {}, false));
+    const { gates, armed } = gatesFor();
+    const initial = authority();
+    const owner = await phase("start owner", cluster.start("review-a", { initialAuthority: initial.source, routing: routingFor(cluster, "review-a", { connect: gatedLinks(gates) }) }));
+    await phase("start remote", cluster.start("review-b"));
+    armed();
+    await phase("provision owner", owner.provision());
+    const alpha = channel;
+    const beta = sessionUri("root-gate-remote");
+    const writer = await phase("connect writer", cluster.peer("review-a", "senior"));
+    const remote = await phase("connect remote", cluster.peer("review-b", "senior"));
+    await phase("create remote", remote.call("createSession", { channel: beta }));
+    await phase("subscribe writer", writer.call("subscribe", { channel: alpha }));
+    const watcher = await phase("connect watcher", cluster.peer("review-a", "observer"));
+    const control = await phase("connect control", cluster.peer("review-a", "pm"));
+    await phase("subscribe root", watcher.call("subscribe", { channel: "ahp-root://" }));
+    await phase("subscribe local", watcher.call("subscribe", { channel: alpha }));
+    await phase("subscribe remote", watcher.call("subscribe", { channel: beta }));
+    await phase("subscribe control", control.call("subscribe", { channel: alpha }));
+    const rows = () => watcher.frames.filter((frame) => (frame.method === "root/sessionAdded" || frame.method === "root/sessionSummaryChanged") && JSON.stringify(frame.params).includes(alpha));
+    const hold = gates.hold("forward:x-ahp-host/sync");
+    writer.notify("dispatchAction", title(alpha, "Revoked while held"));
+    await phase("sync held", hold.reached);
+    await phase("action held", eventually(() => owner.host.routingStats().held > 0 ? true : undefined, "local action held"));
+    await phase("control action", sawTitle(control, alpha, "Revoked while held"));
+    // Only the watcher has a remote link; this title change queues its action and root summary behind the sync.
+    await phase("action and summary held", eventually(() => owner.host.routingStats().held > 1 ? true : undefined, "action and summary held"));
+    expect(titled(watcher, alpha, "Revoked while held")).toBeUndefined();
+    expect(rows()).toHaveLength(0);
+    let refresh: ReturnType<typeof gates.hold> | undefined;
+    if (scenario === "withdrawn") {
+      refresh = gates.hold("observer-refresh");
+      refreshBarrier.wait = () => gates.pass("observer-refresh");
+      onCleanup(() => {
+        refreshBarrier.wait = undefined;
+        return Promise.resolve();
+      });
+      expect(owner.registry.removeBinding({ bindingId: "demo-observer", scope: owner.origin(), revision: 1 })).toBe(true);
+      await phase("observer refresh", refresh.reached);
+      expect(initial.revoked.has("observer")).toBe(false);
+      expect(watcher.closed).toBe(false);
+    }
+    hold.release();
+    await phase("gate settled", eventually(() => owner.host.routingStats().held === 0 ? true : undefined, "gate settled"));
+    if (scenario === "control") {
+      await phase("summary delivered", eventually(() => rows().length > 0 ? true : undefined, "summary delivered"));
+      await phase("action delivered", sawTitle(watcher, alpha, "Revoked while held"));
+      expect(rows()).toHaveLength(1);
+      expect(rows()[0]).toMatchObject({ method: "root/sessionSummaryChanged", params: { session: alpha, changes: { title: "Revoked while held" } } });
+      expect(watcher.actions(alpha).filter((action) => action.action.title === "Revoked while held")).toHaveLength(1);
+    } else {
+      writer.notify("dispatchAction", title(alpha, "Control after refusal", 2));
+      await phase("control after refusal", sawTitle(control, alpha, "Control after refusal"));
+      await phase("delivery observation", new Promise((resolve) => setTimeout(resolve, 200)));
+      expect({ actions: watcher.actions(alpha).filter((action) => action.action.title === "Revoked while held"), rows: rows() }).toEqual({ actions: [], rows: [] });
+    }
+    expect(watcher.closed).toBe(false);
+    refreshBarrier.wait = undefined;
+    refresh?.release();
+  }, 15_000);
+
+  // Tracked as finding F15 in the hardening plan ledger.
+  it.skip("F15 keeps a root watcher connected when another caller creates a session", async () => {
+    const cluster = await phase("create cluster", createCluster(["review-a", "review-b"], {}, false));
+    await phase("start owner", cluster.start("review-a"));
+    await phase("start remote", cluster.start("review-b"));
+    const alpha = sessionUri("f15-local");
+    const beta = sessionUri("f15-remote");
+    const added = sessionUri("f15-added");
+    const writer = await phase("connect writer", cluster.peer("review-a", "senior"));
+    const remote = await phase("connect remote", cluster.peer("review-b", "senior"));
+    await phase("create local", writer.call("createSession", { channel: alpha }));
+    await phase("create remote", remote.call("createSession", { channel: beta }));
+    const watcher = await phase("connect watcher", cluster.peer("review-a", "observer"));
+    await phase("subscribe root", watcher.call("subscribe", { channel: "ahp-root://" }));
+    await phase("subscribe local", watcher.call("subscribe", { channel: alpha }));
+    await phase("subscribe remote", watcher.call("subscribe", { channel: beta }));
+    await phase("create added", writer.call("createSession", { channel: added }));
+    await phase("row delivered", eventually(() => watcher.frames.some((frame) => frame.method === "root/sessionAdded" && JSON.stringify(frame.params).includes(added)) ? true : undefined, "row delivered"));
+    await phase("refresh settles", new Promise((resolve) => setTimeout(resolve, 200)));
+    expect(watcher.closed).toBe(false);
+  }, 15_000);
+
   it("DH02-09 advances after refusing an old subscription generation", async () => {
     const cluster = await phase("create cluster", createCluster(["review-a", "review-b"], {}, false));
     const { gates, armed } = gatesFor();

@@ -36,6 +36,7 @@
 | F12 | REQUIRED NEW PROOF | P05/P08/P09 | Elastic encrypted deployment profile |
 | F13 | CORRECTED | P00/P08/P10 | [Tracked guide applied through 0005](evidence/P00_INSPECTION.md) |
 | F14 | OPEN, observed on real PostgreSQL processes | P03 | A relay connection the owner refuses during caller setup (before any request is dispatched) surfaces at the ingress as `Routed request outcome unknown` because the request frame was already sent. Decide whether a pre-attach refusal can be reported as retryable unavailability. [Capture](handoffs/P02.md) |
+| F15 | OPEN, reproduced in-memory (2 of 2 runs, no gate hold) | P03/P06 | A caller subscribed to `ahp-root://`, a local session and a remote session is disconnected when another caller creates a session on its host: the `root/sessionAdded` row arrives, then the view refresh closes the peer because the root catalogue proof is already stale when computed (src/sessions/helpers/views/helpers.ts `catalogue`: `if (!proof.current()) return deny()`; src/websocket/helpers/ahp/helpers/views/helpers.ts `pump` catch). Fails closed, so it is an availability defect, not a disclosure. The refresh and catalogue code is unchanged since fde0e46; whether the behavior is older than this plan was not run. Reproduction: skipped test `F15 keeps a root watcher connected when another caller creates a session` in src/tests/host/races.integration.test.ts. Blocks the count part of DH02-07. |
 
 ## Execution evidence index
 
