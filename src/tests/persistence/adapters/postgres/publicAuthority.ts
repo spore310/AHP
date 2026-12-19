@@ -9,7 +9,8 @@ import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
 import { parseUnknownJson } from "@jsonrpc";
-import { generateHostCredential } from "@host";
+import WebSocket from "ws";
+import { bindDigest, createHostAdmission, generateHostCredential } from "@host";
 import { createExampleGrantAuthority } from "../../../../../examples/host/application-authority";
 import { createExampleMembership, ExamplePeer, freePort } from "../../../../../examples/host/support";
 
@@ -29,7 +30,7 @@ export async function assertPublicAuthority(connectionString: string, schema: st
     await sql.query(await readFile(new URL("../../../../../examples/host/application-authority.sql", import.meta.url), "utf8"));
     const authority = createExampleGrantAuthority(sql, namespaceId);
     const nodes: { hostId: string; routingPort: number; endpoint: string }[] = [];
-    for (const hostId of ["reader-a", "reader-b"]) {
+    for (const hostId of ["reader-a", "reader-b", "reader-c"]) {
       const routingPort = await freePort();
       nodes.push({ hostId, routingPort, endpoint: `ws://127.0.0.1:${String(routingPort)}/` });
     }
@@ -75,8 +76,8 @@ export async function assertPublicAuthority(connectionString: string, schema: st
         clearTimeout(timer);
       }
     };
-    const [first, second] = nodes;
-    assert.ok(first && second);
+    const [first, second, third] = nodes;
+    assert.ok(first && second && third);
     const secretA = await save("a.json", membership.credentials.get(first.hostId));
     const secretB = await save("b.json", membership.credentials.get(second.hostId));
     const a = await start(first, secretA, true);
@@ -134,8 +135,76 @@ export async function assertPublicAuthority(connectionString: string, schema: st
     await routed.call("subscribe", { channel: session });
     await routed.close();
     const stored = async () => (await sql.query<{ session_uri: string; owner_host_id: string }>(
-      "SELECT session_uri,owner_host_id FROM sessions ORDER BY session_uri")).rows;
+      "SELECT session_uri,owner_host_id FROM sessions WHERE session_uri NOT LIKE 'ahp-session:/t08-%' ORDER BY session_uri")).rows;
     assert.deepEqual(await stored(), [{ session_uri: session, owner_host_id: first.hostId }]);
+    // DH01-07 T08: a relay link retained by a replaced sender generation has no durable effect at an independent owner process.
+    {
+      const secretC = await save("c.json", membership.credentials.get(third.hostId));
+      const credentialC = membership.credentials.get(third.hostId);
+      assert.ok(credentialC);
+      const admissionC = createHostAdmission({ hostId: third.hostId, policy: membership.policy, credential: credentialC });
+      const memberC = async () => (await sql.query<{ instance_id: string; generation: string }>(
+        "SELECT instance_id,generation::text FROM host_members WHERE host_id=$1 AND lease_expires_at>clock_timestamp()", [third.hostId])).rows;
+      const forwarded = Buffer.from(JSON.stringify({ v: 1, hop: 1, headers: { "sec-websocket-protocol": "demo-senior" } })).toString("base64url");
+      const relay = async (member: { instance_id: string; generation: string }) => {
+        const proof = admissionC.sign({ instanceId: member.instance_id, generation: member.generation, audience: first.hostId, purpose: "relay", bind: bindDigest(forwarded) });
+        const socket = new WebSocket(first.endpoint, { headers: { "x-ahp-host-proof": proof, "x-ahp-host-forwarded": forwarded } });
+        cleanup.push(async () => {
+          socket.terminate();
+          await Promise.resolve();
+        });
+        await once(socket, "open");
+        const reply = (id: number) => new Promise<{ result?: unknown; error?: unknown } | undefined>((resolve) => {
+          const listen = (data: WebSocket.RawData) => {
+            const frame = parseUnknownJson((Array.isArray(data) ? Buffer.concat(data) : data instanceof ArrayBuffer ? Buffer.from(data) : data).toString("utf8")) as { id?: number; result?: unknown; error?: unknown };
+            if (frame.id !== id) return;
+            socket.off("message", listen);
+            resolve(frame);
+          };
+          socket.on("message", listen);
+          socket.once("close", () => {
+            resolve(undefined);
+          });
+        });
+        const call = async (id: number, method: string, params: unknown) => {
+          const answer = reply(id);
+          if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+          return await answer;
+        };
+        assert.equal((await call(1, "initialize", { channel: "ahp-root://", clientId: "t08", protocolVersions: ["1.0.0"] }))?.error, undefined);
+        return { socket, call };
+      };
+      const rows = (uri: string) => sql.query("SELECT FROM sessions WHERE session_uri=$1", [uri]);
+      const original = await start(third, secretC);
+      await waitFor(async () => (await memberC()).length === 1, "Sender membership joined.");
+      const oldMember = (await memberC())[0];
+      assert.ok(oldMember);
+      const retained = await relay(oldMember);
+      const probe = "ahp-session:/t08-probe";
+      assert.equal((await retained.call(2, "createSession", { channel: probe }))?.error, undefined);
+      assert.equal((await rows(probe)).rowCount, 1);
+      // Replace the sender generation. Membership changes publish no host event, so the owner gets no invalidation hint.
+      const eventsBefore = (await sql.query("SELECT FROM host_events")).rowCount;
+      await original.stop();
+      await waitFor(async () => (await memberC()).length === 0, "Old sender lease expired.");
+      await start(third, secretC);
+      await waitFor(async () => (await memberC()).length === 1, "Successor sender joined.");
+      const newMember = (await memberC())[0];
+      assert.ok(newMember && newMember.generation !== oldMember.generation);
+      assert.equal((await sql.query("SELECT FROM host_events")).rowCount, eventsBefore);
+      assert.equal(retained.socket.readyState, WebSocket.OPEN);
+      const stale = "ahp-session:/t08-stale";
+      const refused = await retained.call(3, "createSession", { channel: stale });
+      assert.ok(refused === undefined || refused.error !== undefined);
+      assert.equal((await rows(stale)).rowCount, 0);
+      // Negative control: the current generation can perform the same mutation.
+      const current = await relay(newMember);
+      assert.equal((await current.call(2, "createSession", { channel: stale }))?.error, undefined);
+      assert.deepEqual((await sql.query<{ owner_host_id: string }>("SELECT owner_host_id FROM sessions WHERE session_uri=$1", [stale])).rows,
+        [{ owner_host_id: first.hostId }]);
+      current.socket.close();
+      retained.socket.terminate();
+    }
     // Stop the already admitted title write on its session row. Observe each edge of the DB lock queue.
     await writable.call("subscribe", { channel: session });
     const barrier = await sql.connect();

@@ -1,6 +1,6 @@
 # Agent Hosting Protocol — distributed hardening plan
 
-**P01 partial. P02 is gated.** [Execution handoff](HANDOFF.md) and [acceptance ledger](ACCEPTANCE.md). The original delivery manifest describes the package as received.
+**P01 verified. P02 is next.** [Execution handoff](HANDOFF.md) and [acceptance ledger](ACCEPTANCE.md). The original delivery manifest describes the package as received.
 
 **Reviewed repository:** [spore310/AHP](https://github.com/spore310/AHP).  
 **Branch:** `feature/ahp-v1`. **Pinned source:** [`6e9aab27a6ebc315b017558954d0c59eb533ea0f`](https://github.com/spore310/AHP/commit/6e9aab27a6ebc315b017558954d0c59eb533ea0f).  

@@ -1,13 +1,13 @@
 # Execution ledger
 
-**P01 partial. P02 is gated on T08.** DH00-03 remains open by explicit user decision.
+**P01 verified. P02 is next.** DH00-03 remains open by explicit user decision.
 
 ## Packet progress
 
 | Packet | State | Candidate | Evidence | Required findings/blockers | Next action |
 | --- | --- | --- | --- | --- | --- |
 | [P00](packets/P00_Baseline_Reconciliation.md) | BLOCKED on DH00-03 | BASE-ENV | [P00 evidence](evidence/P00_INSPECTION.md) | Historical source hash mismatch | P01 exception granted |
-| [P01](packets/P01_Authority_Freshness.md) | BLOCKED / PARTIAL | d61c3ebbe0db | [P01 handoff](handoffs/P01.md) | T08 retained-link proof open | Hold P02 at its dependency |
+| [P01](packets/P01_Authority_Freshness.md) | VERIFIED | e54f308245dd | [P01 handoff](handoffs/P01.md) | None | Start P02 (record D05 first) |
 | [P02](packets/P02_Buffered_Delivery.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P03](packets/P03_Routing_Subscriptions.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P04](packets/P04_Authorized_Pagination.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
@@ -27,7 +27,7 @@
 | F03 | OPEN, source and local catalogue measurement | P04 | Catalogue ceilings and unstable continuation |
 | F04 | OPEN, historical diagnostic | P03/P04 | Failed owner silently omitted |
 | F05 | Verified for the example review-role grant | P01/P02 | [Grant withdrawal, canonical restoration and acknowledgement](evidence/P01_VERIFICATION.md). Held unsolicited output awaits P02. |
-| F06 | PARTIAL | P01 | [Host expiry, rotation, caller setup and durable generation fencing](evidence/P01_VERIFICATION.md). Retained-link T08 remains open. |
+| F06 | VERIFIED | P01 | [Host expiry, rotation, caller setup, durable generation fencing and the T08 retained-link proof](evidence/P01_VERIFICATION.md). |
 | F07 | OPEN, source feature gap | P03/P05 | Existing root membership reconciliation |
 | F08 | OPEN, documented limitation | P03/P07 | Child/multi-scope owner resolution |
 | F09 | REPRODUCE FIRST | P06 | Repeated activation/watch resource lifetime |
@@ -45,6 +45,7 @@
 | BASE-ENV, BASE-GATE | DH00-01, DH00-02 | Original checkout and 47 untracked plan files | Git inventory, pnpm validate and individual stages | Initial lint failed. The independent baseline suite passed 1,741 tests. | [Original evidence](evidence/LOCAL_BASELINE.md) |
 | MAP-107, PG-MANUAL, CAT-129 | DH00-03 through DH00-07 | P00 source at 6e9aab27 | Compared 107 original criterion texts and statuses, ran the tracked guide on a fresh database, measured 128/129 catalogue behavior | All 107 claims matched, five migrations applied, public listing refused at 129 | [P00 inspection](evidence/P00_INSPECTION.md) and [mapping](evidence/RECONCILIATION.md) |
 | CANDIDATE-GATE, CANDIDATE-DB, AUTH-PUBLIC, AUTH-REFRESH, AUTH-ORDER, AUTH-SETTLE, AUTH-HOST, AUTH-RELAY, AUTH-DISPATCH | DH01-01 through DH01-10 | d61c3ebbe0dbd329a6f5b4643d1d6b49999fd55339207074c426c22925697694 | Repository validation, disposable PostgreSQL, independent hosts, supervised sender and old/current verifier comparison | 1,748 tests and full PostgreSQL conformance passed. T08 remains open. | [Candidate, commands and proof boundaries](evidence/P01_VERIFICATION.md) |
+| AUTH-RETAINED, AUTH-RETAINED-CONTROL, SOCKET-RETAINED | DH01-07, DH01-10 | e54f308245dd4f8e3315c178abd4078c3353a881ab1df63008535ff32ce9036e | Two independent host processes on PostgreSQL 17.12, retained relay after sender generation replacement, sabotage of both receiver fences; `pnpm validate` | 1,749 tests and PostgreSQL run 6118d687534a4bebbe10209d109d3225 passed; sabotage failed at the T08 assertion | [T08 proof](evidence/P01_VERIFICATION.md#t08-retained-link-proof) |
 
 ## Prior-plan carryovers
 

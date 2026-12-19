@@ -137,6 +137,42 @@ describe("internal host endpoint", () => {
     expect(checks.filter((key) => key === member).length).toBeGreaterThanOrEqual(2);
   });
 
+  it("rejects mutation through a retained relay after sender replacement and accepts a current sender", async () => {
+    const cluster = await createCluster(["review-a", "review-b"]);
+    const endpoint = cluster.endpoints.get("review-a") ?? "";
+    const forwarded = forwardedFor("senior");
+    const previous = cluster.node("review-b");
+    const oldGeneration = previous.host.status().generation;
+    const admitted = await dial(endpoint, { [PROOF]: memberB(cluster).sign(forwarded), [FORWARDED]: forwarded });
+    const oldSocket = admitted.socket;
+    expect(oldSocket).toBeDefined();
+    if (!oldSocket) throw new Error("Expected an admitted relay");
+
+    await previous.stop();
+    const successor = await cluster.start("review-b");
+    expect(successor.host.status().generation).not.toBe(oldGeneration);
+    expect(oldSocket.readyState).toBe(WebSocket.OPEN);
+    const channel = sessionUri("retained-generation");
+    const rejected = new Promise<boolean>((resolve) => {
+      oldSocket.once("close", () => {
+        resolve(true);
+      });
+      oldSocket.once("message", (data) => {
+        const frame = parseUnknownJson(frameToText(data)) as { id?: number; error?: unknown };
+        if (frame.id === 2) resolve(frame.error !== undefined);
+      });
+    });
+    oldSocket.send(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "createSession", params: { channel } }));
+    expect(await rejected).toBe(true);
+    expect(cluster.node("review-a").host.sessions.getSessionSnapshot(channel)).toBeUndefined();
+
+    const current = await dial(endpoint, { [PROOF]: memberB(cluster).sign(forwarded), [FORWARDED]: forwarded });
+    expect(current.socket).toBeDefined();
+    if (!current.socket) throw new Error("Expected a current relay");
+    expect((await rpc(current.socket, 2, "createSession", { channel })).error).toBeUndefined();
+    expect(cluster.node("review-a").host.sessions.getSessionSnapshot(channel)).toBeDefined();
+  });
+
   it("H5-02 H5-03 H1-05 H1-07 admits only a current member relaying a caller the owner authenticates itself", async () => {
     const cluster = await createCluster(["review-a", "review-b"]);
     const endpoint = cluster.endpoints.get("review-a") ?? "";
