@@ -301,6 +301,49 @@ it("W04 final status admission suppresses output when a later setup callback cro
   expect(JSON.stringify(caller.frames.frames.slice(from))).not.toContain("EXPIRING-RESULT-CANARY");
 });
 
+it.each(["current", "stale"] as const)("delivers a held cancellation after settlement only while executor security is %s", async (security) => {
+  const f = await setup();
+  const caller = await f.connect("caller"), executor = await f.connect("executor");
+  for (const peer of [caller, executor]) {
+    await peer.request("x-ahp/tools/capabilities", { version: 1 });
+    await peer.request("subscribe", { channel });
+  }
+  const assigned = parseToolWire(toolAssignedReplySchema, result(await executor.request("x-ahp/tools/assigned", { version: 1, channel })));
+  const selector = { id: contract.id, key: contract.key, version: contract.version };
+  await executor.request("x-ahp/tools/advertise", { version: 1, channel, viewRevision: assigned.viewRevision, contracts: [selector] });
+  const receipt = parseToolWire(toolDispatchReplySchema, result(await caller.request("x-ahp/tools/dispatch", { version: 1, channel, contract: selector, input: { path: "held-cancel" } })));
+  if (receipt.status !== "accepted") throw new Error("Missing receipt");
+  const frame = await executor.frames.waitFor((value) => typeof value === "object" && value !== null && "method" in value && value.method === "x-ahp/tools/invoke");
+  if (typeof frame !== "object" || frame === null || !("params" in frame)) throw new Error("Missing invocation");
+  const { input, ...correlation } = parseToolWire(toolInvokeSchema, frame.params);
+  expect(input).toEqual({ path: "held-cancel" });
+  const executorId = [...f.contexts.values()].find((entry) => entry.context.actor.principal.subject === "executor")?.context.connectionId;
+  const context = executorId === undefined ? undefined : contexts.get(executorId);
+  if (context === undefined) throw new Error("Missing executor context");
+  const send = context.send.bind(context);
+  let release: (() => boolean) | undefined;
+  vi.spyOn(context, "send").mockImplementation((message, guard, settled) => {
+    if ("method" in message && message.method === "x-ahp/tools/cancel") {
+      if (guard?.() === false) return false;
+      release = () => send(message, guard, settled);
+      return true;
+    }
+    return send(message, guard, settled);
+  });
+  expect(result(await caller.request("x-ahp/tools/cancel", { version: 1, callId: receipt.callId }))).toMatchObject({ status: "draining" });
+  expect(release).toBeDefined();
+  executor.socket.send(JSON.stringify({ jsonrpc: "2.0", method: "x-ahp/tools/complete", params: { ...correlation, output: { value: "late" } } }));
+  await vi.waitFor(async () => {
+    expect(result(await caller.request("x-ahp/tools/status", { version: 1, callId: receipt.callId }))).toMatchObject({ status: "cancelled" });
+  });
+  const cancellations = () => executor.frames.frames.filter((value) => typeof value === "object" && value !== null && "method" in value && value.method === "x-ahp/tools/cancel");
+  expect(cancellations()).toEqual([]);
+  if (security === "stale") vi.spyOn(context, "isSecurityCurrent").mockReturnValue(false);
+  expect(release?.()).toBe(security === "current");
+  await executor.request("ping", { channel: "ahp-root://" });
+  expect(cancellations()).toEqual(security === "current" ? [{ jsonrpc: "2.0", method: "x-ahp/tools/cancel", params: correlation }] : []);
+});
+
 it("W03 cancellation signals only the selected executor and keeps work draining until exact completion", async () => {
   const f = await setup();
   const caller = await f.connect("caller"), executor = await f.connect("executor"), observer = await f.connect("observer");

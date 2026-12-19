@@ -346,9 +346,13 @@ export function createToolInvocationBroker(factory: SessionsFactory, peers: Read
             if (!enqueued || cancellationSent) return;
             cancellationSent = true;
             const correlation = toolCorrelation(privateInvocation);
-            selected.peer.context.send({ jsonrpc: JSONRPC_VERSION, method: "x-ahp/tools/cancel",
+            // Once accepted, settlement may remove the pending entry before the transport releases the cancellation.
+            let accepted = false;
+            accepted = selected.peer.context.send({ jsonrpc: JSONRPC_VERSION, method: "x-ahp/tools/cancel",
               params: jsonRpcParamsSchema.parse(parseToolWire(toolExecutorCancelSchema, correlation)) },
-            () => pending.get(callId) === entry && ownedPeer(selected.peer, selected.ad.setup));
+            () => accepted
+              ? livePeer(selected.peer, selected.ad.setup)
+              : pending.get(callId) === entry && ownedPeer(selected.peer, selected.ad.setup));
           };
           const entry: PendingCompletion = { context: selected.peer.context, generation: selected.executor.generation,
             channel: request.channel, invocation: privateInvocation, resolve, reject,
