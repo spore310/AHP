@@ -14,6 +14,8 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { namespaceSchemaName, type HostCredential, type HostTopologyMode, type NamespacePolicy } from "@host";
 import type { PersistenceProvider } from "@persistence";
+import type { RuntimeResourceDriver } from "@sessions";
+import { mockProvider } from "@sessions/mock";
 import { createExamplePersistence } from "../advanced/persistence";
 import { createExampleNode, exampleRoutingConnect } from "./support";
 import { Pool } from "pg";
@@ -96,8 +98,12 @@ authorityPool?.on("error", () => {
   log("application-authority-disconnected");
 });
 const authority = authorityPool && createExampleGrantAuthority(authorityPool, namespaceId);
+const testDriver: RuntimeResourceDriver = { key: "routing-chat", kind: "chat", version: 1,
+  registration: ({ resource }) => ({ route: { origin: resource, targets: [resource] }, externalAuthority: "none" }),
+  captureRecoveryInput: () => ({}), ensure: () => Promise.resolve({ metadata: {}, release() {} }),
+  restore: () => Promise.resolve({ metadata: {}, release() {} }), destroy: () => Promise.resolve() };
 const node = createExampleNode({
-  hostId, mode, namespaceId, instanceId, storage, persistence: provider,
+  hostId, mode, namespaceId, instanceId, storage, persistence: provider, provider: { ...mockProvider, drivers: [testDriver] },
   ...(authority && { reviewSubjects: authority.reviewSubjects.bind(authority), initialAuthority: { prepareNamespace: authority.prepareNamespace.bind(authority),
     prepare: ({ signal }) => Promise.resolve({ signal, scopes: [], allowGlobalSequence: true, validUntil: Date.now() + 60_000,
       isCurrent: () => !signal.aborted, release() {} }) } }),
@@ -167,6 +173,10 @@ const control = controlPort === undefined
             routing: host.routingStats(), members: await host.members().catch(() => []), diagnostics: host.sessions.durability?.inspect() ?? [] };
         }
         if (request.method !== "POST") throw new Error("Unknown control request.");
+        if (url.pathname === "/test-chat") {
+          await node.provision();
+          return node.createReviewChat("ahp-chat:/routing-child", testDriver);
+        }
         if (url.pathname === "/adopt") return { adopted: await host.adoptSessions(url.searchParams.get("from") ?? "") };
         if (url.pathname === "/transfer") {
           await host.transferSession(url.searchParams.get("session") ?? "", url.searchParams.get("to") ?? "");
