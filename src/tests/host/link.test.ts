@@ -229,6 +229,21 @@ describe("host link", () => {
     expect((await second).status).toBe("rejected");
   });
 
+  it("a timed-out delivery admission leaves the link usable and ignores its late reply", async () => {
+    let delayed: { id: number | undefined; connection: PeerConnection } | undefined;
+    const peer = await startPeer((frame, connection) => {
+      if (frame.method === "x-ahp-host/delivery/admit") delayed = { id: frame.id, connection };
+      else connection.reply(frame.id, "later");
+    });
+    const { link, closes } = await open(peer);
+    await expect(link.request("x-ahp-host/delivery/admit", {}, undefined, false, 50)).rejects.toThrow();
+    expect(link.isOpen()).toBe(true);
+    expect(link.pending()).toBe(0);
+    delayed?.connection.reply(delayed.id, { version: 1, admitted: true });
+    await expect(link.request("later", {})).resolves.toBe("later");
+    expect(closes()).toBe(0);
+  });
+
   it("H5-07 a missed deadline closes the link and releases everything", async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown): void => {

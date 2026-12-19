@@ -29,7 +29,7 @@ export interface HostLink {
    * followed it. An `ordered` request's own reply also waits behind such a
    * hold: it confirms that everything earlier has been handed over.
    */
-  request(method: string, params: unknown, after?: Promise<void>, ordered?: boolean): Promise<unknown>;
+  request(method: string, params: unknown, after?: Promise<void>, ordered?: boolean, timeoutMs?: number): Promise<unknown>;
   notify(method: string, params: unknown): boolean;
   onClose(handler: () => void): void;
   close(): void;

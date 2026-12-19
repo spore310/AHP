@@ -363,7 +363,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
         admission, coordination: () => currentLease?.isOpen() === true ? currentLease.coordination : undefined,
         setup: hostSetup, handlers: binding.handlers, transportLimits, setupDeadlineMs: deadlineMs,
         admitting: () => (phase === "active" || phase === "draining") && !stopped && hostCurrent(),
-        settle, onConnection: accept,
+        settle, orderTimeoutMs: routing.orderTimeoutMs, onConnection: accept,
         beforeDispatch,
         async attachAgent(context, agentKey, executionEpoch) {
           const actor = context.security?.context.actor;

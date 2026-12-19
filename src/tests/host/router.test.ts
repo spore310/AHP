@@ -37,6 +37,7 @@ interface FixtureOptions {
   readonly maxLinksPerConnection?: number;
   readonly handshakeHeaders?: Readonly<Record<string, string>>;
   readonly local?: readonly string[];
+  readonly orderTimeoutMs?: number;
 }
 
 const routers: HostRouter[] = [];
@@ -129,7 +130,10 @@ const createFixture = async (options: FixtureOptions = {}) => {
       request(method, params, after, ordered = false) {
         link.requests.push({ method, params, after, ordered });
         const script = scripts.get(`${linkOptions.hostId} ${method}`);
-        const reply = script === undefined ? Promise.resolve(method === "initialize" ? {} : { from: linkOptions.hostId, method }) : script(params);
+        const fallback = method === "initialize" ? {} : { from: linkOptions.hostId, method };
+        const reply = script === undefined
+          ? Promise.resolve(method === "x-ahp-host/delivery/admit" ? { version: 1, admitted: true } : fallback)
+          : script(params);
         pending += 1;
         return reply.finally(() => {
           pending -= 1;
@@ -162,7 +166,7 @@ const createFixture = async (options: FixtureOptions = {}) => {
       settles.push(connectionId);
       return pausedSettles.shift() ?? Promise.resolve();
     },
-    connect, requestTimeoutMs: 5_000, maxPending: 16, maxLinksPerConnection: options.maxLinksPerConnection ?? 8, orderTimeoutMs: 5_000,
+    connect, requestTimeoutMs: 5_000, maxPending: 16, maxLinksPerConnection: options.maxLinksPerConnection ?? 8, orderTimeoutMs: options.orderTimeoutMs ?? 5_000,
   });
   routers.push(router);
 
@@ -512,6 +516,31 @@ describe("host router", () => {
     expect(forwarded).not.toBe("forged");
     expect(proof).not.toBe("forged");
     expect(fixture.admissions.b.verify(proof, { purpose: "relay", bind: bindDigest(forwarded), operation: "route" })?.hostId).toBe("host-a");
+  });
+
+  it.each(["refused", "unsupported", "malformed", "timeout"] as const)("refuses a held remote action on %s admission and continues in order", async (outcome) => {
+    const remote = sessionUri("admission");
+    const fixture = await createFixture({ orderTimeoutMs: 100 });
+    fixture.store.set(remote, "host-b");
+    await fixture.request("fetchTurns", { channel: remote });
+    const confirmation = deferred();
+    fixture.pauseNextSettle(confirmation.promise);
+    fixture.script("host-b", "x-ahp-host/delivery/admit", () => {
+      if (outcome === "timeout") return new Promise(() => undefined);
+      if (outcome === "unsupported") return Promise.reject(new RpcError(-32601, "Method not found"));
+      return Promise.resolve(outcome === "refused" ? { version: 1, admitted: false } : { version: 2, admitted: true });
+    });
+    fixture.notifyFrom("host-b", action(11, remote));
+    confirmation.resolve();
+    if (outcome === "timeout") await new Promise((resolve) => setTimeout(resolve, 150));
+    await turn();
+    expect(fixture.frames).toEqual([]);
+    expect(fixture.link("host-b").requests).toContainEqual(expect.objectContaining({ method: "x-ahp-host/delivery/admit", params: { version: 1, method: "action", scope: remote, serverSeq: 11 } }));
+    fixture.script("host-b", "x-ahp-host/delivery/admit", () => Promise.resolve({ version: 1, admitted: true }));
+    fixture.notifyFrom("host-b", action(12, remote));
+    await turn();
+    expect(fixture.frames).toEqual([action(12, remote)]);
+    expect(fixture.router.stats().held).toBe(0);
   });
 
   it("H6-05 actions from the local host and a remote owner are released in ascending order", async () => {

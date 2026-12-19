@@ -7,6 +7,18 @@ import type { HostLink, HostLinkOptions } from "./types";
 /** Every transport failure collapses to this. It never names an endpoint, a credential or a peer error. */
 export const routeUnavailable = (): RpcError => new RpcError(JsonRpcErrorCodes.InternalError, "Routed request unavailable");
 /** The owner may have applied the request. Reconcile with an authorized read or an idempotent retry. */
+/**
+ * Names one relayed notification the same way on the owner and on the ingress, from fields the
+ * frame already carries. A notification without them has no identity and no owner decision.
+ */
+export const deliveryIdentity = (message: unknown): { method: string; scope: string; serverSeq: number } | undefined => {
+  if (typeof message !== "object" || message === null || "id" in message) return undefined;
+  const { method, params } = message as { method?: unknown; params?: unknown };
+  if (typeof method !== "string" || typeof params !== "object" || params === null || Array.isArray(params)) return undefined;
+  const { channel, subscriptionId, serverSeq } = params as Record<string, unknown>;
+  const scope = typeof channel === "string" ? channel : subscriptionId;
+  return typeof scope === "string" && typeof serverSeq === "number" ? { method, scope, serverSeq } : undefined;
+};
 export const routeOutcomeUnknown = (): RpcError => new RpcError(JsonRpcErrorCodes.InternalError, "Routed request outcome unknown");
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -66,15 +78,20 @@ export const openHostLink = (options: HostLinkOptions): Promise<HostLink> => new
     hostId: options.hostId,
     isOpen: () => !closed && socket.readyState === WebSocket.OPEN,
     pending: () => pending.size,
-    request(method, params, after, ordered = false) {
+    request(method, params, after, ordered = false, timeoutMs) {
       if (closed || socket.readyState !== WebSocket.OPEN) return Promise.reject(routeUnavailable());
       if (pending.size >= options.maxPending) return Promise.reject(new RpcError(JsonRpcErrorCodes.InternalError, "Routed request capacity unavailable"));
       const id = nextId++;
       return new Promise((done, fail) => {
         const entry = { resolve: done, reject: fail, sent: false, ordered, ...(after === undefined ? {} : { after }), timer: setTimeout(() => {
-          // The deadline ends the whole link: nothing later on it can be trusted to be current.
-          close();
-        }, options.requestTimeoutMs) };
+          if (method === "x-ahp-host/delivery/admit" && timeoutMs !== undefined) {
+            pending.delete(id);
+            fail(routeUnavailable());
+          } else {
+            // Other timed-out requests may have changed remote state; the whole link ends.
+            close();
+          }
+        }, timeoutMs ?? options.requestTimeoutMs) };
         pending.set(id, entry);
         socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }), (error) => {
           if (error) close();

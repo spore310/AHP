@@ -5,7 +5,7 @@ import type { HostMember } from "@persistence/helpers/durability/types";
 import type { JsonRpcHandler, JsonRpcInvocation, WebSocketConnectionContext } from "@websocket/types";
 import { HOST_FORWARDED_HEADER, HOST_FORWARDED_MAX_BYTES, HOST_PROOF_HEADER } from "../../constants";
 import { bindDigest } from "../admission";
-import { openHostLink, routeUnavailable } from "./link";
+import { deliveryIdentity, openHostLink, routeUnavailable } from "./link";
 import { createOrderGate, type OrderGate } from "./order";
 import type { ForwardedHandshake, HostLink, HostRouter, HostRouterOptions } from "./types";
 
@@ -200,8 +200,28 @@ export const createHostRouter = (options: HostRouterOptions & {
       }
     }
     const release = (): boolean => route.context.isOpen?.() !== false && route.context.isSecurityCurrent?.() !== false && deliver(admission);
-    if (seq === undefined || route.open.size === 0) route.gate.push(source, undefined, release, [], finish);
-    else route.gate.push(source, seq, release, sources(route, source).map((other) => confirm(route, other)), finish);
+    // An item that waited in the gate needs the owner's decision on that exact notification first.
+    const identity = source === LOCAL ? undefined : deliveryIdentity(message);
+    const releaseRemote = async (): Promise<boolean> => {
+      const link = route.open.get(source);
+      if (link === undefined || identity === undefined) return false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const timeoutMs = Math.max(1, options.orderTimeoutMs - 1);
+        const reply = await Promise.race([
+          link.request("x-ahp-host/delivery/admit", { version: 1, ...identity }, undefined, false, timeoutMs),
+          new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
+        ]);
+        return isRecord(reply) && Object.keys(reply).length === 2 && reply.version === 1 && reply.admitted === true && release();
+      } catch { return false; } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    };
+    let waited = false;
+    const releaseHeld = (): boolean | Promise<boolean> => waited && identity !== undefined ? releaseRemote() : release();
+    if (seq === undefined || route.open.size === 0) route.gate.push(source, undefined, releaseHeld, [], finish);
+    else route.gate.push(source, seq, releaseHeld, sources(route, source).map((other) => confirm(route, other)), finish);
+    waited = true;
     return true;
   };
   const linkFor = (route: Route, hostId: string): Promise<HostLink> => {

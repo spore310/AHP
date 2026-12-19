@@ -175,10 +175,10 @@ export const gatedLinks = (gates: Gates, lose = new Set<string>()): HostLinkFact
     close: () => {
       link.close();
     },
-    request(method, params, after, ordered) {
+    request(method, params, after, ordered, timeoutMs) {
       const before = `forward:${method}`;
       const done = `reply:${method}`;
-      const sent = gates.isHeld(before) ? gates.pass(before).then(() => link.request(method, params, after, ordered)) : link.request(method, params, after, ordered);
+      const sent = gates.isHeld(before) ? gates.pass(before).then(() => link.request(method, params, after, ordered, timeoutMs)) : link.request(method, params, after, ordered, timeoutMs);
       return sent.then(async (result) => {
         if (gates.isHeld(done)) await gates.pass(done);
         if (lose.delete(method)) {

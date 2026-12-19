@@ -8,7 +8,7 @@ import { createCluster, eventually, onCleanup, type Cluster } from "./cluster";
 import { createGates, gatedLinks, instrumentStorage } from "./instrument";
 
 // Keep the real view service and pause only the observer's refresh snapshot when a test arms it.
-const refreshBarrier = vi.hoisted(() => ({ wait: undefined as (() => Promise<void>) | undefined, after: undefined as (() => Promise<void>) | undefined }));
+const refreshBarrier = vi.hoisted(() => ({ wait: undefined as (() => Promise<void>) | undefined, after: undefined as (() => Promise<void>) | undefined, subject: "observer" }));
 const workReceipts = vi.hoisted(() => ({ target: "", releases: 0 }));
 vi.mock("@work/helpers/views", async (importOriginal) => {
   const original = await importOriginal<typeof import("@work/helpers/views")>();
@@ -29,9 +29,9 @@ vi.mock("@sessions/views", async (importOriginal) => {
   return { ...original, createResourceViews: (...args: Parameters<typeof original.createResourceViews>) => {
     const views = original.createResourceViews(...args);
     return { ...views, snapshot: (...input: Parameters<typeof views.snapshot>) => {
-      const wait = input[0].actor.actor.principal.subject === "observer" ? refreshBarrier.wait : undefined;
+      const wait = input[0].actor.actor.principal.subject === refreshBarrier.subject ? refreshBarrier.wait : undefined;
       const result = wait === undefined ? views.snapshot(...input) : wait().then(() => views.snapshot(...input));
-      const after = input[0].actor.actor.principal.subject === "observer" ? refreshBarrier.after : undefined;
+      const after = input[0].actor.actor.principal.subject === refreshBarrier.subject ? refreshBarrier.after : undefined;
       if (after === undefined) return result;
       return result.then(async (proof) => {
         await after();
@@ -415,6 +415,65 @@ describe("delivery races", () => {
     expect(watcher.frames.filter((frame) => frame.method === "x-ahp/work/changed" && frame.params?.workId === job.id)).toHaveLength(0);
   });
 
+  it.each(["control", "withdrawn"] as const)("DH02-06 remote held work hint: %s", async (scenario) => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const { gates, armed } = gatesFor();
+    const owner = await cluster.start("review-a");
+    const ingress = await cluster.start("review-b", { routing: routingFor(cluster, "review-b", { connect: gatedLinks(gates) }) });
+    armed();
+    onCleanup(() => {
+      workReceipts.target = "";
+      refreshBarrier.wait = undefined;
+      refreshBarrier.subject = "observer";
+      return Promise.resolve();
+    });
+    await owner.provision();
+    const beta = sessionUri("remote-work-gate");
+    const writer = await cluster.peer("review-a", "senior", "work-writer");
+    await writer.call("subscribe", { channel });
+    const local = await cluster.peer("review-b", "senior", "work-local");
+    await local.call("createSession", { channel: beta });
+    await local.call("subscribe", { channel: beta });
+    const watcher = await cluster.peer("review-b", "senior", "work-watcher");
+    await watcher.call("subscribe", { channel });
+    await watcher.call("subscribe", { channel: beta });
+    const resource = { kind: "session", id: channel };
+    await watcher.call("x-ahp/work/subscribe", { version: 1, resource });
+    const work = owner.host.work;
+    if (!work) throw new Error("Work service unavailable");
+    const caller = { context: owner.connection("senior").context, signal: new AbortController().signal, isCurrent: () => true };
+    const job = await work.submit(caller, { kind: "code.review", requestKey: "remote-held-hint", input: {},
+      scope: [{ resource, include: true }], announce: [{ resource, include: true }] });
+    await eventually(() => watcher.frames.some((frame) => frame.method === "x-ahp/work/changed" && frame.params?.workId === job.id) ? true : undefined, "initial work hint");
+    workReceipts.target = job.id;
+    workReceipts.releases = 0;
+    const hold = gates.hold("reply:x-ahp-host/sync");
+    local.notify("dispatchAction", title(beta, "Hold work ingress"));
+    await hold.reached;
+    writer.notify("dispatchAction", title(channel, "Hold remote work stream"));
+    await sawTitle(writer, channel, "Hold remote work stream");
+    await eventually(() => ingress.host.routingStats().held > 1 ? true : undefined, "remote stream held");
+    await work.updateData(caller, job.id, { expectedDataRevision: "1", data: { changed: true } });
+    await eventually(() => ingress.host.routingStats().held > 2 ? true : undefined, "remote work hint held");
+    expect(workReceipts.releases).toBe(0);
+    let refresh: ReturnType<typeof gates.hold> | undefined;
+    if (scenario === "withdrawn") {
+      refresh = gates.hold("senior-refresh");
+      refreshBarrier.subject = "senior";
+      refreshBarrier.wait = () => gates.pass("senior-refresh");
+      expect(owner.registry.removeBinding({ bindingId: "demo-senior", scope: owner.origin(), revision: 1 })).toBe(true);
+      await refresh.reached;
+    }
+    hold.release();
+    await eventually(() => ingress.host.routingStats().held === 0 ? true : undefined, "remote work settled");
+    await eventually(() => workReceipts.releases === 1 ? true : undefined, "work proof released once");
+    if (scenario === "control") await eventually(() => watcher.frames.filter((frame) => frame.method === "x-ahp/work/changed" && frame.params?.workId === job.id).length === 2 ? true : undefined, "valid work hint delivered");
+    expect(watcher.frames.filter((frame) => frame.method === "x-ahp/work/changed" && frame.params?.workId === job.id)).toHaveLength(scenario === "control" ? 2 : 1);
+    expect(workReceipts.releases).toBe(1);
+    refreshBarrier.wait = undefined;
+    refresh?.release();
+  }, 15_000);
+
   it("DH02-05 refuses a local snapshot reply when its resource binding is revoked after construction", async () => {
     const cluster = await createCluster(["review-a"], {}, false);
     const { gates, armed } = gatesFor();
@@ -443,6 +502,97 @@ describe("delivery races", () => {
     expect(JSON.stringify(observer.frames)).not.toContain("Protected snapshot");
     expect(JSON.stringify(observer.frames)).not.toContain("fromSeq");
   });
+
+  it.each(["control", "refresh-complete", "refresh-held", "reply-held"] as const)("DH02-04 remote held action: %s", async (scenario) => {
+    const phase = async <T>(label: string, operation: Promise<T>): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([operation, new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`Timed out: ${label}`));
+          }, 3_000);
+        })]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+    const cluster = await phase("create cluster", createCluster(["review-a", "review-b"], {}, false));
+    const { gates, armed } = gatesFor();
+    const owner = await phase("start owner", cluster.start("review-a"));
+    const ingress = await phase("start ingress", cluster.start("review-b", { routing: routingFor(cluster, "review-b", { connect: gatedLinks(gates) }) }));
+    armed();
+    await phase("provision owner", owner.provision());
+    const beta = sessionUri("remote-owner-gate");
+    const writer = await phase("connect writer", cluster.peer("review-a", "senior"));
+    const local = await phase("connect local", cluster.peer("review-b", "senior"));
+    await phase("create local session", local.call("createSession", { channel: beta }));
+    await phase("subscribe writer", writer.call("subscribe", { channel }));
+    await phase("subscribe local", local.call("subscribe", { channel: beta }));
+    const watcher = await phase("connect watcher", cluster.peer("review-b", "observer"));
+    const snapshot = await phase("subscribe remote", watcher.call<Snapshot>("subscribe", { channel }));
+    await phase("subscribe local watcher", watcher.call("subscribe", { channel: beta }));
+    let invalidations = 0;
+    const unsubscribe = ingress.registry.onInvalidate(() => {
+      invalidations++;
+    });
+    onCleanup(() => {
+      unsubscribe();
+      return Promise.resolve();
+    });
+    const hold = gates.hold(`${scenario === "reply-held" ? "reply" : "forward"}:x-ahp-host/sync`);
+    local.notify("dispatchAction", title(beta, "Hold ingress gate"));
+    await phase("sync barrier reached", hold.reached);
+    writer.notify("dispatchAction", title(channel, "Remote held"));
+    const committed = await phase("owner committed remote action", sawTitle(writer, channel, "Remote held"));
+    await phase("remote action held", eventually(() => ingress.host.routingStats().held > 1 ? true : undefined, "remote action held at ingress"));
+    expect(titled(watcher, channel, "Remote held")).toBeUndefined();
+    let refresh: ReturnType<typeof gates.hold> | undefined;
+    if (scenario === "refresh-held" || scenario === "reply-held") {
+      refresh = gates.hold("observer-refresh");
+      refreshBarrier.wait = () => gates.pass("observer-refresh");
+      onCleanup(() => {
+        refreshBarrier.wait = undefined;
+        return Promise.resolve();
+      });
+    }
+    if (scenario !== "control") {
+      expect(owner.registry.removeBinding({ bindingId: "demo-observer", scope: owner.origin(), revision: 1 })).toBe(true);
+      if (refresh) await phase("owner observer refresh reached", refresh.reached);
+      else await phase("owner teardown reached ingress", eventually(() => watcher.closed ? true : undefined, "owner teardown reached ingress"));
+    }
+    if (scenario === "refresh-complete") {
+      expect(watcher.closed).toBe(true);
+      expect(ingress.host.routingStats().links).toBe(0);
+    } else expect(watcher.closed).toBe(false);
+    hold.release();
+    if (scenario === "refresh-held") {
+      const blocked = await phase("observe pending sync", Promise.race([
+        eventually(() => ingress.host.routingStats().held === 0 ? "settled" : undefined, "held sync", 1_000),
+        new Promise<string>((resolve) => {
+          setTimeout(() => {
+            resolve("still held");
+          }, 200);
+        }),
+      ]));
+      expect(blocked).toBe("still held");
+      refreshBarrier.wait = undefined;
+      refresh?.release();
+    }
+    await phase("ingress gate settled", eventually(() => ingress.host.routingStats().held === 0 ? true : undefined, "ingress gate settled", 2_000));
+    expect(invalidations).toBe(0);
+    if (scenario === "refresh-complete" || scenario === "refresh-held") {
+      await phase("watcher closed after refresh", eventually(() => watcher.closed ? true : undefined, "watcher closed after refresh"));
+      expect(ingress.host.routingStats().links).toBe(0);
+    }
+    // The observer barrier also blocks the watcher's own calls, so give an already-enqueued frame time to arrive instead.
+    if (scenario === "reply-held") await new Promise((resolve) => setTimeout(resolve, 300));
+    if (scenario === "control") {
+      const delivered = await phase("control delivered", sawTitle(watcher, channel, "Remote held"));
+      expect(delivered.serverSeq).toBe(committed.serverSeq);
+      expect(delivered.serverSeq).toBeGreaterThan(snapshot.snapshot.fromSeq);
+      expect(watcher.actions(channel).filter((action) => action.action.title === "Remote held")).toHaveLength(1);
+    } else expect(titled(watcher, channel, "Remote held")).toBeUndefined();
+  }, 15_000);
 
   it("DH02-01 refuses a locally held action after only its resource binding is revoked", async () => {
     const cluster = await createCluster(["review-a", "review-b"], {}, false);

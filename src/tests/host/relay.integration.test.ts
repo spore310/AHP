@@ -1,10 +1,22 @@
 import WebSocket from "ws";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import type { WebSocketConnectionContext } from "@websocket/types";
 import { bindDigest, createHostAdmission, generateHostCredential } from "@host";
 import { parseUnknownJson } from "@jsonrpc";
 import { createExampleNode, sessionUri } from "../../../examples/host/support";
 import { createCluster, eventually, onCleanup, type Cluster } from "./cluster";
 import { createGates } from "./instrument";
+
+const captured = vi.hoisted(() => ({ context: undefined as WebSocketConnectionContext | undefined }));
+vi.mock("@websocket/helpers/server", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@websocket/helpers/server")>();
+  return { ...original, createWebSocketServer: (options: Parameters<typeof original.createWebSocketServer>[0]) => original.createWebSocketServer({
+    ...options, onConnection(context) {
+      captured.context = context;
+      options.onConnection?.(context);
+    },
+  }) };
+});
 
 const PROOF = "x-ahp-host-proof";
 const FORWARDED = "x-ahp-host-forwarded";
@@ -75,6 +87,45 @@ function memberB(cluster: Cluster) {
 }
 
 describe("internal host endpoint", () => {
+  it.each(["admit", "expire", "close"] as const)("settles a relayed guarded notification once on %s", async (terminal) => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const endpoint = cluster.endpoints.get("review-a") ?? "";
+    await cluster.start("review-a", { routing: { host: "127.0.0.1", port: Number(new URL(endpoint).port), endpoint, orderTimeoutMs: 100 } });
+    await cluster.start("review-b");
+    const forwarded = forwardedFor("senior");
+    const socket = (await dial(endpoint, { [PROOF]: memberB(cluster).sign(forwarded), [FORWARDED]: forwarded })).socket;
+    if (!socket || !captured.context) throw new Error("Expected relay connection");
+    const outcomes: string[] = [];
+    const channel = sessionUri("pending-test");
+    expect(captured.context.send({ jsonrpc: "2.0", method: "action", params: { channel, serverSeq: 42 } }, () => true, (outcome) => outcomes.push(outcome))).toBe(true);
+    expect(outcomes).toEqual([]);
+    const admit = () => rpc(socket, 2, "x-ahp-host/delivery/admit", { version: 1, method: "action", scope: channel, serverSeq: 42 });
+    if (terminal === "admit") {
+      expect((await admit()).result).toEqual({ version: 1, admitted: true });
+      expect((await admit()).result).toEqual({ version: 1, admitted: false });
+      expect(outcomes).toEqual(["delivered"]);
+    } else if (terminal === "expire") {
+      await eventually(() => outcomes.length === 1 ? true : undefined, "delivery expires");
+      expect((await admit()).result).toEqual({ version: 1, admitted: false });
+      expect(outcomes).toEqual(["refused"]);
+    } else {
+      socket.close();
+      await eventually(() => outcomes.length === 1 ? true : undefined, "delivery discarded");
+      expect(outcomes).toEqual(["discarded"]);
+    }
+  });
+
+  it("retains unguarded sequenced notifications for admission", async () => {
+    const cluster = await createCluster(["review-a", "review-b"]);
+    const forwarded = forwardedFor("senior");
+    const socket = (await dial(cluster.endpoints.get("review-a") ?? "", { [PROOF]: memberB(cluster).sign(forwarded), [FORWARDED]: forwarded })).socket;
+    if (!socket || !captured.context) throw new Error("Expected relay connection");
+    const channel = sessionUri("unguarded");
+    expect(captured.context.send({ jsonrpc: "2.0", method: "action", params: { channel, serverSeq: 43 } })).toBe(true);
+    expect((await rpc(socket, 2, "x-ahp-host/delivery/admit", { version: 1, method: "action", scope: channel, serverSeq: 43 })).result)
+      .toEqual({ version: 1, admitted: true });
+  });
+
   it("disposes a prepared caller once when its sending member leaves during setup", async () => {
     const cluster = await createCluster(["review-a", "review-b"], {}, false);
     const gates = createGates();
