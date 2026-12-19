@@ -210,6 +210,17 @@ caller's original connection.
   read leaves connections unchanged and is retried on the next sweep. No membership read is made
   for reconciliation when there are no root subscriptions.
 
+Distributed `listSessions` with more than one eligible owner re-lists each owner
+completely on every page and compares the caller-visible results and member
+generations. The ingress retains a sorted snapshot behind an opaque, single-use
+cursor; changed results or membership, owner failure, expiry, replay or use on
+another connection reset the traversal with `Cursor expired`. Cursors expire after
+30 seconds, are limited to 128 per connection and are cleared on disconnect.
+Each owner enforces its 1,024-row complete-list budget; the merged snapshot is
+limited to 4,096 rows. Exceeding a budget returns an explicit error, never a
+truncated list. If there are no eligible remote owners, the router delegates
+pagination unchanged to the local owner.
+
 `routing.tls` makes the internal listener a TLS listener and
 `routing.clientTls` sets what this host trusts when it dials another member.
 With `admission.requireTls`, a `ws:` endpoint in the policy and an internal

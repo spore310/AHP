@@ -178,6 +178,25 @@ describe("distributed namespace routing", () => {
     expect((await onA.request("listSessions", { channel: "ahp-root://", limit: 1, cursor: first.nextCursor })).error).toBeDefined();
   });
 
+  it("DH04 resets a routed page when an owner catalogue changes", async () => {
+    const { peer } = await cluster(["review-a", "review-b"]);
+    const owner = await peer("review-a", "senior");
+    const ingress = await peer("review-b", "senior");
+    await owner.call("createSession", { channel: sessionUri("page-owner") });
+    await ingress.call("createSession", { channel: sessionUri("page-ingress") });
+    const first = await ingress.call<{ items: unknown[]; nextCursor: string }>("listSessions", { channel: "ahp-root://", limit: 1 });
+    expect(first.items).toHaveLength(1);
+    expect(first.nextCursor).toBeTruthy();
+    const other = await peer("review-b", "senior");
+    const foreign = await other.request("listSessions", { channel: "ahp-root://", limit: 1, cursor: first.nextCursor });
+    expect(foreign.error).toEqual({ code: -32602, message: "Cursor expired" });
+    expect(foreign.result).toBeUndefined();
+    await owner.call("createSession", { channel: sessionUri("page-new") });
+    const reply = await ingress.request("listSessions", { channel: "ahp-root://", limit: 1, cursor: first.nextCursor });
+    expect(reply.error).toEqual({ code: -32602, message: "Cursor expired" });
+    expect(reply.result).toBeUndefined();
+  });
+
   it("H5-08 keeps host-internal methods off the public endpoint", async () => {
     const { peer } = await cluster(["review-a", "review-b"]);
     const onA = await peer("review-a", "senior");

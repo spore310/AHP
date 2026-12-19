@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { JsonRpcErrorCodes } from "@microsoft/agent-host-protocol";
+import { ResourceViewListError } from "@sessions/views";
 import type { TrustedHandshakeContext } from "@agents/types";
-import { RpcError, parseUnknownJson, type JsonRpcMessage, type JsonRpcParams } from "@jsonrpc";
+import { RpcError, type JsonRpcMessage, type JsonRpcParams } from "@jsonrpc";
 import type { HostMember } from "@persistence/helpers/durability/types";
 import type { JsonRpcHandler, JsonRpcInvocation, WebSocketConnectionContext } from "@websocket/types";
 import { HOST_FORWARDED_HEADER, HOST_FORWARDED_MAX_BYTES, HOST_PROOF_HEADER } from "../../constants";
@@ -17,7 +19,16 @@ const HOP_HEADERS = new Set(["host", "connection", "upgrade", "content-length", 
 const STICKY_FIELDS = ["callId", "continuationId", "subscriptionId"] as const;
 const NEGOTIATION_METHODS: ReadonlySet<string> = new Set(["x-ahp/tools/capabilities", "x-ahp/tools/extensions"]);
 const LOCATION_TTL_MS = 2_000;
-const LIST_LIMIT = 1_000;
+const LIST_BUDGET = 4_096;
+
+interface ListCursor {
+  readonly items: Record<string, unknown>[];
+  readonly digests: readonly string[];
+  readonly members: string;
+  readonly offset: number;
+  readonly limit: number;
+  readonly expires: number;
+}
 
 type Key = { readonly sessionUri: string } | { readonly workId: string } | { readonly hostId: string };
 interface Route {
@@ -28,6 +39,7 @@ interface Route {
   readonly sticky: Map<string, HostLink>;
   readonly channels: Map<string, string>;
   readonly counts: Map<string, number>;
+  readonly listCursors: Map<string, ListCursor>;
   readonly gate: OrderGate;
   rootOperations: Promise<void>;
   initialize?: { readonly clientId: string; readonly protocolVersions: readonly string[] };
@@ -176,6 +188,7 @@ export const createHostRouter = (options: HostRouterOptions & {
     for (const link of route.open.values()) link.close();
     route.open.clear();
     route.links.clear();
+    route.listCursors.clear();
     if (route.initializing !== undefined) route.initializing.onReplySettled(() => {
       route.context.close();
     });
@@ -489,51 +502,66 @@ export const createHostRouter = (options: HostRouterOptions & {
     return { ...result, snapshots };
   };
   const list = async (route: Route, handler: JsonRpcHandler, params: JsonRpcParams, context: WebSocketConnectionContext, invocation: JsonRpcInvocation): Promise<unknown> => {
-    const remotes = await activeMembers();
-    if (remotes.length === 0 || !isRecord(params)) return handler(params, context, invocation);
-    const limit = typeof params.limit === "number" && Number.isInteger(params.limit) && params.limit > 0 ? Math.min(params.limit, 100) : undefined;
-    let offset = 0;
-    if (params.cursor !== undefined) {
-      const cursor: unknown = params.cursor;
-      let decoded: unknown;
-      try {
-        // Only a string this host issued can be a cursor.
-        decoded = typeof cursor === "string" ? parseUnknownJson(Buffer.from(cursor, "base64url").toString("utf8")) : undefined;
-      } catch { /* Rejected below. */ }
-      if (!isRecord(decoded) || decoded.v !== 1 || decoded.c !== context.connectionId || typeof decoded.o !== "number" || !Number.isInteger(decoded.o) || decoded.o < 0) {
-        throw new RpcError(JsonRpcErrorCodes.InvalidParams, "Invalid listSessions cursor");
-      }
-      offset = decoded.o;
+    if (!isRecord(params)) return handler(params, context, invocation);
+    const now = Date.now();
+    for (const [id, state] of route.listCursors) if (state.expires <= now) route.listCursors.delete(id);
+    const id = typeof params.cursor === "string" ? params.cursor : undefined;
+    const prior = id === undefined ? undefined : route.listCursors.get(id);
+    if (prior !== undefined) route.listCursors.delete(id as string);
+    let remotes: readonly HostMember[];
+    try {
+      remotes = [...await activeMembers(true)].sort((a, b) => a.hostId.localeCompare(b.hostId));
+    } catch (error) {
+      if (params.cursor !== undefined) throw new ResourceViewListError("cursor");
+      throw error;
     }
-    // Each owner filters by its own current authority before anything is merged or counted.
-    const collect = async (fetch: (page: Record<string, unknown>) => unknown): Promise<Record<string, unknown>[]> => {
-      const rows: Record<string, unknown>[] = [];
-      let cursor: unknown;
-      for (;;) {
-        const page = await fetch({ channel: ROOT, limit: 100, ...(cursor === undefined ? {} : { cursor }) });
-        if (!isRecord(page) || !Array.isArray(page.items) || page.items.some((item: unknown) => !isRecord(item)) || (page.nextCursor !== undefined && typeof page.nextCursor !== "string")) throw routeUnavailable();
-        for (const item of page.items as Record<string, unknown>[]) if (rows.length < LIST_LIMIT) rows.push(item);
-        cursor = page.nextCursor;
-        if (cursor === undefined || rows.length >= LIST_LIMIT) return rows;
-      }
+    if (remotes.length === 0 && prior === undefined) return handler(params, context, invocation);
+    const limit = typeof params.limit === "number" && Number.isInteger(params.limit) && params.limit > 0 ? Math.min(params.limit, 100) : undefined;
+    if (params.cursor !== undefined && (prior === undefined || limit !== prior.limit)) throw new ResourceViewListError("cursor");
+    if (params.limit !== undefined && limit === undefined) throw new RpcError(JsonRpcErrorCodes.InvalidParams, "Invalid listSessions limit");
+    const coordination = options.coordination();
+    const members = JSON.stringify([coordination?.hostId, coordination?.instanceId, coordination?.generation,
+      ...remotes.map((member) => [member.hostId, member.instanceId, member.generation]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))]);
+    if (prior !== undefined && prior.members !== members) throw new ResourceViewListError("cursor");
+    const collect = async (fetch: () => unknown): Promise<Record<string, unknown>[]> => {
+      const page = await fetch();
+      if (!isRecord(page) || !Array.isArray(page.items) || page.items.some((item: unknown) => !isRecord(item)) || page.nextCursor !== undefined) throw routeUnavailable();
+      return page.items as Record<string, unknown>[];
     };
-    const groups = await Promise.all([
-      collect((page) => handler(page, context, invocation)),
-      ...remotes.map((member) => collect((page) => call(route, member.hostId, "listSessions", page)).catch(() => {
-        throw routeUnavailable();
-      })),
-    ]);
-    const merged = groups.flat().sort((left, right) => {
+    let groups: Record<string, unknown>[][];
+    try {
+      groups = await Promise.all([
+        collect(() => handler({ channel: ROOT }, context, invocation)),
+        ...remotes.map((member) => collect(() => call(route, member.hostId, "listSessions", { channel: ROOT })).catch((error: unknown) => {
+          if (error instanceof RpcError && error.code === JsonRpcErrorCodes.InvalidParams && error.message === "List budget exceeded; use an explicit limit") throw new ResourceViewListError("budget");
+          throw routeUnavailable();
+        })),
+      ]);
+    } catch (error) {
+      if (prior !== undefined) throw new ResourceViewListError("cursor");
+      throw error;
+    }
+    const digests = groups.map((rows) => bindDigest(JSON.stringify(rows)));
+    if (prior !== undefined && (digests.length !== prior.digests.length || digests.some((digest, index) => digest !== prior.digests[index]))) throw new ResourceViewListError("cursor");
+    const merged = prior?.items ?? groups.flat().sort((left, right) => {
       const a = String(left.modifiedAt);
       const b = String(right.modifiedAt);
       if (a !== b) return a < b ? 1 : -1;
-      return String(left.resource) < String(right.resource) ? -1 : 1;
+      return String(left.resource) < String(right.resource) ? -1 : String(left.resource) > String(right.resource) ? 1 : 0;
     });
-    const page = limit === undefined ? merged.slice(offset) : merged.slice(offset, offset + limit);
+    if (merged.length > LIST_BUDGET) throw new ResourceViewListError(prior === undefined ? "budget" : "cursor");
+    const offset = prior?.offset ?? 0;
+    const page = merged.slice(offset, limit === undefined ? undefined : offset + limit);
     const next = offset + page.length;
-    return { items: page, ...(limit !== undefined && next < merged.length
-      ? { nextCursor: Buffer.from(JSON.stringify({ v: 1, o: next, c: context.connectionId })).toString("base64url") }
-      : {}) };
+    if (limit === undefined || next >= merged.length) return { items: page };
+    if (route.listCursors.size >= 128) {
+      const oldest = route.listCursors.keys().next().value;
+      if (oldest !== undefined) route.listCursors.delete(oldest);
+    }
+    if (route.closed) throw new ResourceViewListError("cursor");
+    const nextCursor = randomUUID();
+    route.listCursors.set(nextCursor, { items: merged, digests, members, offset: next, limit, expires: Date.now() + 30_000 });
+    return { items: page, nextCursor };
   };
 
   const rootOperation = (route: Route, operation: () => Promise<unknown>): Promise<unknown> => {
@@ -561,7 +589,7 @@ export const createHostRouter = (options: HostRouterOptions & {
     }),
     attach(context) {
       if (closed || !handshakes.has(context.connectionId)) return;
-      const route: Route = { context, send: context.send.bind(context), links: new Map(), open: new Map(), sticky: new Map(), channels: new Map(), counts: new Map(), negotiated: new Map(),
+      const route: Route = { context, send: context.send.bind(context), links: new Map(), open: new Map(), sticky: new Map(), channels: new Map(), counts: new Map(), listCursors: new Map(), negotiated: new Map(),
         rootOperations: Promise.resolve(), rootSubscribed: false, rootGeneration: 0, lastSeq: 0, closed: false,
         gate: createOrderGate({ timeoutMs: options.orderTimeoutMs, onStalled: () => {
           fail(route);
