@@ -50,6 +50,79 @@ describe("order gate", () => {
     expect(stalled).not.toHaveBeenCalled();
   });
 
+  it("holds an async release at its source head until delivery completes", async () => {
+    const decision = Promise.withResolvers<boolean>();
+    const sent: number[] = [];
+    const first = vi.fn(() => decision.promise);
+    const second = vi.fn(() => {
+      sent.push(11);
+    });
+    const settlement = vi.fn();
+    const gate = createOrderGate({ timeoutMs: 1_000, onStalled: vi.fn() });
+    gate.push("a", 10, first, [], settlement);
+    gate.push("a", 11, second, []);
+    gate.push("b", undefined, () => {
+      sent.push(20);
+    }, []);
+    expect(first).toHaveBeenCalledOnce();
+    expect(second).not.toHaveBeenCalled();
+    expect(sent).toEqual([20]);
+    expect(gate.size()).toBe(2);
+    expect(settlement).not.toHaveBeenCalled();
+    decision.resolve(true);
+    await settle();
+    expect(settlement).toHaveBeenCalledOnce();
+    expect(settlement).toHaveBeenCalledWith("delivered");
+    expect(second).toHaveBeenCalledOnce();
+    expect(sent).toEqual([20, 11]);
+    expect(gate.idle()).toBe(true);
+  });
+
+  it.each(["false", "reject"] as const)("advances without renumbering after async %s", async (result) => {
+    const decision = Promise.withResolvers<boolean>();
+    const sent: number[] = [];
+    const settlement = vi.fn();
+    const gate = createOrderGate({ timeoutMs: 1_000, onStalled: vi.fn() });
+    gate.push("a", 10, () => decision.promise, [], settlement);
+    gate.push("a", 12, () => {
+      sent.push(12);
+    }, []);
+    expect(sent).toEqual([]);
+    if (result === "false") decision.resolve(false);
+    else decision.reject(new Error("refused"));
+    await settle();
+    expect(settlement).toHaveBeenCalledOnce();
+    expect(settlement).toHaveBeenCalledWith("refused");
+    expect(sent).toEqual([12]);
+    expect(gate.idle()).toBe(true);
+  });
+
+  it.each(["close", "timeout"] as const)("discards a pending async release on %s and ignores its late result", async (reason) => {
+    vi.useFakeTimers();
+    try {
+      const decision = Promise.withResolvers<boolean>();
+      const settlement = vi.fn();
+      const later = vi.fn();
+      const stalled = vi.fn();
+      const gate = createOrderGate({ timeoutMs: 200, onStalled: stalled });
+      gate.push("a", 10, () => decision.promise, [], settlement);
+      gate.push("a", 11, later, []);
+      if (reason === "close") gate.close();
+      else await vi.advanceTimersByTimeAsync(201);
+      expect(settlement).toHaveBeenCalledOnce();
+      expect(settlement).toHaveBeenCalledWith("discarded");
+      expect(later).not.toHaveBeenCalled();
+      expect(gate.size()).toBe(0);
+      decision.resolve(true);
+      await settle();
+      expect(settlement).toHaveBeenCalledOnce();
+      expect(later).not.toHaveBeenCalled();
+      expect(stalled).toHaveBeenCalledTimes(reason === "timeout" ? 1 : 0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("DH02-09 advances past a refused held event without renumbering a later event", async () => {
     const sent: number[] = [];
     const gate = createOrderGate({ timeoutMs: 1_000, onStalled: () => {

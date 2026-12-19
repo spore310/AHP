@@ -19,7 +19,7 @@ export interface OrderGate {
   close(): void;
 }
 
-interface Item { readonly seq: number | undefined; readonly deliver: () => unknown; readonly settled?: (outcome: DeliverySettlement) => void; ready: boolean }
+interface Item { readonly seq: number | undefined; readonly deliver: () => unknown; readonly settled?: (outcome: DeliverySettlement) => void; ready: boolean; releasing?: boolean }
 const settle = (callback: Item["settled"], outcome: DeliverySettlement): void => {
   try {
     callback?.(outcome);
@@ -55,11 +55,38 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
     if (queue.length === 0) queues.delete(source);
     if (item === undefined) return;
     held--;
-    let outcome: DeliverySettlement = "refused";
     try {
-      outcome = item.deliver() === false ? "refused" : "delivered";
-    } catch { /* A failed send is the connection's concern, not the order's. */ }
-    settle(item.settled, outcome);
+      const result = item.deliver();
+      if (result instanceof Promise) {
+        if (closed) {
+          result.catch(() => undefined);
+          settle(item.settled, "discarded");
+          return;
+        }
+        item.releasing = true;
+        const pendingQueue = queues.get(source) ?? queue;
+        pendingQueue.unshift(item);
+        queues.set(source, pendingQueue);
+        held++;
+        const timer = setTimeout(stall, options.timeoutMs);
+        timers.add(timer);
+        const finish = (outcome: DeliverySettlement): void => {
+          clearTimeout(timer);
+          timers.delete(timer);
+          if (closed) return;
+          pendingQueue.shift();
+          if (pendingQueue.length === 0) queues.delete(source);
+          held--;
+          settle(item.settled, outcome);
+          flush();
+        };
+        result.then((delivered: unknown) => {
+          finish(delivered === false ? "refused" : "delivered");
+        }, () => {
+          finish("refused");
+        });
+      } else settle(item.settled, result === false ? "refused" : "delivered");
+    } catch { settle(item.settled, "refused"); }
   };
   const flush = (): void => {
     if (flushing) return;
@@ -73,13 +100,15 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
           const head = queue[0];
           if (head === undefined) continue;
           if (head.seq === undefined) {
-            take(source, queue);
-            progress = true;
+            if (!head.releasing) {
+              take(source, queue);
+              progress = true;
+            }
           } else if (lowest === undefined || head.seq < lowest.item.seq) {
             lowest = { source, queue, item: head as Item & { seq: number } };
           }
         }
-        if (!progress && lowest?.item.ready === true) {
+        if (!progress && lowest?.item.ready === true && !lowest.item.releasing) {
           take(lowest.source, lowest.queue);
           progress = true;
         }
