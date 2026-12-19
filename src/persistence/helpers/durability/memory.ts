@@ -299,6 +299,13 @@ export function createMemoryDurableStorage(work = new Map<string, StoredWork>(),
           const job = work.get(target.workId);
           return job && locate(key(job.session));
         }),
+        locateResource: (domainId, resource) => atomic(() => {
+          reading();
+          const found = [...resources.values()].find((row) => row.lifecycle !== "retired" && row.ref.domainId === domainId
+            && row.ref.kind === resource.kind && row.ref.id === resource.id
+            && (resource.instanceId === undefined || row.ref.instanceId === resource.instanceId));
+          return found && locate(key(found.session));
+        }),
         listOwned: (after) => atomic(() => {
           reading();
           return structuredClone(sessions.values().filter((s) => s.lifecycle !== "retired" && (!after || s.ref.instanceId > after))

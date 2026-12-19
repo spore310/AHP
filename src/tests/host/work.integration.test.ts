@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { mockProvider } from "@sessions/mock";
+import type { RuntimeResourceDriver } from "@sessions";
 import { reviewWorkerKey } from "../../../examples/advanced/host";
 import { sessionUri } from "../../../examples/host/support";
 import { createCluster } from "./cluster";
@@ -7,6 +9,25 @@ interface Claimed { status: string; lease: { workId: string; attempt: number; le
 const execution = ({ workId, attempt, leaseToken }: Claimed["lease"]) => ({ workId, attempt, leaseToken });
 
 describe("agents and work across hosts", () => {
+  it("routes child work reads and rejects mixed-owner submissions over sockets", async () => {
+    const driver: RuntimeResourceDriver = { key: "routing-chat", kind: "chat", version: 1,
+      registration: ({ resource }) => ({ route: { origin: resource, targets: [resource] }, externalAuthority: "none" }),
+      captureRecoveryInput: () => ({}), ensure: () => Promise.resolve({ metadata: {}, release() {} }),
+      restore: () => Promise.resolve({ metadata: {}, release() {} }), destroy: () => Promise.resolve() };
+    const cluster = await createCluster(["review-a", "review-b"], { provider: { ...mockProvider, drivers: [driver] } });
+    const owner = cluster.node("review-a");
+    await owner.provision();
+    const child = await owner.createReviewChat("ahp-chat:/routing-child", driver);
+    const local = sessionUri("routing-local");
+    const peer = await cluster.peer("review-b", "senior");
+    await peer.call("createSession", { channel: local });
+    const result = await peer.call<{ items: unknown[] }>("x-ahp/work/subscribe", { version: 1, resource: { kind: child.kind, id: child.id, instanceId: child.instanceId } });
+    expect(result.items).toEqual([]);
+    expect(cluster.node("review-b").host.routingStats().links).toBe(1);
+    const reply = await peer.request("x-ahp/work/submit", { version: 1, kind: "code.review", requestKey: "mixed-owner", input: {},
+      scope: [{ resource: { kind: child.kind, id: child.id }, include: true }, { resource: { kind: "session", id: local }, include: true }] });
+    expect(reply.error).toEqual({ code: -32602, message: "Request rejected" });
+  });
   it("H8-01 H8-04 H8-08 H5-01 lets a worker connected to one host claim and settle work owned by another", async () => {
     const cluster = await createCluster(["review-a", "review-b"]);
     const alpha = sessionUri("alpha");

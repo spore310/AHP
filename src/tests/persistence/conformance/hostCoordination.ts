@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
+import { randomUUID } from "node:crypto";
 import type { DurableHost, DurableStorage, HostClaim, HostEventDelivery } from "@persistence";
 import { createWorkSessionFixture } from "./work";
 
@@ -191,6 +192,37 @@ export async function assertHostCoordinationConformance(fresh: () => Promise<() 
     const restarted = await acquire(open(), "host-a", claim(namespaceId, "a-2"));
     assert.ok(BigInt(restarted.epoch) >= BigInt(a.epoch) + 2n);
     assert.deepEqual(await owned(restarted), []);
+    await release();
+  }
+
+  // DH03-05: child locations are namespace/domain scoped and follow the current session owner.
+  {
+    const open = await fresh();
+    const a = await acquire(open(), "host-a", claim(namespaceId, "a-1"));
+    const b = await acquire(open(), "host-b", claim(namespaceId, "b-1"));
+    const foreignOpen = await fresh();
+    const foreign = await acquire(foreignOpen(), "host-foreign", claim("ahp-namespace:conformance/other", "foreign-1"));
+    assert.ok(a.coordination && b.coordination && foreign.coordination);
+    const session = await createWorkSessionFixture(a);
+    const ref = { domainId: session.ref.domainId, kind: "chat", id: `chat:/${randomUUID()}`, instanceId: randomUUID() };
+    const operationId = randomUUID();
+    await a.resources.reserve({ ...session.root, ref, parent: session.ref, operationId }, () => true);
+    await a.resources.activate({ ref, session: session.ref, operationId, expected: "creating", next: "active" }, () => true);
+    const lookup = b.coordination;
+    const other = foreign.coordination;
+    const resource = { kind: ref.kind, id: ref.id, instanceId: ref.instanceId };
+    assert.deepEqual(await lookup.locateResource(ref.domainId, resource), { session: session.ref, hostId: "host-a", ownershipEpoch: "1", lifecycle: "active" });
+    assert.deepEqual(await lookup.locateResource(ref.domainId, { kind: ref.kind, id: ref.id }), { session: session.ref, hostId: "host-a", ownershipEpoch: "1", lifecycle: "active" });
+    assert.equal(await lookup.locateResource(ref.domainId, { ...resource, id: "chat:/missing" }), undefined);
+    assert.equal(await lookup.locateResource("foreign-domain", resource), undefined);
+    assert.equal(await lookup.locateResource(ref.domainId, { ...resource, instanceId: randomUUID() }), undefined);
+    assert.equal(await other.locateResource(ref.domainId, resource), undefined);
+    await a.coordination.transfer(session.ref, "host-b");
+    assert.deepEqual(await lookup.locateResource(ref.domainId, resource), { session: session.ref, hostId: "host-b", ownershipEpoch: "2", lifecycle: "active" });
+    await b.sessions.beginRetirement(session.ref, () => true);
+    await b.resources.finishRetirement(session.ref, ref);
+    await b.sessions.finishRetirement(session.ref);
+    assert.equal(await lookup.locateResource(ref.domainId, resource), undefined);
     await release();
   }
 

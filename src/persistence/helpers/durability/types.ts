@@ -1,4 +1,5 @@
 import type { ResourceRef } from "@authorization";
+import type { ResourceLocator } from "@work/helpers/selections/types";
 import type { WorkKindDescriptor } from "@work/helpers/definitions/types";
 
 export type Revision = string;
@@ -164,6 +165,8 @@ export interface HostCoordination {
   isCurrentMember(hostId: string, instanceId: string, generation: Revision, namespaceRevision?: number): Promise<boolean>;
   setRole(role: "active" | "draining"): Promise<void>;
   locate(target: { readonly sessionUri: string } | { readonly workId: string }): Promise<SessionLocation | undefined>;
+  /** Resolve a non-retired resource in this namespace and domain to its current session location. */
+  locateResource(domainId: string, resource: ResourceLocator): Promise<SessionLocation | undefined>;
   /** Sessions this logical host owns, in exact-instance order. */
   listOwned(after?: string): Promise<readonly StoredSession[]>;
   /** Moves one owned session to another live member. The old owner is fenced by the same commit. */

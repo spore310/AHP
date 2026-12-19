@@ -66,6 +66,11 @@ export function createPostgresCoordination(
       return (await db.query<SessionLocation>(`SELECT ${location} FROM work_items w
         JOIN sessions s ON s.session_instance_id=w.session_instance_id WHERE w.id=$1::uuid`, [target.workId])).rows[0];
     }),
+    locateResource: (domainId, resource) => read(async (db) => (await db.query<SessionLocation>(`SELECT ${location}
+      FROM canonical_resources r JOIN sessions s ON s.session_instance_id=r.session_instance_id AND s.domain_id=r.domain_id
+      WHERE r.kind=$1 AND r.resource_id=$2 AND r.lifecycle_status<>'retired' AND r.domain_id=$3
+        AND ($4::text IS NULL OR r.instance_id=$4) AND s.lifecycle_status<>'retired'`,
+    [resource.kind, resource.id, domainId, resource.instanceId ?? null])).rows[0]),
     listOwned: (after) => read(async (db) => (await db.query<StoredSession>(`${sessionColumns} WHERE s.lifecycle_status<>'retired' AND s.owner_host_id=$2
       AND ($1::uuid IS NULL OR s.session_instance_id>$1) ORDER BY s.session_instance_id LIMIT 64`, [after ?? null, me])).rows),
     async transfer(session, toHostId) {

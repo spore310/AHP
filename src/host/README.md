@@ -330,6 +330,12 @@ is checked again.
 - A caller's handshake credential is forwarded to the owning host.
 - Forwarded handshake headers are limited to 8 KiB encoded.
 - The WebSocket adapter is the only link transport provided.
+- Work reads by child resource resolve its canonical session owner. Work submissions
+  resolve every scope entry and reject scopes spanning owners; unresolved entries
+  are left to the selected owner's normal validation (or the local handler when
+  no entry resolves). These routing lookups do not grant access. A request forwarded
+  to another host can take longer than a local answer. A submission spanning owners
+  is rejected like an unavailable selection.
 - Sessions are not rebalanced automatically.
 - A provider must be able to restore a session on another host for transfer
   or adoption to succeed. A failed restoration suspends the session.

@@ -38,6 +38,7 @@ interface FixtureOptions {
   readonly handshakeHeaders?: Readonly<Record<string, string>>;
   readonly local?: readonly string[];
   readonly orderTimeoutMs?: number;
+  readonly noCoordination?: boolean;
 }
 
 const routers: HostRouter[] = [];
@@ -96,22 +97,29 @@ const createFixture = async (options: FixtureOptions = {}) => {
   // The ownership store. A paused lookup is answered by the test instead of by the store.
   const store = new Map<string, string>();
   const lookups: Locator[] = [];
+  const resourceLookups: string[] = [];
   const pausedLookups: Promise<SessionLocation | undefined>[] = [];
   const rows = [...(options.members ?? ((defaults) => defaults))([member("host-a"), member("host-b"), member("host-c")])];
   let memberReads = 0;
   let failMembers = false;
-  const coordination: Pick<HostCoordination, "hostId" | "instanceId" | "generation" | "members" | "locate"> = {
+  const coordination: Pick<HostCoordination, "hostId" | "instanceId" | "generation" | "members" | "locate" | "locateResource"> = {
     hostId: "host-a", instanceId: "host-a-instance", generation: "7",
     members: () => {
       memberReads++;
       return failMembers ? Promise.reject(new Error("membership unavailable")) : Promise.resolve([...rows]);
     },
+    locateResource: (domainId, resource) => {
+      resourceLookups.push(resource.id);
+      const hostId = domainId === "support" ? store.get(resource.id) : undefined;
+      return Promise.resolve(hostId === undefined ? undefined : location(sessionUri(resource.id), hostId));
+    },
     locate: (target) => {
       lookups.push(target);
       const paused = pausedLookups.shift();
       if (paused !== undefined) return paused;
-      const hostId = "sessionUri" in target ? store.get(target.sessionUri) : undefined;
-      return Promise.resolve(hostId === undefined || !("sessionUri" in target) ? undefined : location(target.sessionUri, hostId));
+      const id = "sessionUri" in target ? target.sessionUri : target.workId;
+      const hostId = store.get(id) ?? (id.startsWith("ahp-session:/") ? store.get(id.slice("ahp-session:/".length)) : undefined);
+      return Promise.resolve(hostId === undefined ? undefined : location(id, hostId));
     },
   };
 
@@ -169,7 +177,7 @@ const createFixture = async (options: FixtureOptions = {}) => {
   const pausedSettles: Promise<void>[] = [];
   const local = new Set(options.local ?? []);
   const router = createHostRouter({
-    admission: admissions.a, coordination: () => coordination as HostCoordination,
+    admission: admissions.a, coordination: () => options.noCoordination ? undefined : coordination as HostCoordination,
     isLocal: (uri) => local.has(uri),
     settleLocal: (connectionId) => {
       settles.push(connectionId);
@@ -185,6 +193,7 @@ const createFixture = async (options: FixtureOptions = {}) => {
   let contextCloses = 0;
   const context: WebSocketConnectionContext = {
     connectionId: CONNECTION,
+    principal: { domainId: "support", subject: "test" },
     send: (message) => {
       frames.push(message);
       return true;
@@ -218,6 +227,10 @@ const createFixture = async (options: FixtureOptions = {}) => {
     initialize: (params) => localScripts.has("initialize") ? localScripts.get("initialize")?.(params) : ({ protocolVersion: "1.0.0", serverSeq: 0, snapshots: params !== undefined && "initialSubscriptions" in params && Array.isArray(params.initialSubscriptions) && params.initialSubscriptions.includes("ahp-root://") ? [{ resource: "ahp-root://", state: { activeSessions: 0 } }] : [] }),
     listSessions: (params) => localScripts.has("listSessions") ? localScripts.get("listSessions")?.(params) : ({ items: [] }),
     fetchTurns: serveLocally("fetchTurns"),
+    ["x-ahp/work/subscribe"]: serveLocally("x-ahp/work/subscribe"),
+    ["x-ahp/work/list"]: serveLocally("x-ahp/work/list"),
+    ["x-ahp/work/submit"]: serveLocally("x-ahp/work/submit"),
+    ["x-ahp/work/get"]: serveLocally("x-ahp/work/get"),
     subscribe: (params) => {
       localCalls.push({ method: "subscribe", params });
       return params !== undefined && "channel" in params && params.channel === "ahp-root://"
@@ -255,7 +268,7 @@ const createFixture = async (options: FixtureOptions = {}) => {
   await expect(request("initialize", INITIALIZE)).resolves.toEqual({ protocolVersion: "1.0.0", serverSeq: 0, snapshots: [] });
 
   return {
-    admissions, router, context, store, lookups, connects, frames, settles, localCalls, invoke, request, rows,
+    admissions, router, context, store, lookups, resourceLookups, connects, frames, settles, localCalls, invoke, request, rows,
     memberReads: () => memberReads,
     failMembers: (fail: boolean) => { failMembers = fail; },
     link: (hostId: string): FakeLink => {
@@ -291,6 +304,160 @@ const createFixture = async (options: FixtureOptions = {}) => {
 };
 
 describe("host router", () => {
+  it("routes a child-only work subscription to its owner", async () => {
+    const fixture = await createFixture();
+    fixture.store.set("child-1", "host-b");
+    const params = { version: 1, resource: { kind: "chat", id: "child-1" } };
+    await expect(fixture.request("x-ahp/work/subscribe", params)).resolves.toEqual({ from: "host-b", method: "x-ahp/work/subscribe" });
+    expect(fixture.sends("host-b", "x-ahp/work/subscribe")).toBe(1);
+    expect(fixture.localCalls.filter((call) => call.method === "x-ahp/work/subscribe")).toHaveLength(0);
+  });
+  it("routes announceTo work reads to the child owner", async () => {
+    const fixture = await createFixture();
+    fixture.store.set("child-1", "host-b");
+    await expect(fixture.request("x-ahp/work/list", { version: 1, announceTo: { kind: "chat", id: "child-1" } }))
+      .resolves.toEqual({ from: "host-b", method: "x-ahp/work/list" });
+    expect(fixture.sends("host-b", "x-ahp/work/list")).toBe(1);
+    expect(fixture.localCalls).toHaveLength(0);
+  });
+  it("leaves unresolved child reads to the same local unknown handler", async () => {
+    const fixture = await createFixture();
+    fixture.store.set("foreign:foreign-domain", "host-b");
+    fixture.scriptLocal("x-ahp/work/subscribe", () => {
+      throw new RpcError(-32602, "Request rejected");
+    });
+    for (const id of ["unknown", "retired", "foreign-domain"]) {
+      const error = rejection(await settled(fixture.request("x-ahp/work/subscribe", { version: 1, resource: { kind: "chat", id } })));
+      expect([error.code, error.message]).toEqual([-32602, "Request rejected"]);
+    }
+    expect(fixture.connects).toHaveLength(0);
+    expect(fixture.localCalls).toHaveLength(3);
+  });
+  it("rejects mixed-owner submission scopes without contacting an owner", async () => {
+    const fixture = await createFixture();
+    fixture.store.set("first", "host-b");
+    for (const owner of ["host-c", "host-a"]) {
+      fixture.store.set("second", owner);
+      const scope = ["first", "second"].map((id) => ({ resource: { kind: "chat", id }, include: true }));
+      const error = rejection(await settled(fixture.request("x-ahp/work/submit", { version: 1, scope })));
+      expect([error.code, error.message]).toEqual([-32602, "Request rejected"]);
+    }
+    expect(fixture.connects).toHaveLength(0);
+    expect(fixture.localCalls).toHaveLength(0);
+  });
+  it("routes same-owner and resolved-plus-unresolved submission scopes once", async () => {
+    const fixture = await createFixture();
+    fixture.store.set("first", "host-b");
+    fixture.store.set("second", "host-b");
+    for (const ids of [["first", "second"], ["first"]]) {
+      const scope = ids.map((id) => ({ resource: { kind: "chat", id }, include: true }));
+      await expect(fixture.request("x-ahp/work/submit", { version: 1, scope }))
+        .resolves.toEqual({ from: "host-b", method: "x-ahp/work/submit" });
+    }
+    fixture.script("host-b", "x-ahp/work/submit", () => Promise.reject(new RpcError(-32602, "Request rejected")));
+    const scope = ["first", "unknown"].map((id) => ({ resource: { kind: "chat", id }, include: true }));
+    const error = rejection(await settled(fixture.request("x-ahp/work/submit", { version: 1, scope })));
+    expect([error.code, error.message]).toEqual([-32602, "Request rejected"]);
+    expect(fixture.sends("host-b", "x-ahp/work/submit")).toBe(3);
+    expect(fixture.localCalls).toHaveLength(0);
+  });
+  it("preserves work-id and session locator routing", async () => {
+    const fixture = await createFixture();
+    fixture.store.set("work-1", "host-b");
+    fixture.store.set(sessionUri("one"), "host-b");
+    await expect(fixture.request("x-ahp/work/get", { version: 1, workId: "work-1" })).resolves.toEqual({ from: "host-b", method: "x-ahp/work/get" });
+    await expect(fixture.request("x-ahp/work/list", { version: 1, session: { kind: "session", id: sessionUri("one") } })).resolves.toEqual({ from: "host-b", method: "x-ahp/work/list" });
+  });
+  it("keeps a remote session locator when announceTo is unresolved", async () => {
+    const fixture = await createFixture();
+    const uri = sessionUri("precedence");
+    fixture.store.set(uri, "host-b");
+    await expect(fixture.request("x-ahp/work/list", { version: 1, session: { kind: "session", id: uri }, announceTo: { kind: "chat", id: "unknown" } }))
+      .resolves.toEqual({ from: "host-b", method: "x-ahp/work/list" });
+    expect(fixture.sends("host-b", "x-ahp/work/list")).toBe(1);
+    expect(fixture.localCalls).toHaveLength(0);
+  });
+  it.each(["route.origin", "workId"])("preserves submission %s routing", async (field) => {
+    const fixture = await createFixture();
+    const uri = sessionUri("precedence");
+    fixture.store.set(field === "workId" ? "work-1" : uri, "host-b");
+    const reference = field === "workId" ? { workId: "work-1" } : { route: { origin: { kind: "session", id: uri } } };
+    await expect(fixture.request("x-ahp/work/submit", { version: 1, ...reference, scope: [{ resource: { kind: "chat", id: "unknown" }, include: true }] }))
+      .resolves.toEqual({ from: "host-b", method: "x-ahp/work/submit" });
+    expect(fixture.sends("host-b", "x-ahp/work/submit")).toBe(1);
+    expect(fixture.localCalls).toHaveLength(0);
+  });
+  it("follows a child session transfer after a definite refusal", async () => {
+    const fixture = await createFixture();
+    fixture.store.set("moving-child", "host-b");
+    fixture.script("host-b", "x-ahp/work/subscribe", () => {
+      fixture.store.set("moving-child", "host-c");
+      return Promise.reject(refusal("host-b"));
+    });
+    await expect(fixture.request("x-ahp/work/subscribe", { version: 1, resource: { kind: "chat", id: "moving-child" } }))
+      .resolves.toEqual({ from: "host-c", method: "x-ahp/work/subscribe" });
+    expect(fixture.sends("host-b", "x-ahp/work/subscribe")).toBe(1);
+    expect(fixture.sends("host-c", "x-ahp/work/subscribe")).toBe(1);
+    expect(fixture.localCalls).toHaveLength(0);
+  });
+  it("rejects a remote scope when the explicit session is local", async () => {
+    const uri = sessionUri("local-explicit");
+    const fixture = await createFixture({ local: [uri] });
+    fixture.store.set("remote-child", "host-b");
+    const params = { version: 1, session: { kind: "session", id: uri }, scope: [{ resource: { kind: "chat", id: "remote-child" }, include: true }] };
+    const error = rejection(await settled(fixture.request("x-ahp/work/submit", params)));
+    expect([error.code, error.message]).toEqual([-32602, "Request rejected"]);
+    expect(fixture.connects).toHaveLength(0);
+    expect(fixture.localCalls).toHaveLength(0);
+  });
+  it("rejects a scope when an unserved local session and remote child have different owners", async () => {
+    const fixture = await createFixture();
+    const uri = sessionUri("owned-local");
+    fixture.store.set(uri, "host-a");
+    fixture.store.set("remote-child", "host-b");
+    const scope = [{ resource: { kind: "session", id: uri }, include: true }, { resource: { kind: "chat", id: "remote-child" }, include: true }];
+    const error = rejection(await settled(fixture.request("x-ahp/work/submit", { version: 1, scope })));
+    expect([error.code, error.message]).toEqual([-32602, "Request rejected"]);
+    expect(fixture.connects).toHaveLength(0);
+  });
+  it("checks a local work-id owner against a remote submission scope", async () => {
+    const fixture = await createFixture();
+    fixture.store.set("work-local", "host-a");
+    fixture.store.set("remote-child", "host-b");
+    const scope = [{ resource: { kind: "chat", id: "remote-child" }, include: true }];
+    const error = rejection(await settled(fixture.request("x-ahp/work/submit", { version: 1, workId: "work-local", scope })));
+    expect([error.code, error.message]).toEqual([-32602, "Request rejected"]);
+    expect(fixture.connects).toHaveLength(0);
+  });
+  it("returns the same error for mixed-owner and unknown submission selections", async () => {
+    const fixture = await createFixture();
+    fixture.store.set("first", "host-b");
+    fixture.store.set("second", "host-c");
+    fixture.script("host-b", "x-ahp/work/submit", () => Promise.reject(new RpcError(-32602, "Request rejected")));
+    const params = (id: string) => ({ version: 1, scope: ["first", id].map((value) => ({ resource: { kind: "chat", id: value }, include: true })) });
+    const mixed = rejection(await settled(fixture.request("x-ahp/work/submit", params("second"))));
+    expect(fixture.connects).toHaveLength(0);
+    const unknown = rejection(await settled(fixture.request("x-ahp/work/submit", params("unknown"))));
+    expect([mixed.code, mixed.message]).toEqual([unknown.code, unknown.message]);
+  });
+  it("does not look up child resources for local session scopes or without coordination", async () => {
+    const uri = sessionUri("local");
+    for (const options of [{ local: [uri] }, { local: [uri], noCoordination: true }]) {
+      const fixture = await createFixture(options);
+      const scope = [{ resource: { kind: "session", id: uri }, include: true }];
+      await expect(fixture.request("x-ahp/work/submit", { version: 1, scope })).resolves.toEqual({ local: "x-ahp/work/submit" });
+      expect(fixture.resourceLookups).toHaveLength(0);
+      expect(fixture.lookups).toHaveLength(0);
+    }
+  });
+  it("preserves existing first-session routing for an oversized scope", async () => {
+    const fixture = await createFixture();
+    const uri = sessionUri("oversized");
+    fixture.store.set(uri, "host-b");
+    const scope = Array.from({ length: 129 }, () => ({ resource: { kind: "session", id: uri }, include: true }));
+    await expect(fixture.request("x-ahp/work/submit", { version: 1, scope })).resolves.toEqual({ from: "host-b", method: "x-ahp/work/submit" });
+    expect(fixture.resourceLookups).toHaveLength(0);
+  });
   it("DH03-03 resets a root on a newly eligible owner, but not an unchanged set", async () => {
     const fixture = await createFixture({ members: (rows) => rows.filter((row) => row.hostId !== "host-c") });
     await fixture.request("subscribe", { channel: "ahp-root://" });

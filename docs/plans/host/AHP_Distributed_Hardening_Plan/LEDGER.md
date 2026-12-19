@@ -9,7 +9,7 @@
 | [P00](packets/P00_Baseline_Reconciliation.md) | BLOCKED on DH00-03 | BASE-ENV | [P00 evidence](evidence/P00_INSPECTION.md) | Historical source hash mismatch | P01 exception granted |
 | [P01](packets/P01_Authority_Freshness.md) | VERIFIED | e54f308245dd | [P01 handoff](handoffs/P01.md) | None | Start P02 (record D05 first) |
 | [P02](packets/P02_Buffered_Delivery.md) | PARTIAL | 36a10c6d1ad2 | [P02 handoff](handoffs/P02.md) | Open parts of DH02-05, 06, 07, 08 | P03 exception granted; close the open parts in P04, P06, P07 |
-| [P03](packets/P03_Routing_Subscriptions.md) | IN PROGRESS | 3cd07eaa762c | [P03 handoff](handoffs/P03.md) | DH03-05..10 not run; T17/T18/T19 process proofs open | U4 owner resolution, then U5-U6 |
+| [P03](packets/P03_Routing_Subscriptions.md) | IN PROGRESS | 756a41fd1f5d | [P03 handoff](handoffs/P03.md) | DH03-07..10 not run; T17-T20 process proofs open | U5 generations and F14, then U6 |
 | [P04](packets/P04_Authorized_Pagination.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P05](packets/P05_Horizontal_Scaling.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P06](packets/P06_Lifecycle_Capacity_Ordering.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
@@ -29,7 +29,7 @@
 | F05 | Verified for the example review-role grant | P01/P02 | [Grant withdrawal, canonical restoration and acknowledgement](evidence/P01_VERIFICATION.md). Held unsolicited output awaits P02. |
 | F06 | VERIFIED | P01 | [Host expiry, rotation, caller setup, durable generation fencing and the T08 retained-link proof](evidence/P01_VERIFICATION.md). |
 | F07 | FIXED in memory; independent-process proof open | P03 | Existing root subscriptions are reset when the eligible owner set changes, found by the existing sweep. [P03 handoff](handoffs/P03.md) |
-| F08 | OPEN, documented limitation | P03/P07 | Child/multi-scope owner resolution |
+| F08 | FIXED in memory; independent-process proof open | P03 | Child references resolve to the session owner; submissions spanning owners are rejected. [P03 handoff](handoffs/P03.md) |
 | F09 | REPRODUCE FIRST | P06 | Repeated activation/watch resource lifetime |
 | F10 | OPEN, source configuration gap | P06 | Distributed local sequence override |
 | F11 | VERIFY BOUNDS | P06/P08 | Aggregate queue/resource budget |

@@ -79,18 +79,20 @@ export const createHostRouter = (options: HostRouterOptions & {
       && member.policyRevision === options.admission.policy.revision && options.admission.isMember(member.hostId)
       && options.admission.endpointAllowed(member.hostId, member.endpoint));
   };
-  const owner = async (key: Key, fresh = false): Promise<string | undefined> => {
+  const owner = async (key: Key, fresh = false, includeLocal = false): Promise<string | undefined> => {
     if ("hostId" in key) return key.hostId;
     const coordination = options.coordination();
     if (coordination === undefined) return undefined;
     const id = "sessionUri" in key ? `s:${key.sessionUri}` : `w:${key.workId}`;
     const cached = locations.get(id);
-    if (!fresh && cached !== undefined && performance.now() - cached.at <= LOCATION_TTL_MS) return cached.hostId;
-    const location = await coordination.locate(key);
-    const hostId = location === undefined || location.hostId === coordination.hostId ? undefined : location.hostId;
-    if (locations.size >= 4_096) locations.clear();
-    locations.set(id, { hostId, at: performance.now() });
-    return hostId;
+    let hostId: string | undefined;
+    if (!fresh && cached !== undefined && performance.now() - cached.at <= LOCATION_TTL_MS) hostId = cached.hostId;
+    else {
+      hostId = (await coordination.locate(key))?.hostId;
+      if (locations.size >= 4_096) locations.clear();
+      locations.set(id, { hostId, at: performance.now() });
+    }
+    return !includeLocal && hostId === coordination.hostId ? undefined : hostId;
   };
   const keyOf = (route: Route, params: unknown): Key | undefined => {
     if (!isRecord(params)) return undefined;
@@ -116,6 +118,42 @@ export const createHostRouter = (options: HostRouterOptions & {
       if (workId !== undefined) return { workId };
     }
     return undefined;
+  };
+  /** Preserve the established route while checking every submission scope. */
+  const workOwner = async (route: Route, method: string, params: unknown, primary: Key | undefined): Promise<Key | undefined> => {
+    if (!isRecord(params)) return primary;
+    const coordination = options.coordination();
+    const domain = route.context.security?.context.actor.principal.domainId ?? route.context.principal?.domainId;
+    if (coordination === undefined || domain === undefined) return primary;
+    if (method === "x-ahp/work/submit" && (!Array.isArray(params.scope) || params.scope.length > 128)) return primary;
+    if (method !== "x-ahp/work/submit" && primary !== undefined) return primary;
+    const locators = method === "x-ahp/work/submit" && Array.isArray(params.scope)
+      ? [params.session, ...params.scope.map((entry: unknown) => isRecord(entry) ? entry.resource : undefined)]
+      : [method === "x-ahp/work/list" ? params.announceTo : params.resource];
+    const owners = new Set<string>();
+    const first = primary === undefined ? undefined : await owner(primary, false, true);
+    if (first !== undefined) owners.add(first);
+    let selected = primary;
+    for (const locator of locators) {
+      if (!isRecord(locator)) continue;
+      const kind = text(locator.kind);
+      const id = text(locator.id);
+      if (kind === undefined || id === undefined || (locator.instanceId !== undefined && text(locator.instanceId) === undefined)) continue;
+      if (kind === "session") {
+        const hostId = options.isLocal(id) ? coordination.hostId : await owner({ sessionUri: id }, false, true);
+        if (hostId !== undefined) owners.add(hostId);
+        if (selected === undefined && hostId !== undefined && hostId !== coordination.hostId) selected = { sessionUri: id };
+      } else {
+        const instanceId = text(locator.instanceId);
+        const location = await coordination.locateResource(domain, { kind, id, ...(instanceId === undefined ? {} : { instanceId }) });
+        if (location !== undefined) {
+          owners.add(location.hostId);
+          if (selected === undefined && location.hostId !== coordination.hostId) selected = { sessionUri: location.session.id };
+        }
+      }
+    }
+    if (owners.size > 1) throw new RpcError(JsonRpcErrorCodes.InvalidParams, "Request rejected");
+    return selected;
   };
   const remember = (route: Route, hostId: string, value: unknown): void => {
     if (!isRecord(value)) return;
@@ -612,6 +650,14 @@ export const createHostRouter = (options: HostRouterOptions & {
               }
               return result;
             });
+          }
+          if (method === "x-ahp/work/submit"
+            || (method === "x-ahp/work/subscribe" && isRecord(params) && isRecord(params.resource) && params.resource.kind !== "session")
+            || (method === "x-ahp/work/list" && isRecord(params) && params.announceTo !== undefined)) {
+            const primary = keyOf(route, params);
+            return workOwner(route, method, params, primary).then((key) => key === undefined
+              ? handler(params, context, invocation)
+              : forward(route, key, method, params, invocation, () => handler(params, context, invocation)));
           }
           const key = keyOf(route, params);
           if (key === undefined) return handler(params, context, invocation);
