@@ -178,8 +178,13 @@ caller's original connection.
   is forwarded at most once.
 - `x-ahp-host/*` methods exist only on the internal listener.
 - A definite refusal triggers one fresh owner lookup and at most one retry on
-  a new owner. A transport failure after the request left the process is
-  reported as an unknown outcome and is never retried.
+  a new owner. Failure while establishing a link is reported as `Routed request
+  unavailable`: the caller's request has not yet been sent. A transport failure
+  after the caller's request left the process is reported as an unknown outcome
+  and is never retried.
+- Sticky call, continuation and subscription IDs are bound to the link that
+  produced them. When that link closes, those IDs no longer select its host;
+  subsequent requests follow ordinary routing rules.
 - Each link has a bounded pending table and one deadline per request. A
   missed deadline closes the link.
 - When an owner's link closes while a caller holds a subscription through it,

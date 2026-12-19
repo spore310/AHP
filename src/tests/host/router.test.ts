@@ -304,6 +304,83 @@ const createFixture = async (options: FixtureOptions = {}) => {
 };
 
 describe("host router", () => {
+  it.each([
+    { label: "read", method: "fetchTurns", move: false },
+    { label: "mutation", method: "x-ahp/work/submit", move: false },
+    { label: "mutation during ownership move", method: "x-ahp/work/submit", move: true },
+  ])("does not resend a $label after an unknown outcome", async ({ method, move }) => {
+    const fixture = await createFixture();
+    const uri = sessionUri("unknown-outcome");
+    fixture.store.set(uri, "host-b");
+    fixture.script("host-b", method, () => {
+      if (move) fixture.store.set(uri, "host-c");
+      fixture.link("host-b").close();
+      return Promise.reject(routeOutcomeUnknown());
+    });
+    const params = method === "fetchTurns" ? { channel: uri } : { session: { kind: "session", id: uri } };
+    const error = rejection(await settled(fixture.request(method, params)));
+    expect([error.code, error.message]).toEqual([routeOutcomeUnknown().code, routeOutcomeUnknown().message]);
+    expect(fixture.sends("host-b", method)).toBe(1);
+    expect(fixture.sends("host-c", method)).toBe(0);
+    expect(fixture.localCalls.filter((call) => call.method === method)).toHaveLength(0);
+  });
+  it("follows one ownership move after a definite refusal", async () => {
+    const fixture = await createFixture();
+    const uri = sessionUri("definite-move");
+    fixture.store.set(uri, "host-b");
+    fixture.script("host-b", "fetchTurns", () => {
+      fixture.store.set(uri, "host-c");
+      return Promise.reject(new RpcError(-32600, "Not the owner"));
+    });
+    await expect(fixture.request("fetchTurns", { channel: uri })).resolves.toEqual({ from: "host-c", method: "fetchTurns" });
+    expect(fixture.sends("host-b", "fetchTurns")).toBe(1);
+    expect(fixture.sends("host-c", "fetchTurns")).toBe(1);
+    expect(fixture.localCalls.filter((call) => call.method === "fetchTurns")).toHaveLength(0);
+  });
+  it("forgets sticky ids from a closed link without forgetting another owner's ids", async () => {
+    const fixture = await createFixture();
+    const b = sessionUri("sticky-b");
+    const c = sessionUri("sticky-c");
+    fixture.store.set(b, "host-b");
+    fixture.store.set(c, "host-c");
+    fixture.script("host-b", "x-ahp/work/get", () => Promise.resolve({ callId: "old-b" }));
+    fixture.script("host-c", "x-ahp/work/get", () => Promise.resolve({ callId: "live-c" }));
+    await fixture.request("x-ahp/work/get", { session: { kind: "session", id: b } });
+    await fixture.request("x-ahp/work/get", { session: { kind: "session", id: c } });
+    const old = fixture.link("host-b");
+    old.close();
+    fixture.script("host-b", "x-ahp/work/get", () => Promise.resolve({ callId: "new-b" }));
+    await fixture.request("x-ahp/work/get", { session: { kind: "session", id: b } });
+    const replacement = fixture.link("host-b");
+    expect(replacement).not.toBe(old);
+    expect(fixture.contextCloses()).toBe(0);
+    await expect(fixture.request("x-ahp/work/get", { callId: "old-b" })).resolves.toEqual({ local: "x-ahp/work/get" });
+    expect(replacement.requests.filter((entry) => entry.method === "x-ahp/work/get")).toHaveLength(1);
+    await fixture.request("x-ahp/work/get", { callId: "new-b" });
+    await fixture.request("x-ahp/work/get", { callId: "live-c" });
+    expect(replacement.requests.filter((entry) => entry.method === "x-ahp/work/get")).toHaveLength(2);
+    expect(fixture.sends("host-c", "x-ahp/work/get")).toBe(2);
+  });
+  it("reports an unknown link initialization outcome as unavailable before the caller request", async () => {
+    const fixture = await createFixture();
+    const uri = sessionUri("setup-failure");
+    fixture.store.set(uri, "host-b");
+    fixture.script("host-b", "initialize", () => Promise.reject(routeOutcomeUnknown()));
+    const error = rejection(await settled(fixture.request("fetchTurns", { channel: uri })));
+    expect([error.code, error.message]).toEqual([routeUnavailable().code, routeUnavailable().message]);
+    expect(fixture.sends("host-b", "initialize")).toBe(1);
+    expect(fixture.sends("host-b", "fetchTurns")).toBe(0);
+  });
+  it("preserves an unknown outcome after the caller request is sent", async () => {
+    const fixture = await createFixture();
+    const uri = sessionUri("request-failure");
+    fixture.store.set(uri, "host-b");
+    fixture.script("host-b", "fetchTurns", () => Promise.reject(routeOutcomeUnknown()));
+    const error = rejection(await settled(fixture.request("fetchTurns", { channel: uri })));
+    expect([error.code, error.message]).toEqual([routeOutcomeUnknown().code, routeOutcomeUnknown().message]);
+    expect(fixture.sends("host-b", "initialize")).toBe(1);
+    expect(fixture.sends("host-b", "fetchTurns")).toBe(1);
+  });
   it("routes a child-only work subscription to its owner", async () => {
     const fixture = await createFixture();
     fixture.store.set("child-1", "host-b");

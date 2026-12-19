@@ -8,15 +8,23 @@ import { createExampleNode, sessionUri } from "../../../examples/host/support";
 import { createCluster, eventually, onCleanup, type Cluster } from "./cluster";
 import { createGates } from "./instrument";
 
-const captured = vi.hoisted(() => ({ context: undefined as WebSocketConnectionContext | undefined, failUnsubscribe: false }));
+const captured = vi.hoisted(() => ({ context: undefined as WebSocketConnectionContext | undefined, failUnsubscribe: false, refuseRelaySetup: false }));
 vi.mock("@websocket/helpers/server", async (importOriginal) => {
   const original = await importOriginal<typeof import("@websocket/helpers/server")>();
-  return { ...original, createWebSocketServer: (options: Parameters<typeof original.createWebSocketServer>[0]) => original.createWebSocketServer({
-    ...options, onConnection(context) {
-      captured.context = context;
-      options.onConnection?.(context);
-    },
-  }) };
+  return { ...original, createWebSocketServer: (options: Parameters<typeof original.createWebSocketServer>[0]) => {
+    const setup = options.connectionSetup;
+    return original.createWebSocketServer({
+      ...options, ...(setup === undefined
+        ? {}
+        : { connectionSetup: { ...setup, prepare(input) {
+            if (captured.refuseRelaySetup && input.handshake.headers["x-ahp-host-proof"] !== undefined) return Promise.resolve(undefined);
+            return setup.prepare(input);
+          } } }), onConnection(context) {
+        captured.context = context;
+        options.onConnection?.(context);
+      },
+    });
+  } };
 });
 vi.mock("@websocket/helpers/ahp", async (importOriginal) => {
   const original = await importOriginal<typeof import("@websocket/helpers/ahp")>();
@@ -101,6 +109,20 @@ function memberB(cluster: Cluster) {
 }
 
 describe("internal host endpoint", () => {
+  it("reports route unavailable when the owner refuses relayed caller setup", async () => {
+    const cluster = await createCluster(["review-a", "review-b"]);
+    const owner = await cluster.peer("review-a", "senior");
+    const ingress = await cluster.peer("review-b", "senior");
+    const channel = sessionUri("refused-relay-setup");
+    await owner.call("createSession", { channel });
+    captured.refuseRelaySetup = true;
+    try {
+      const reply = await ingress.request("subscribe", { channel });
+      expect(reply.error).toEqual({ code: -32603, message: "Routed request unavailable" });
+    } finally {
+      captured.refuseRelaySetup = false;
+    }
+  });
   it("acknowledges owner unsubscribe only after the public handler succeeds", async () => {
     const cluster = await createCluster(["review-a", "review-b"]);
     const owner = await cluster.peer("review-a", "senior");

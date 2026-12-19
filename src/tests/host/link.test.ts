@@ -171,6 +171,21 @@ const open = async (peer: Peer, overrides: Partial<HostLinkOptions> = {}): Promi
 };
 
 describe("host link", () => {
+  it("discards a held notification when the link closes before its reply is settled", async () => {
+    const peer = await startPeer((frame, connection) => {
+      connection.reply(frame.id, "ok");
+      connection.notify("late", {});
+    });
+    const { link, notifications } = await open(peer);
+    const after = deferred();
+    await expect(link.request("first", {}, after.promise)).resolves.toBe("ok");
+    await turn();
+    expect(notifications).toEqual([]);
+    link.close();
+    after.resolve();
+    await turn();
+    expect(notifications).toEqual([]);
+  });
   it("H5-01 request/response and notification order", async () => {
     const peer = await startPeer((frame, connection) => {
       if (frame.method === "refuse") {

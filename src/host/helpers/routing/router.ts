@@ -25,7 +25,7 @@ interface Route {
   readonly send: WebSocketConnectionContext["send"];
   readonly links: Map<string, Promise<HostLink>>;
   readonly open: Map<string, HostLink>;
-  readonly sticky: Map<string, string>;
+  readonly sticky: Map<string, HostLink>;
   readonly channels: Map<string, string>;
   readonly counts: Map<string, number>;
   readonly gate: OrderGate;
@@ -97,8 +97,8 @@ export const createHostRouter = (options: HostRouterOptions & {
   const keyOf = (route: Route, params: unknown): Key | undefined => {
     if (!isRecord(params)) return undefined;
     for (const field of STICKY_FIELDS) {
-      const hostId = route.sticky.get(`${field}:${String(params[field])}`);
-      if (hostId !== undefined) return { hostId };
+      const link = route.sticky.get(`${field}:${String(params[field])}`);
+      if (link !== undefined && route.open.get(link.hostId) === link && link.isOpen()) return { hostId: link.hostId };
     }
     const channel = text(params.channel);
     if (channel?.startsWith(SESSION_SCHEME)) {
@@ -155,8 +155,8 @@ export const createHostRouter = (options: HostRouterOptions & {
     if (owners.size > 1) throw new RpcError(JsonRpcErrorCodes.InvalidParams, "Request rejected");
     return selected;
   };
-  const remember = (route: Route, hostId: string, value: unknown): void => {
-    if (!isRecord(value)) return;
+  const remember = (route: Route, link: HostLink, value: unknown): void => {
+    if (!isRecord(value) || route.open.get(link.hostId) !== link || !link.isOpen()) return;
     for (const field of STICKY_FIELDS) {
       const id = text(value[field]);
       if (id === undefined) continue;
@@ -164,7 +164,7 @@ export const createHostRouter = (options: HostRouterOptions & {
         const oldest = route.sticky.keys().next();
         if (!oldest.done) route.sticky.delete(oldest.value);
       }
-      route.sticky.set(`${field}:${id}`, hostId);
+      route.sticky.set(`${field}:${id}`, link);
     }
   };
   const fail = (route: Route): void => {
@@ -314,6 +314,7 @@ export const createHostRouter = (options: HostRouterOptions & {
         // Subscriptions served by that owner are gone. The client reconnects and reconciles from snapshots.
         const subscribed = (route.rootSubscribed && route.counts.has(hostId)) || [...route.channels.values()].includes(hostId);
         route.open.delete(hostId);
+        for (const [id, source] of route.sticky) if (source === link) route.sticky.delete(id);
         route.links.delete(hostId);
         route.counts.delete(hostId);
         if (subscribed) fail(route);
@@ -344,7 +345,10 @@ export const createHostRouter = (options: HostRouterOptions & {
     return opening;
   };
   const call = async (route: Route, hostId: string, method: string, params: unknown, invocation?: JsonRpcInvocation): Promise<unknown> => {
-    const link = await linkFor(route, hostId);
+    // Link setup can have an unknown outcome of its own, but the caller's request has not been sent yet.
+    const link = await linkFor(route, hostId).catch(() => {
+      throw routeUnavailable();
+    });
     if (invocation?.kind === "notification") {
       link.notify(method, params);
       return null;
@@ -358,7 +362,7 @@ export const createHostRouter = (options: HostRouterOptions & {
           });
         });
     const result = await link.request(method, params, settled);
-    remember(route, hostId, result);
+    remember(route, link, result);
     return result;
   };
   /**
