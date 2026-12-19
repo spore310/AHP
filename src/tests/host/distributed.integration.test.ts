@@ -10,6 +10,22 @@ const cluster = async (hostIds: readonly string[]) => {
 };
 
 describe("distributed namespace routing", () => {
+  it("DH03-03 resets an existing root when a third owner joins and rebuilds its count", async () => {
+    const cluster = await createCluster(["review-a", "review-b", "review-c"], {}, false);
+    await cluster.start("review-a");
+    await cluster.start("review-b");
+    const watcher = await cluster.peer("review-a", "observer", "watcher", ["ahp-root://"]);
+    expect(watcher.initialized.snapshots.find((snapshot) => snapshot.resource === "ahp-root://")?.state.activeSessions).toBe(0);
+    await cluster.start("review-c");
+    const owner = await cluster.peer("review-c", "senior");
+    const uri = sessionUri("joined-owner");
+    await owner.call("createSession", { channel: uri });
+    await watcher.wait(() => watcher.closed ? true : undefined, 5_000, "membership reconciliation reset");
+    const fresh = await cluster.peer("review-a", "observer", "watcher-reconnected", ["ahp-root://"]);
+    expect(fresh.initialized.snapshots.find((snapshot) => snapshot.resource === "ahp-root://")?.state.activeSessions).toBe(1);
+    const listed = await fresh.call<{ items: { resource: string }[] }>("listSessions", { channel: "ahp-root://" });
+    expect(listed.items.map((item) => item.resource)).toContain(uri);
+  }, 15_000);
   it("DH03-04 sends the initialize error before closing the failed batch", async () => {
     const cluster = await createCluster(["review-a", "review-b"], {}, false);
     await cluster.start("review-a");

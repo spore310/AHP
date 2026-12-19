@@ -67,12 +67,15 @@ export const createHostRouter = (options: HostRouterOptions & {
   let closed = false;
   const isClosed = (): boolean => closed;
 
-  const activeMembers = async (): Promise<readonly HostMember[]> => {
+  const activeMembers = async (fresh = false): Promise<readonly HostMember[]> => {
     const coordination = options.coordination();
     if (coordination === undefined) return [];
-    if (members === undefined || performance.now() - members.at > LOCATION_TTL_MS) members = { rows: await coordination.members(), at: performance.now() };
+    const snapshot = fresh || members === undefined || performance.now() - members.at > LOCATION_TTL_MS
+      ? { rows: await coordination.members(), at: performance.now() }
+      : members;
+    members = snapshot;
     // Destinations come only from membership that trusted policy also lists, at this policy revision.
-    return members.rows.filter((member) => member.hostId !== coordination.hostId && member.role === "active" && member.endpoint !== undefined
+    return snapshot.rows.filter((member) => member.hostId !== coordination.hostId && member.role === "active" && member.endpoint !== undefined
       && member.policyRevision === options.admission.policy.revision && options.admission.isMember(member.hostId)
       && options.admission.endpointAllowed(member.hostId, member.endpoint));
   };
@@ -627,6 +630,19 @@ export const createHostRouter = (options: HostRouterOptions & {
         for (const link of route.open.values()) pending += link.pending();
       }
       return { connections: routes.size, links, pending, held };
+    },
+    async reconcile() {
+      await Promise.all([...routes.values()].filter((route) => route.rootSubscribed && !route.closed).map(async (route) => {
+        try {
+          await rootOperation(route, async () => {
+            if (!route.rootSubscribed || options.coordination() === undefined) return;
+            const eligible = new Set((await activeMembers(true)).map((member) => member.hostId));
+            if (route.closed) return;
+            const subscribed = [...route.counts.keys()].filter((hostId) => hostId !== LOCAL);
+            if (subscribed.length !== eligible.size || subscribed.some((hostId) => !eligible.has(hostId))) fail(route);
+          });
+        } catch { /* A failed membership read is retried on the next sweep. */ }
+      }));
     },
     invalidate() {
       locations.clear();

@@ -66,6 +66,8 @@ export interface HostRouter {
   wrapSetup(adapter: ConnectionSetupAdapter): ConnectionSetupAdapter;
   attach(context: WebSocketConnectionContext): void;
   stats(): { readonly connections: number; readonly links: number; readonly pending: number; readonly held: number };
+  /** Recheck existing root subscriptions against fresh membership. */
+  reconcile(): Promise<void>;
   /** Ownership or membership changed: cached locations are forgotten. */
   invalidate(): void;
   close(): void;

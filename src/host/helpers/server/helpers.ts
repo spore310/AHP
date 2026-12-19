@@ -455,6 +455,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     if (topology.shared) {
       // Reconciles what this host owns with what it serves, and takes over orphaned owners when configured.
       sweepTimer = setInterval(() => {
+        void router?.reconcile().catch(() => undefined);
         if (installed && currentLease && installed.activation.namespaceRevision !== coordination.authorityRevision()) {
           authorityRevoked(currentLease, coordination.authorityRevision());
         }

@@ -97,10 +97,15 @@ const createFixture = async (options: FixtureOptions = {}) => {
   const store = new Map<string, string>();
   const lookups: Locator[] = [];
   const pausedLookups: Promise<SessionLocation | undefined>[] = [];
-  const rows = (options.members ?? ((defaults) => defaults))([member("host-a"), member("host-b"), member("host-c")]);
+  const rows = [...(options.members ?? ((defaults) => defaults))([member("host-a"), member("host-b"), member("host-c")])];
+  let memberReads = 0;
+  let failMembers = false;
   const coordination: Pick<HostCoordination, "hostId" | "instanceId" | "generation" | "members" | "locate"> = {
     hostId: "host-a", instanceId: "host-a-instance", generation: "7",
-    members: () => Promise.resolve(rows),
+    members: () => {
+      memberReads++;
+      return failMembers ? Promise.reject(new Error("membership unavailable")) : Promise.resolve([...rows]);
+    },
     locate: (target) => {
       lookups.push(target);
       const paused = pausedLookups.shift();
@@ -250,7 +255,9 @@ const createFixture = async (options: FixtureOptions = {}) => {
   await expect(request("initialize", INITIALIZE)).resolves.toEqual({ protocolVersion: "1.0.0", serverSeq: 0, snapshots: [] });
 
   return {
-    admissions, router, context, store, lookups, connects, frames, settles, localCalls, invoke, request,
+    admissions, router, context, store, lookups, connects, frames, settles, localCalls, invoke, request, rows,
+    memberReads: () => memberReads,
+    failMembers: (fail: boolean) => { failMembers = fail; },
     link: (hostId: string): FakeLink => {
       const link = links.get(hostId);
       assert.ok(link !== undefined, `no link to ${hostId}`);
@@ -284,6 +291,68 @@ const createFixture = async (options: FixtureOptions = {}) => {
 };
 
 describe("host router", () => {
+  it("DH03-03 resets a root on a newly eligible owner, but not an unchanged set", async () => {
+    const fixture = await createFixture({ members: (rows) => rows.filter((row) => row.hostId !== "host-c") });
+    await fixture.request("subscribe", { channel: "ahp-root://" });
+    await fixture.router.reconcile();
+    expect(fixture.contextCloses()).toBe(0);
+    fixture.rows.push(member("host-c"));
+    await fixture.router.reconcile();
+    expect(fixture.contextCloses()).toBe(1);
+    expect(fixture.link("host-b").closes()).toBe(1);
+  });
+
+  it("DH03-03 resets when a subscribed owner becomes ineligible while its link stays open", async () => {
+    const fixture = await createFixture({ members: (rows) => rows.filter((row) => row.hostId !== "host-c") });
+    await fixture.request("subscribe", { channel: "ahp-root://" });
+    fixture.rows.splice(1, 1, member("host-b", { role: "draining" }));
+    expect(fixture.link("host-b").isOpen()).toBe(true);
+    await fixture.router.reconcile();
+    expect(fixture.contextCloses()).toBe(1);
+  });
+
+  it.each([member("host-c", { endpoint: undefined }), member("host-c", { role: "draining" }), member("host-c", { policyRevision: POLICY_REVISION + 1 })])(
+    "DH03-03 ignores an ineligible member %#", async (row) => {
+      const fixture = await createFixture({ members: (rows) => rows.filter((entry) => entry.hostId !== "host-c") });
+      await fixture.request("subscribe", { channel: "ahp-root://" });
+      fixture.rows.push(row);
+      await fixture.router.reconcile();
+      expect(fixture.contextCloses()).toBe(0);
+    },
+  );
+
+  it("DH03-03 skips membership reads without a root and retries read failures", async () => {
+    const fixture = await createFixture();
+    const before = fixture.memberReads();
+    await fixture.router.reconcile();
+    expect(fixture.memberReads()).toBe(before);
+    expect(fixture.contextCloses()).toBe(0);
+    await fixture.request("subscribe", { channel: "ahp-root://" });
+    fixture.rows.splice(2, 1);
+    fixture.failMembers(true);
+    await expect(fixture.router.reconcile()).resolves.toBeUndefined();
+    expect(fixture.contextCloses()).toBe(0);
+    fixture.failMembers(false);
+    await fixture.router.reconcile();
+    expect(fixture.contextCloses()).toBe(1);
+  });
+
+  it.each(["subscribe", "initialize"] as const)("DH03-03 does not reset while root %s is in flight", async (method) => {
+    const fixture = await createFixture({ members: (rows) => rows.filter((row) => row.hostId !== "host-c") });
+    const pending = Promise.withResolvers<unknown>();
+    fixture.script("host-b", "subscribe", () => pending.promise);
+    const subscription = fixture.invoke(method, method === "subscribe" ? { channel: "ahp-root://" } : { ...INITIALIZE, initialSubscriptions: ["ahp-root://"] });
+    await turn();
+    const reconciliation = fixture.router.reconcile();
+    await turn();
+    expect(fixture.contextCloses()).toBe(0);
+    pending.resolve({ snapshot: { resource: "ahp-root://", state: { activeSessions: 1 } } });
+    await subscription.reply;
+    subscription.settle();
+    await reconciliation;
+    expect(fixture.contextCloses()).toBe(0);
+  });
+
   it.each(["throw", "reject"] as const)("resets or cleans up root owners when local unsubscribe %ss", async (failure) => {
     const fixture = await createFixture();
     await fixture.request("subscribe", { channel: "ahp-root://" });

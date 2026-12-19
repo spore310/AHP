@@ -198,6 +198,12 @@ caller's original connection.
   initialize again. Root unsubscribe uses an acknowledged private request to each
   participating owner. Failed cleanup closes the connection for reconciliation and
   can prevent an error reply. Held root notifications from the previous subscription are discarded.
+  The shared-host sweep checks existing root subscriptions against fresh eligible membership every
+  2,000 ms; if the owner set changed, it closes the connection so the client can reconnect and
+  rebuild its view. Detection takes at most one sweep period plus a membership read when the read
+  succeeds and root operations are not in flight. In-flight root operations finish first; a failed
+  read leaves connections unchanged and is retried on the next sweep. No membership read is made
+  for reconciliation when there are no root subscriptions.
 
 `routing.tls` makes the internal listener a TLS listener and
 `routing.clientTls` sets what this host trusts when it dials another member.
