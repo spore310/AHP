@@ -181,6 +181,47 @@ describe("internal host endpoint", () => {
     }
   });
 
+  it("DH03-09 rejects private methods publicly and malformed relay requests without consuming delivery", async () => {
+    const cluster = await createCluster(["review-a", "review-b"]);
+    const client = await cluster.peer("review-a", "senior");
+    const channel = sessionUri("private-boundary");
+    const methods = [
+      ["x-ahp-host/sync", { version: 1 }],
+      ["x-ahp-host/delivery/admit", { version: 1, method: "action", scope: channel, serverSeq: 42 }],
+      ["x-ahp-host/unsubscribe", { version: 1, channel }],
+      ["x-ahp-host/agents/attach", { version: 1, agentKey: "agent", executionEpoch: "1" }],
+    ] as const;
+    for (const [method, params] of methods) expect((await client.request(method, params)).error).toBeDefined();
+    expect(cluster.node("review-a").host.sessions.getSessionSnapshot(channel)).toBeUndefined();
+
+    const forwarded = forwardedFor("senior");
+    const socket = (await dial(cluster.endpoints.get("review-a") ?? "", { [PROOF]: memberB(cluster).sign(forwarded), [FORWARDED]: forwarded })).socket;
+    if (!socket || !captured.context) throw new Error("Expected relay connection");
+    const outcomes: string[] = [];
+    expect(captured.context.send({ jsonrpc: "2.0", method: "action", params: { channel, serverSeq: 42 } }, () => true, (outcome) => outcomes.push(outcome))).toBe(true);
+    const malformed = [
+      ["x-ahp-host/sync", { version: 2 }], ["x-ahp-host/sync", { version: 1, extra: true }], ["x-ahp-host/sync", { version: "1" }],
+      ["x-ahp-host/unsubscribe", { version: 2, channel }], ["x-ahp-host/unsubscribe", { version: 1, channel, extra: true }],
+      ["x-ahp-host/unsubscribe", { version: 1, channel: 1 }], ["x-ahp-host/unsubscribe", { version: 1, channel: "a".repeat(2049) }],
+      ["x-ahp-host/delivery/admit", { version: 2, method: "action", scope: channel, serverSeq: 42 }],
+      ["x-ahp-host/delivery/admit", { version: 1, method: "action", scope: channel, serverSeq: 42, extra: true }],
+      ["x-ahp-host/delivery/admit", { version: 1, method: "action", scope: channel, serverSeq: "42" }],
+      ["x-ahp-host/delivery/admit", { version: 1, method: "action", scope: "a".repeat(2049), serverSeq: 42 }],
+      ["x-ahp-host/delivery/admit", { version: 1, method: "action", digest: "a".repeat(42) }],
+      ["x-ahp-host/agents/attach", { version: 2, agentKey: "agent", executionEpoch: "1" }],
+      ["x-ahp-host/agents/attach", { version: 1, agentKey: "agent", executionEpoch: "1", extra: true }],
+      ["x-ahp-host/agents/attach", { version: 1, agentKey: 1, executionEpoch: "1" }],
+    ] as const;
+    let id = 10;
+    for (const [method, params] of malformed) {
+      expect((await rpc(socket, id++, method, params)).error).toBeDefined();
+      expect(outcomes).toEqual([]);
+    }
+    expect((await rpc(socket, id, "x-ahp-host/delivery/admit", { version: 1, method: "action", scope: channel, serverSeq: 42 })).result)
+      .toEqual({ version: 1, admitted: true });
+    expect(outcomes).toEqual(["delivered"]);
+  });
+
   it("bounds pending deliveries and replaces a repeated identity", async () => {
     const cluster = await createCluster(["review-a", "review-b"]);
     const forwarded = forwardedFor("senior");
