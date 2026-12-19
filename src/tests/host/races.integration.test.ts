@@ -8,14 +8,20 @@ import { createCluster, eventually, onCleanup, type Cluster } from "./cluster";
 import { createGates, gatedLinks, instrumentStorage } from "./instrument";
 
 // Keep the real view service and pause only the observer's refresh snapshot when a test arms it.
-const refreshBarrier = vi.hoisted(() => ({ wait: undefined as (() => Promise<void>) | undefined }));
+const refreshBarrier = vi.hoisted(() => ({ wait: undefined as (() => Promise<void>) | undefined, after: undefined as (() => Promise<void>) | undefined }));
 vi.mock("@sessions/views", async (importOriginal) => {
   const original = await importOriginal<typeof import("@sessions/views")>();
   return { ...original, createResourceViews: (...args: Parameters<typeof original.createResourceViews>) => {
     const views = original.createResourceViews(...args);
     return { ...views, snapshot: (...input: Parameters<typeof views.snapshot>) => {
       const wait = input[0].actor.actor.principal.subject === "observer" ? refreshBarrier.wait : undefined;
-      return wait === undefined ? views.snapshot(...input) : wait().then(() => views.snapshot(...input));
+      const result = wait === undefined ? views.snapshot(...input) : wait().then(() => views.snapshot(...input));
+      const after = input[0].actor.actor.principal.subject === "observer" ? refreshBarrier.after : undefined;
+      if (after === undefined) return result;
+      return result.then(async (proof) => {
+        await after();
+        return proof;
+      });
     } };
   } };
 });
@@ -302,6 +308,35 @@ describe("delivery races", () => {
     } };
     return { revoked, source };
   };
+
+  it("DH02-05 refuses a local snapshot reply when its resource binding is revoked after construction", async () => {
+    const cluster = await createCluster(["review-a"], {}, false);
+    const { gates, armed } = gatesFor();
+    const owner = await cluster.start("review-a");
+    armed();
+    await owner.provision();
+    const writer = await cluster.peer("review-a", "senior");
+    await writer.call("subscribe", { channel });
+    writer.notify("dispatchAction", title(channel, "Protected snapshot"));
+    await sawTitle(writer, channel, "Protected snapshot");
+    const observer = await cluster.peer("review-a", "observer");
+    const hold = gates.hold("snapshot-reply");
+    refreshBarrier.after = () => gates.pass("snapshot-reply");
+    onCleanup(() => {
+      refreshBarrier.after = undefined;
+      return Promise.resolve();
+    });
+    const pending = observer.request("subscribe", { channel });
+    await hold.reached;
+    expect(owner.registry.removeBinding({ bindingId: "demo-observer", scope: owner.origin(), revision: 1 })).toBe(true);
+    expect(observer.closed).toBe(false);
+    refreshBarrier.after = undefined;
+    hold.release();
+    const reply = await pending;
+    expect(reply.result).toBeUndefined();
+    expect(JSON.stringify(observer.frames)).not.toContain("Protected snapshot");
+    expect(JSON.stringify(observer.frames)).not.toContain("fromSeq");
+  });
 
   it("DH02-01 refuses a locally held action after only its resource binding is revoked", async () => {
     const cluster = await createCluster(["review-a", "review-b"], {}, false);
