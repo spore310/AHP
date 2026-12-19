@@ -5,6 +5,7 @@ import type { SessionsFactory } from "@sessions/types";
 import { parseClientSessionAction } from "@sessions/helpers/actions";
 import { ACTION_TYPE_SESSION_IS_ARCHIVED_CHANGED, ACTION_TYPE_SESSION_IS_READ_CHANGED, ACTION_TYPE_SESSION_TITLE_CHANGED } from "@sessions/constants";
 import { sameResource } from "@authorization/helpers/context";
+import { ResourceViewListError } from "@sessions/views";
 import type { JsonRpcHandlers, WebSocketConnectionContext } from "@websocket/types";
 
 import { AGENT_WORK_REQUEST_METHODS, TOOL_PRIVATE_REQUEST_METHODS, TOOL_COMPLETE_METHOD } from "./constants";
@@ -135,7 +136,10 @@ export const createAHPBinding = (
         return unavailable();
       }
       if (options?.protectedViews !== undefined && (method === "initialize" || method === "subscribe" || method === "listSessions")) {
-        return Promise.resolve().then(() => handler(params, context, invocation)).catch(() => unavailable());
+        return Promise.resolve().then(() => handler(params, context, invocation)).catch((error: unknown) => {
+          if (method === "listSessions" && error instanceof ResourceViewListError) throw error;
+          return unavailable();
+        });
       }
       return handler(params, context, invocation);
     };

@@ -445,11 +445,21 @@ Shared application metadata is empty; active-client/server tool arrays and
 customizations are empty. Supported native action projections match the pinned
 SDK reducer; unsupported transitions close the transport view. This is structured
 metadata privacy, not text redaction. Root agents are empty without independent
-provider-catalogue authority. Lists filter before paging, retain at most 128 opaque
-30-second cursors, and reject foreign/stale cursors. Views cap 128 catalogue rows,
-64 active preparations, 2 MiB captured values, and a 5-second caller deadline;
-unsettled preparations keep their admission slot. Dispose/forget release retained
-cursor ownership; already transmitted data cannot be recalled.
+provider-catalogue authority. Views scan at most 1,024 catalogue rows in batches
+of 128, and cap 64 active preparations, 2 MiB captured values, and a 5-second
+caller deadline; unsettled preparations keep their admission slot. Dispose/forget
+release retained cursor ownership; already transmitted data cannot be recalled.
+
+**Cursor contract (protected owner).** Lists filter before pagination and order by
+modified time descending, then public URI ascending. An explicit limit is capped
+at 100; without one, the owner returns all authorized rows within its budget.
+Pages use opaque, single-use cursors bound to the connection, actor, query and
+current catalogue and authority basis. Cursors expire after 30 seconds, are cleared
+on disconnect, and are limited to 128 per connection; eviction resets a traversal.
+A stale, foreign, unknown, expired or replayed cursor returns `-32602`, `Cursor expired`;
+restart without a cursor. Scanning more than 1,024 rows fails explicitly with
+`-32602`, `List budget exceeded; use an explicit limit`, rather than truncating.
+The distributed router's target continuation contract is not yet implemented.
 List publication rechecks liveness and proof freshness after awaits; disposed or
 timed-out work cannot recreate cursor ownership when its resolver settles later.
 

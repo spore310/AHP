@@ -40,7 +40,6 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
     catalogue: () => {
       const revision = catalogueRevision;
       const summaries = list({ channel: root }).items;
-      if (summaries.length > 128) return unavailable();
       const rows = summaries.map((summary) => {
         const record = source.record(summary.resource);
         if (record === undefined) return unavailable();

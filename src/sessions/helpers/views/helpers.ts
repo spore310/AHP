@@ -6,6 +6,8 @@ import { policyRefSchema } from "@authorization";
 import type { LocalDecisionStamp, ResourceRef } from "@authorization";
 import { sameResource } from "@authorization/helpers/context";
 import { captureValue } from "@jsonrpc/value";
+import { RpcError } from "@jsonrpc";
+import { JsonRpcErrorCodes } from "@microsoft/agent-host-protocol";
 import type { ResourceAuthorizationRoute } from "@authorization";
 import type { ResourceViewCatalogue, ResourceViewOptions, ResourceViewProof, ResourceViewRecipient, ResourceViewRecord, ResourceViewSource } from "./types";
 
@@ -17,6 +19,11 @@ const deny = (): never => {
   throw new Error("Protected view unavailable");
 };
 export class ResourceViewDenied extends Error {}
+export class ResourceViewListError extends RpcError {
+  constructor(reason: "cursor" | "budget") {
+    super(JsonRpcErrorCodes.InvalidParams, reason === "cursor" ? "Cursor expired" : "List budget exceeded; use an explicit limit");
+  }
+}
 class SupersededCatalogue extends Error {
   constructor() { super("Protected view unavailable"); }
 }
@@ -67,7 +74,7 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
   let disposed = false;
   let active = 0;
   const issued = new WeakMap<object, ResourceViewRecipient>();
-  const cursors = new Map<string, { recipient: ResourceViewRecipient; proof: ResourceViewProof<readonly SessionSummary[]>; offset: number; expires: number }>();
+  const cursors = new Map<string, { recipient: ResourceViewRecipient; proof: ResourceViewProof<readonly SessionSummary[]>; offset: number; limit: number; expires: number }>();
   const live = (recipient: ResourceViewRecipient): boolean => !disposed && !recipient.signal.aborted;
   const makeProof = <T>(recipient: ResourceViewRecipient, value: T, stamps: readonly LocalDecisionStamp[], authorityFence: () => boolean, owned: () => boolean, basis: readonly ResourceRef[]): ResourceViewProof<T> => {
     const capturedStamps = Object.freeze([...stamps]);
@@ -136,19 +143,22 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
     }
   };
   const catalogue = async (recipient: ResourceViewRecipient, basis: ResourceViewCatalogue): Promise<ResourceViewProof<readonly SessionSummary[]>> => {
-    if (basis.rows.length > 128) return deny();
+    if (basis.rows.length > 1024) throw new ResourceViewListError("budget");
     const fence = captureFence();
     const stamps: LocalDecisionStamp[] = [];
     const rows: SessionSummary[] = [];
-    for (const row of basis.rows) {
-      const current = source.record(row.summary.resource);
-      if (current === undefined || !sameResource(current.resource, row.resource)) return deny();
-      const stamp = await authorize(recipient, row);
-      if (stamp !== undefined) {
-        stamps.push(stamp);
-        rows.push(row.summary);
+    for (let start = 0; start < basis.rows.length; start += 128) {
+      for (const row of basis.rows.slice(start, start + 128)) {
+        const current = source.record(row.summary.resource);
+        if (current === undefined || !sameResource(current.resource, row.resource)) return deny();
+        const stamp = await authorize(recipient, row);
+        if (stamp !== undefined) {
+          stamps.push(stamp);
+          rows.push(row.summary);
+        }
       }
     }
+    rows.sort((a, b) => a.modifiedAt === b.modifiedAt ? (a.resource < b.resource ? -1 : a.resource > b.resource ? 1 : 0) : (a.modifiedAt > b.modifiedAt ? -1 : 1));
     const proof = makeProof(recipient, rows, stamps, fence, basis.current.bind(basis), basis.rows.map((row) => row.resource));
     if (!proof.current()) {
       if ((!basis.current() || !fence()) && live(recipient) && exact(recipient.current()) && exact(recipient.fence())) throw new SupersededCatalogue();
@@ -203,23 +213,33 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
     }, deadline),
     catalogue: (recipient: ResourceViewRecipient, basis = source.catalogue()) => run(recipient, () => catalogue(recipient, basis)),
     list: (recipient: ResourceViewRecipient, params: unknown) => run(recipient, async (pending) => {
-      const parsed = z.object({ channel: z.literal("ahp-root://"), limit: z.number().int().min(1).max(100).optional(), cursor: z.uuid().optional() }).parse(params);
+      const parsed = z.object({ channel: z.literal("ahp-root://"), limit: z.number().int().min(1).optional(), cursor: z.unknown().optional() }).parse(params);
+      const invalidCursor = (): never => {
+        throw new ResourceViewListError("cursor");
+      };
       const now = Date.now();
       for (const [id, cursor] of cursors) if (cursor.expires <= now) cursors.delete(id);
-      const prior = parsed.cursor === undefined ? undefined : cursors.get(parsed.cursor);
-      if (parsed.cursor !== undefined && (prior === undefined || prior.recipient !== recipient || !prior.proof.current())) return deny();
+      const id = parsed.cursor === undefined ? undefined : z.uuid().safeParse(parsed.cursor);
+      if (id !== undefined && !id.success) return invalidCursor();
+      const prior = id?.success === true ? cursors.get(id.data) : undefined;
+      const limit = parsed.limit === undefined ? undefined : Math.min(parsed.limit, 100);
+      if (id?.success === true) {
+        if (prior === undefined || prior.recipient !== recipient || prior.limit !== limit || !prior.proof.current()) return invalidCursor();
+        cursors.delete(id.data);
+      }
       const proof = prior?.proof ?? await catalogue(recipient, source.catalogue());
-      if (!pending() || !proof.current()) return deny();
+      if (!pending() || !proof.current()) return id === undefined ? deny() : invalidCursor();
       const offset = prior?.offset ?? 0;
-      const end = Math.min(proof.value.length, offset + (parsed.limit ?? 100));
+      const end = Math.min(proof.value.length, offset + (limit ?? proof.value.length));
       let nextCursor: string | undefined;
-      if (end < proof.value.length) {
-        if (cursors.size >= 128) return deny();
+      if (end < proof.value.length && limit !== undefined) {
+        const owned = [...cursors].filter(([, cursor]) => cursor.recipient === recipient);
+        const oldest = owned[0];
+        if (owned.length >= 128 && oldest !== undefined) cursors.delete(oldest[0]);
         nextCursor = randomUUID();
       }
       const reply = mapProof(recipient, proof, { items: proof.value.slice(offset, end), ...(nextCursor === undefined ? {} : { nextCursor }) });
-      if (nextCursor !== undefined) cursors.set(nextCursor, { recipient, proof, offset: end, expires: now + 30000 });
-      if (parsed.cursor !== undefined) cursors.delete(parsed.cursor);
+      if (nextCursor !== undefined && limit !== undefined) cursors.set(nextCursor, { recipient, proof, offset: end, limit, expires: Date.now() + 30000 });
       return reply;
     }),
     forget: (recipient: ResourceViewRecipient): void => {

@@ -46,10 +46,10 @@ const setup = async (options: Parameters<typeof createToolPolicyHost>[1] = {}) =
       socket.once("error", reject);
     });
     let id = 0;
-    const request = (method: string, params: unknown) => {
+    const request = (method: string, params: unknown, timeoutMs?: number) => {
       const next = ++id;
       socket.send(JSON.stringify({ jsonrpc: "2.0", id: next, method, params }));
-      return frames.waitFor(responseWithId(next));
+      return frames.waitFor(responseWithId(next), timeoutMs);
     };
     const initialize = (uris: string[] = []) => request("initialize", { channel: "ahp-root://", clientId: token, protocolVersions: ["1.0.0"], initialSubscriptions: uris });
     return { socket, frames, request, initialize };
@@ -58,6 +58,57 @@ const setup = async (options: Parameters<typeof createToolPolicyHost>[1] = {}) =
 };
 
 describe("P10 public host protected native egress", () => {
+  it.each([129, 300])("DH04-01 lists %i real protected sessions exactly once", async (count) => {
+    const f = await setup({ creatorView: true, roles: { creator: ["discover"] }, registryCaps: { maxResources: 1024, maxBindings: 1024 } });
+    const creator = await f.raw("creator");
+    await creator.initialize();
+    for (let i = 0; i < count - 1; i++) {
+      const result = await creator.request("createSession", { channel: `ahp-session:/bulk-${String(i).padStart(3, "0")}`, config: { "x-ahp-session-type": f.sessionHeader } }, 10000);
+      expect(result).toMatchObject({ result: null });
+    }
+    const items: { resource: string; modifiedAt: string }[] = [];
+    let cursor: string | undefined;
+    do {
+      const response = await creator.request("listSessions", { channel: "ahp-root://", limit: 50, ...(cursor === undefined ? {} : { cursor }) }, 10000);
+      expect(response).toHaveProperty("result.items");
+      const page = (response as { result: { items: { resource: string; modifiedAt: string }[]; nextCursor?: string } }).result;
+      items.push(...page.items);
+      cursor = page.nextCursor;
+    } while (cursor !== undefined);
+    expect(items).toHaveLength(count);
+    expect(new Set(items.map((item) => item.resource)).size).toBe(count);
+    expect(items).toEqual([...items].sort((a, b) => a.modifiedAt === b.modifiedAt ? (a.resource < b.resource ? -1 : a.resource > b.resource ? 1 : 0) : (a.modifiedAt > b.modifiedAt ? -1 : 1)));
+  }, 30000);
+  it("DH04-04 exposes the fixed cursor reset error on the public transport", async () => {
+    const f = await setup();
+    const reader = await f.raw("reader");
+    await reader.initialize();
+    expect(await reader.request("listSessions", { channel: "ahp-root://", limit: 1, cursor: "unknown" })).toMatchObject({ error: { code: -32602, message: "Cursor expired" } });
+  });
+  it("DH04-04 sanitizes arbitrary protected listing failures", async () => {
+    let fail = false;
+    const f = await setup({ route: (resource) => {
+      if (fail) throw new Error("INTERNAL-CANARY");
+      return { route: { origin: resource, targets: [resource] } };
+    } });
+    const reader = await f.raw("reader");
+    await reader.initialize();
+    fail = true;
+    const response = await reader.request("listSessions", { channel: "ahp-root://" });
+    expect(response).toMatchObject({ error: { code: -32600, message: "Protected view unavailable" } });
+    expect(JSON.stringify(response)).not.toContain("INTERNAL-CANARY");
+  });
+  it("DH04-04 claims a cursor once for concurrent page requests", async () => {
+    const f = await setup({ creatorView: true, roles: { creator: ["discover"] } });
+    const creator = await f.raw("creator");
+    await creator.initialize();
+    await creator.request("createSession", { channel: "ahp-session:/second", config: { "x-ahp-session-type": f.sessionHeader } });
+    const first = await creator.request("listSessions", { channel: "ahp-root://", limit: 1 }) as { result: { nextCursor: string } };
+    const params = { channel: "ahp-root://", limit: 1, cursor: first.result.nextCursor };
+    const replies = await Promise.all([creator.request("listSessions", params), creator.request("listSessions", params)]);
+    expect(replies.filter((reply) => typeof reply === "object" && reply !== null && "result" in reply)).toHaveLength(1);
+    expect(replies.filter((reply) => typeof reply === "object" && reply !== null && "error" in reply)).toEqual([expect.objectContaining({ error: { code: -32602, message: "Cursor expired" } })]);
+  });
   it("V04 a failed repeated snapshot closes the old view after suppressing an in-flight event", async () => {
     let armed = false;
     let calls = 0;

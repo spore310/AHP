@@ -17,7 +17,7 @@ const fixture = (options: { reveal?: boolean; challenge?: boolean; admitted?: bo
       ...(options.permission === undefined ? {} : { requiredPermissions: ["view"] }) },
   }, challenge: { required: options.challenge ?? false } }, { ...mandatory, operations: { discover: { actor: { mode: "direct-grant", actors: ["user"] }, reveal: true } }, challenge: { required: false } }],
   bindings: [{ sessionType, providerId: "provider-canary", admitted: { policies: [policy], namespaces: [] }, mandatory: options.mandatory === true ? [mandatory] : [] }] });
-  const registry = createReferenceAuthorizer({ policies, now: Date.now, ...(options.permission === undefined ? {} : { permissionEvaluators: { view: options.permission } }) });
+  const registry = createReferenceAuthorizer({ policies, now: Date.now, caps: { maxResources: 1024, maxBindings: 1024 }, ...(options.permission === undefined ? {} : { permissionEvaluators: { view: options.permission } }) });
   registry.installAdmission({ sessionType, providerId: "provider-canary" });
   const records = new Map<string, { resource: ResourceRef; sessionType: typeof sessionType; providerId: string; state: SessionState }>();
   let revision = 0;
@@ -51,6 +51,81 @@ const fixture = (options: { reveal?: boolean; challenge?: boolean; admitted?: bo
 };
 
 describe("P10 recipient view projections", () => {
+  it.each([129, 300])("DH04-01 traverses %i authorized rows without hidden rows", async (count) => {
+    const f = fixture();
+    const expected: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const id = `row-${String(i).padStart(3, "0")}`;
+      f.add(id, true);
+      expected.push(`ahp-session:/${id}`);
+      if (i % 20 === 0) f.add(`hidden-${String(i)}`, false);
+    }
+    const actual: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await f.views.list(f.recipient, { channel: "ahp-root://", limit: 37, ...(cursor === undefined ? {} : { cursor }) });
+      expect(Object.keys(page.value).sort()).toEqual(page.value.nextCursor === undefined ? ["items"] : ["items", "nextCursor"]);
+      actual.push(...page.value.items.map((item) => item.resource));
+      cursor = page.value.nextCursor;
+    } while (cursor !== undefined);
+    expect(actual).toEqual(expected);
+    expect(new Set(actual).size).toBe(count);
+  });
+  it("DH04-01 omitted limit returns the complete authorized catalogue and explicit limits cap at 100", async () => {
+    const f = fixture();
+    for (let i = 0; i < 129; i++) f.add(`row-${String(i).padStart(3, "0")}`, true);
+    const complete = await f.views.list(f.recipient, { channel: "ahp-root://" });
+    expect(complete.value.items).toHaveLength(129);
+    expect(complete.value.nextCursor).toBeUndefined();
+    const limited = await f.views.list(f.recipient, { channel: "ahp-root://", limit: 200 });
+    expect(limited.value.items).toHaveLength(100);
+    expect(limited.value.nextCursor).toBeDefined();
+  });
+  it("DH04-04 refuses unknown, foreign, replayed, stale and expired cursors identically", async () => {
+    const f = fixture();
+    f.add("one", true);
+    f.add("two", true);
+    const params = { channel: "ahp-root://", limit: 1 };
+    const reset = { code: -32602, message: "Cursor expired" };
+    const first = await f.views.list(f.recipient, params);
+    await expect(f.views.list({ ...f.recipient }, { ...params, cursor: first.value.nextCursor })).rejects.toMatchObject(reset);
+    await expect(f.views.list(f.recipient, { ...params, cursor: "unknown" })).rejects.toMatchObject(reset);
+    await f.views.list(f.recipient, { ...params, cursor: first.value.nextCursor });
+    await expect(f.views.list(f.recipient, { ...params, cursor: first.value.nextCursor })).rejects.toMatchObject(reset);
+    const stale = await f.views.list(f.recipient, params);
+    f.add("three", true);
+    await expect(f.views.list(f.recipient, { ...params, cursor: stale.value.nextCursor })).rejects.toMatchObject(reset);
+    const expiring = await f.views.list(f.recipient, params);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 30001);
+    try {
+      await expect(f.views.list(f.recipient, { ...params, cursor: expiring.value.nextCursor })).rejects.toMatchObject(reset);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+  it("DH04-04 resets after a grant is removed and refuses an evicted cursor", async () => {
+    const f = fixture();
+    const one = f.add("one", true);
+    f.add("two", true);
+    const params = { channel: "ahp-root://", limit: 1 };
+    const stale = await f.views.list(f.recipient, params);
+    f.registry.removeBinding({ bindingId: "one", scope: one.resource, revision: 1 });
+    await expect(f.views.list(f.recipient, { ...params, cursor: stale.value.nextCursor })).rejects.toMatchObject({ code: -32602, message: "Cursor expired" });
+    f.add("three", true);
+    const first = await f.views.list(f.recipient, params);
+    for (let i = 0; i < 128; i++) await f.views.list(f.recipient, params);
+    await expect(f.views.list(f.recipient, { ...params, cursor: first.value.nextCursor })).rejects.toMatchObject({ code: -32602, message: "Cursor expired" });
+  });
+  it("DH04-08 explicitly refuses a scan beyond its budget", async () => {
+    const f = fixture();
+    f.add("one", true);
+    const basis = f.source.catalogue();
+    const row = basis.rows[0];
+    if (row === undefined) throw new Error("Missing fixture row");
+    vi.spyOn(f.source, "catalogue").mockReturnValue({ ...basis, rows: Array.from({ length: 1025 }, () => row) });
+    await expect(f.views.list(f.recipient, { channel: "ahp-root://" })).rejects.toMatchObject({ code: -32602, message: "List budget exceeded; use an explicit limit" });
+    await expect(f.views.list(f.recipient, { channel: "ahp-root://", limit: 10 })).rejects.toMatchObject({ code: -32602, message: "List budget exceeded; use an explicit limit" });
+  });
   it("V04 a timed-out list cannot publish a cursor when its resolver eventually settles", async () => {
     vi.useFakeTimers();
     try {
@@ -206,7 +281,7 @@ describe("P10 recipient view projections", () => {
     expect(JSON.stringify(page.value)).not.toContain("HIDDEN");
     expect(page.value.nextCursor).toMatch(/^[a-f0-9-]{36}$/);
     await expect(f.views.list({ ...f.recipient }, { channel: "ahp-root://", cursor: page.value.nextCursor })).rejects.toThrow();
-    const next = await f.views.list(f.recipient, { channel: "ahp-root://", cursor: page.value.nextCursor });
+    const next = await f.views.list(f.recipient, { channel: "ahp-root://", limit: 1, cursor: page.value.nextCursor });
     expect(next.value.items.map((row) => row.title)).toEqual(["two"]);
     const stale = await f.views.list(f.recipient, { channel: "ahp-root://", limit: 1 });
     f.add("three", true);
