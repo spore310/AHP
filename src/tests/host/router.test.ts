@@ -747,17 +747,24 @@ describe("host router", () => {
     expect([expired.code, expired.message]).toEqual([-32602, "Cursor expired"]);
   });
 
+  it("DH04 caches membership for single-host listing", async () => {
+    const fixture = await createFixture({ members: (rows) => rows.filter((row) => row.hostId === "host-a") });
+    await fixture.request("listSessions", { channel: "ahp-root://" });
+    await fixture.request("listSessions", { channel: "ahp-root://" });
+    expect(fixture.memberReads()).toBe(1);
+  });
+
   it("DH04 evicts the oldest cursor at the per-connection cap", async () => {
     const fixture = await createFixture();
     fixture.script("host-b", "listSessions", () => Promise.resolve({ items: [{ resource: sessionUri("a"), modifiedAt: "2" }, { resource: sessionUri("b"), modifiedAt: "1" }] }));
     const cursors: string[] = [];
-    for (let i = 0; i < 129; i++) {
+    for (let i = 0; i < 9; i++) {
       const page = await fixture.request("listSessions", { channel: "ahp-root://", limit: 1 }) as { nextCursor: string };
       cursors.push(page.nextCursor);
     }
     const error = rejection(await settled(fixture.request("listSessions", { channel: "ahp-root://", limit: 1, cursor: cursors[0] })));
     expect([error.code, error.message]).toEqual([-32602, "Cursor expired"]);
-    expect(await fixture.request("listSessions", { channel: "ahp-root://", limit: 1, cursor: cursors[128] })).toEqual({ items: [{ resource: sessionUri("b"), modifiedAt: "1" }] });
+    expect(await fixture.request("listSessions", { channel: "ahp-root://", limit: 1, cursor: cursors[8] })).toEqual({ items: [{ resource: sessionUri("b"), modifiedAt: "1" }] });
   });
 
   it.each(["generation", "membership", "owner failure", "malformed"] as const)("DH04 resets and consumes the cursor after %s changes", async (change) => {

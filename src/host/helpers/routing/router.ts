@@ -510,7 +510,8 @@ export const createHostRouter = (options: HostRouterOptions & {
     if (prior !== undefined) route.listCursors.delete(id as string);
     let remotes: readonly HostMember[];
     try {
-      remotes = [...await activeMembers(true)].sort((a, b) => a.hostId.localeCompare(b.hostId));
+      const cached = await activeMembers();
+      remotes = [...(cached.length > 0 || prior !== undefined ? await activeMembers(true) : cached)].sort((a, b) => a.hostId.localeCompare(b.hostId));
     } catch (error) {
       if (params.cursor !== undefined) throw new ResourceViewListError("cursor");
       throw error;
@@ -554,7 +555,7 @@ export const createHostRouter = (options: HostRouterOptions & {
     const page = merged.slice(offset, limit === undefined ? undefined : offset + limit);
     const next = offset + page.length;
     if (limit === undefined || next >= merged.length) return { items: page };
-    if (route.listCursors.size >= 128) {
+    if (route.listCursors.size >= 8) {
       const oldest = route.listCursors.keys().next().value;
       if (oldest !== undefined) route.listCursors.delete(oldest);
     }
