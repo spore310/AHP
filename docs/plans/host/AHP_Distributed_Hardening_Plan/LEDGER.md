@@ -9,7 +9,7 @@
 | [P00](packets/P00_Baseline_Reconciliation.md) | BLOCKED on DH00-03 | BASE-ENV | [P00 evidence](evidence/P00_INSPECTION.md) | Historical source hash mismatch | P01 exception granted |
 | [P01](packets/P01_Authority_Freshness.md) | VERIFIED | e54f308245dd | [P01 handoff](handoffs/P01.md) | None | Start P02 (record D05 first) |
 | [P02](packets/P02_Buffered_Delivery.md) | PARTIAL | 36a10c6d1ad2 | [P02 handoff](handoffs/P02.md) | Open parts of DH02-05, 06, 07, 08 | P03 exception granted; close the open parts in P04, P06, P07 |
-| [P03](packets/P03_Routing_Subscriptions.md) | IN PROGRESS | 4bbfbec07513 | [P03 handoff](handoffs/P03.md) | DH03-03..10 not run; T17 process proof open | U2 aggregate failure, then U3-U6 |
+| [P03](packets/P03_Routing_Subscriptions.md) | IN PROGRESS | 9646b2ce4edb | [P03 handoff](handoffs/P03.md) | DH03-03, 05-10 not run; T17/T18 process proofs open | U3 membership reconciliation, then U4-U6 |
 | [P04](packets/P04_Authorized_Pagination.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P05](packets/P05_Horizontal_Scaling.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P06](packets/P06_Lifecycle_Capacity_Ordering.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
@@ -25,7 +25,7 @@
 | F01 | Local and remote held paths fixed and tested; replies and root counts remain | P01/P02 | Held output is rechecked at release (DH02-01, DH02-02) and remote held output needs the owner's answer (DH02-04). [P02 handoff](handoffs/P02.md) |
 | F02 | FIXED in memory; independent-process proof open | P03 | Root unsubscribe is acknowledged by every participating owner or the connection is reset. [P03 handoff](handoffs/P03.md) |
 | F03 | OPEN, source and local catalogue measurement | P04 | Catalogue ceilings and unstable continuation |
-| F04 | OPEN, historical diagnostic | P03/P04 | Failed owner silently omitted |
+| F04 | FIXED in memory; independent-process proof open | P03 | A failed owner or malformed page fails the aggregate explicitly. [P03 handoff](handoffs/P03.md) |
 | F05 | Verified for the example review-role grant | P01/P02 | [Grant withdrawal, canonical restoration and acknowledgement](evidence/P01_VERIFICATION.md). Held unsolicited output awaits P02. |
 | F06 | VERIFIED | P01 | [Host expiry, rotation, caller setup, durable generation fencing and the T08 retained-link proof](evidence/P01_VERIFICATION.md). |
 | F07 | OPEN, source feature gap | P03/P05 | Existing root membership reconciliation |
@@ -38,6 +38,7 @@
 | F14 | OPEN, observed on real PostgreSQL processes | P03 | A relay connection the owner refuses during caller setup (before any request is dispatched) surfaces at the ingress as `Routed request outcome unknown` because the request frame was already sent. Decide whether a pre-attach refusal can be reported as retryable unavailability. [Capture](handoffs/P02.md) |
 | F15 | FIXED for the reproduced case; two related paths open | P02 (found), P03/P06 (remaining) | A root watcher was disconnected when another caller created a session on its host: the root catalogue basis moved while its refreshed proof was being built (registry fence, recipient currentness and fence unchanged, no newer refresh pending), and the stale proof was treated as a denial. The root snapshot now rebuilds against the newer inputs, at most three attempts inside the existing 5 s deadline, then denies; the send-path currentness check is unchanged. Tests: `F15 keeps a root watcher connected when another caller creates a session`, `F15 closes after bounded retries`. Independent read-only review found no defect. Open: a captured row whose record disappears before its check (a concurrent session removal) still denies and closes; the registry-fence retry branch, the recipient-not-live exclusion and a retry that succeeds with reduced access have no deterministic test. |
 | F16 | OPEN, by inspection only | P06 | The native view pipeline subtracts an update's bytes from the 2 MiB per-peer bound when `deliver` returns (src/websocket/helpers/ahp/helpers/views/helpers.ts:176-207), although the order gate may still hold that update. Held output is then bounded only by the gate's 1,024 items (src/host/helpers/routing/order.ts), not by bytes. Not reproduced on a socket. Relates to F11. |
+| F17 | OPEN, environmental, seen 3 times | P09 | `agent workflow native hook > runs the configured hook command and returns native session-start output` (src/tests/agent-workflow-hook.test.ts) runs `pnpm exec vite-node` synchronously under the default 5 s test limit and timed out in three full runs while another session on the machine was running a different test suite; it passes alone and in the other full runs. Unrelated to routing; not changed. |
 
 ## Execution evidence index
 

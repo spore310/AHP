@@ -154,8 +154,9 @@ In `distributed` mode a request for a session that another host owns is
 forwarded to that owner over an internal link and the reply returns on the
 caller's original connection.
 
-- The owner is read from the store. Destinations come only from live
-  membership that the policy also lists, at the same policy revision.
+- The owner is read from the store. Aggregation includes only active members
+  with policy-allowed endpoints on the current policy revision; other members
+  are omitted by design.
 - The ingress signs a proof for that exact destination and binds the
   caller's original handshake headers into it.
 - The owner verifies the proof and checks the sender's exact member generation
@@ -188,9 +189,15 @@ caller's original connection.
   that no longer exists on the owner.
 - `initialize` subscriptions, `subscribe`, `listSessions` and the root
   session count are merged across owners. Each owner filters by its own
-  current authority first. Root unsubscribe uses an acknowledged private request
-  to each participating owner. Any partial cleanup closes the connection for
-  reconciliation. Held root notifications from the previous subscription are discarded.
+  current authority first. An unavailable owner, exhausted link budget, or malformed
+  owner page fails a distributed list with `Routed request unavailable`, rather than
+  returning a partial result. A root subscription fails with the same error if an
+  eligible owner cannot subscribe; the local root and attempted remote subscriptions
+  are removed. If an initialization subscription batch fails, the original error is
+  sent before the connection and its owner links close; the caller must reconnect and
+  initialize again. Root unsubscribe uses an acknowledged private request to each
+  participating owner. Failed cleanup closes the connection for reconciliation and
+  can prevent an error reply. Held root notifications from the previous subscription are discarded.
 
 `routing.tls` makes the internal listener a TLS listener and
 `routing.clientTls` sets what this host trusts when it dials another member.

@@ -29,7 +29,9 @@ interface Route {
   readonly channels: Map<string, string>;
   readonly counts: Map<string, number>;
   readonly gate: OrderGate;
+  rootOperations: Promise<void>;
   initialize?: { readonly clientId: string; readonly protocolVersions: readonly string[] };
+  initializing?: JsonRpcInvocation;
   agentKey?: string;
   /** Connection-scoped negotiation the caller completed here. Each owner must see the same negotiation. */
   readonly negotiated: Map<string, unknown>;
@@ -133,7 +135,10 @@ export const createHostRouter = (options: HostRouterOptions & {
     for (const link of route.open.values()) link.close();
     route.open.clear();
     route.links.clear();
-    route.context.close();
+    if (route.initializing !== undefined) route.initializing.onReplySettled(() => {
+      route.context.close();
+    });
+    else route.context.close();
   };
   /** Every open link can deliver, including one whose first subscription is still being answered. */
   const sources = (route: Route, except: string): string[] => [LOCAL, ...route.open.keys()].filter((source) => source !== except);
@@ -266,7 +271,7 @@ export const createHostRouter = (options: HostRouterOptions & {
       link.onClose(() => {
         if (route.open.get(hostId) !== link) return;
         // Subscriptions served by that owner are gone. The client reconnects and reconciles from snapshots.
-        const subscribed = route.rootSubscribed || [...route.channels.values()].includes(hostId);
+        const subscribed = (route.rootSubscribed && route.counts.has(hostId)) || [...route.channels.values()].includes(hostId);
         route.open.delete(hostId);
         route.links.delete(hostId);
         route.counts.delete(hostId);
@@ -356,21 +361,45 @@ export const createHostRouter = (options: HostRouterOptions & {
       return served(next);
     }
   };
-  const subscribeRoot = async (route: Route, invocation: JsonRpcInvocation): Promise<number> => {
+  const unsubscribeOwners = async (route: Route, owners: readonly string[], ordered = true): Promise<void> => {
+    await Promise.all(owners.map(async (hostId) => {
+      const link = route.open.get(hostId);
+      if (link === undefined) throw routeUnavailable();
+      const reply = await link.request("x-ahp-host/unsubscribe", { version: 1, channel: ROOT }, undefined, ordered);
+      if (!isRecord(reply) || Object.keys(reply).length !== 1 || reply.version !== 1) throw routeUnavailable();
+    }));
+  };
+  const subscribeRoot = async (route: Route, invocation: JsonRpcInvocation, unsubscribeLocal: () => unknown, cleanup = true, markAttempt?: () => void): Promise<number> => {
     let total = 0;
-    for (const member of await activeMembers()) {
-      if (route.counts.has(member.hostId)) continue;
-      try {
+    let attempted: string | undefined;
+    try {
+      for (const member of await activeMembers()) {
+        if (route.counts.has(member.hostId)) continue;
+        attempted = member.hostId;
+        markAttempt?.();
         const reply = await call(route, member.hostId, "subscribe", { channel: ROOT }, invocation);
-        const state = isRecord(reply) && isRecord(reply.snapshot) ? reply.snapshot.state : undefined;
-        const count = isRecord(state) && typeof state.activeSessions === "number" ? state.activeSessions : 0;
-        route.counts.set(member.hostId, count);
-        total += count;
-      } catch {
-        // An unreachable member contributes nothing rather than failing the caller's own view.
+        const state = isRecord(reply) && isRecord(reply.snapshot) && reply.snapshot.resource === ROOT ? reply.snapshot.state : undefined;
+        if (!isRecord(state) || typeof state.activeSessions !== "number" || !Number.isFinite(state.activeSessions) || state.activeSessions < 0) throw routeUnavailable();
+        route.counts.set(member.hostId, state.activeSessions);
+        total += state.activeSessions;
+        attempted = undefined;
       }
+      return total;
+    } catch {
+      const owners = [...route.counts.keys()].filter((hostId) => hostId !== LOCAL);
+      if (attempted !== undefined && route.open.has(attempted) && !owners.includes(attempted)) owners.push(attempted);
+      route.rootSubscribed = false;
+      route.rootGeneration++;
+      route.counts.clear();
+      if (!cleanup) throw routeUnavailable();
+      try {
+        // The subscribe reply hold cannot settle until rollback returns its error.
+        await Promise.all([Promise.resolve().then(unsubscribeLocal), unsubscribeOwners(route, owners, false)]);
+      } catch {
+        fail(route);
+      }
+      throw routeUnavailable();
     }
-    return total;
   };
   const withRootCount = (route: Route, snapshot: unknown, remote: number): unknown => {
     if (!isRecord(snapshot) || snapshot.resource !== ROOT || !isRecord(snapshot.state)) return snapshot;
@@ -378,7 +407,7 @@ export const createHostRouter = (options: HostRouterOptions & {
     route.counts.set(LOCAL, own);
     return typeof snapshot.state.activeSessions === "number" || remote > 0 ? { ...snapshot, state: { ...snapshot.state, activeSessions: own + remote } } : snapshot;
   };
-  const initialize = async (route: Route, handler: JsonRpcHandler, params: JsonRpcParams, context: WebSocketConnectionContext, invocation: JsonRpcInvocation): Promise<unknown> => {
+  const initialize = async (route: Route, handler: JsonRpcHandler, params: JsonRpcParams, context: WebSocketConnectionContext, invocation: JsonRpcInvocation, unsubscribeLocal: () => unknown, markAttempt: () => void): Promise<unknown> => {
     if (!isRecord(params) || !Array.isArray(params.initialSubscriptions) || typeof params.clientId !== "string" || !Array.isArray(params.protocolVersions)) {
       const result = await handler(params, context, invocation);
       if (isRecord(params) && typeof params.clientId === "string" && Array.isArray(params.protocolVersions)) {
@@ -401,6 +430,7 @@ export const createHostRouter = (options: HostRouterOptions & {
     for (const { uri, hostId } of remote) {
       // What each owner sends after its snapshot waits until this reply has been enqueued.
       const link = route.open.get(hostId);
+      markAttempt();
       const reply = await call(route, hostId, "subscribe", { channel: uri }, invocation);
       if (!isRecord(reply) || !isRecord(reply.snapshot)) throw new RpcError(JsonRpcErrorCodes.InvalidRequest, "Protected view unavailable");
       subscribed(route, hostId, uri, link);
@@ -408,7 +438,7 @@ export const createHostRouter = (options: HostRouterOptions & {
     }
     if (local.includes(ROOT)) {
       route.rootSubscribed = true;
-      const others = await subscribeRoot(route, invocation);
+      const others = await subscribeRoot(route, invocation, unsubscribeLocal, false, markAttempt);
       return { ...result, snapshots: snapshots.map((snapshot) => withRootCount(route, snapshot, others)) };
     }
     return { ...result, snapshots };
@@ -436,15 +466,17 @@ export const createHostRouter = (options: HostRouterOptions & {
       let cursor: unknown;
       for (;;) {
         const page = await fetch({ channel: ROOT, limit: 100, ...(cursor === undefined ? {} : { cursor }) });
-        if (!isRecord(page) || !Array.isArray(page.items)) return rows;
-        for (const item of page.items as unknown[]) if (isRecord(item) && rows.length < LIST_LIMIT) rows.push(item);
+        if (!isRecord(page) || !Array.isArray(page.items) || page.items.some((item: unknown) => !isRecord(item)) || (page.nextCursor !== undefined && typeof page.nextCursor !== "string")) throw routeUnavailable();
+        for (const item of page.items as Record<string, unknown>[]) if (rows.length < LIST_LIMIT) rows.push(item);
         cursor = page.nextCursor;
         if (cursor === undefined || rows.length >= LIST_LIMIT) return rows;
       }
     };
     const groups = await Promise.all([
       collect((page) => handler(page, context, invocation)),
-      ...remotes.map((member) => collect((page) => call(route, member.hostId, "listSessions", page)).catch(() => [])),
+      ...remotes.map((member) => collect((page) => call(route, member.hostId, "listSessions", page)).catch(() => {
+        throw routeUnavailable();
+      })),
     ]);
     const merged = groups.flat().sort((left, right) => {
       const a = String(left.modifiedAt);
@@ -457,6 +489,15 @@ export const createHostRouter = (options: HostRouterOptions & {
     return { items: page, ...(limit !== undefined && next < merged.length
       ? { nextCursor: Buffer.from(JSON.stringify({ v: 1, o: next, c: context.connectionId })).toString("base64url") }
       : {}) };
+  };
+
+  const rootOperation = (route: Route, operation: () => Promise<unknown>): Promise<unknown> => {
+    const result = route.rootOperations.then(() => {
+      if (route.closed) throw routeUnavailable();
+      return operation();
+    });
+    route.rootOperations = result.then(() => undefined, () => undefined);
+    return result;
   };
 
   return {
@@ -476,7 +517,7 @@ export const createHostRouter = (options: HostRouterOptions & {
     attach(context) {
       if (closed || !handshakes.has(context.connectionId)) return;
       const route: Route = { context, send: context.send.bind(context), links: new Map(), open: new Map(), sticky: new Map(), channels: new Map(), counts: new Map(), negotiated: new Map(),
-        rootSubscribed: false, rootGeneration: 0, lastSeq: 0, closed: false,
+        rootOperations: Promise.resolve(), rootSubscribed: false, rootGeneration: 0, lastSeq: 0, closed: false,
         gate: createOrderGate({ timeoutMs: options.orderTimeoutMs, onStalled: () => {
           fail(route);
         } }) };
@@ -495,35 +536,59 @@ export const createHostRouter = (options: HostRouterOptions & {
         wrapped[method] = (params, context, invocation) => {
           const route = routes.get(context.connectionId);
           if (route === undefined || route.closed) return handler(params, context, invocation);
-          if (method === "initialize") return initialize(route, handler, params, context, invocation);
+          const unsubscribeLocal = (): unknown => {
+            const unsubscribe = handlers.unsubscribe;
+            if (unsubscribe === undefined) throw routeUnavailable();
+            return unsubscribe({ channel: ROOT }, context, invocation);
+          };
+          if (method === "initialize") {
+            const batch = isRecord(params) && Array.isArray(params.initialSubscriptions) && params.initialSubscriptions.length > 0;
+            const hasRoot = isRecord(params) && Array.isArray(params.initialSubscriptions) && params.initialSubscriptions.includes(ROOT);
+            const run = (): Promise<unknown> => {
+              let attempted = false;
+              if (batch) route.initializing = invocation;
+              return initialize(route, handler, params, context, invocation, unsubscribeLocal, () => {
+                attempted = true;
+              }).then((result) => {
+                if (route.initializing === invocation) route.initializing = undefined;
+                return result;
+              }, (error: unknown) => {
+                if (route.initializing === invocation) route.initializing = undefined;
+                if (batch && (attempted || route.links.size > 0)) {
+                  // Keep the original error reply; closing the relays after settlement drops the entire batch.
+                  invocation.onReplySettled(() => {
+                    fail(route);
+                  });
+                }
+                throw error;
+              });
+            };
+            return hasRoot ? rootOperation(route, run) : run();
+          }
           if (method === "listSessions") return list(route, handler, params, context, invocation);
           const channel = isRecord(params) ? params.channel : undefined;
           if (channel === ROOT && method === "subscribe") {
-            return Promise.resolve(handler(params, context, invocation)).then(async (result) => {
+            return rootOperation(route, async () => {
+              const result = await handler(params, context, invocation);
               route.rootSubscribed = true;
-              const others = await subscribeRoot(route, invocation);
+              const others = await subscribeRoot(route, invocation, unsubscribeLocal);
               return isRecord(result) ? { ...result, snapshot: withRootCount(route, result.snapshot, others) } : result;
             });
           }
           if (channel === ROOT && method === "unsubscribe") {
-            const result = handler(params, context, invocation);
-            route.rootSubscribed = false;
-            route.rootGeneration++;
-            const owners = [...route.counts.keys()].filter((hostId) => hostId !== LOCAL);
-            route.counts.clear();
-            return Promise.resolve(result).then(async () => {
+            return rootOperation(route, async () => {
+              route.rootSubscribed = false;
+              route.rootGeneration++;
+              const owners = [...route.counts.keys()].filter((hostId) => hostId !== LOCAL);
+              route.counts.clear();
               try {
-                await Promise.all(owners.map(async (hostId) => {
-                  const link = route.open.get(hostId);
-                  if (link === undefined) throw routeUnavailable();
-                  const reply = await link.request("x-ahp-host/unsubscribe", { version: 1, channel: ROOT }, undefined, true);
-                  if (!isRecord(reply) || Object.keys(reply).length !== 1 || reply.version !== 1) throw routeUnavailable();
-                }));
+                const result = await handler(params, context, invocation);
+                await unsubscribeOwners(route, owners);
+                return result;
               } catch {
                 fail(route);
                 throw routeUnavailable();
               }
-              return result;
             });
           }
           if (NEGOTIATION_METHODS.has(method)) {

@@ -130,7 +130,11 @@ const createFixture = async (options: FixtureOptions = {}) => {
       request(method, params, after, ordered = false) {
         link.requests.push({ method, params, after, ordered });
         const script = scripts.get(`${linkOptions.hostId} ${method}`);
-        const fallback = method === "initialize" ? {} : method === "x-ahp-host/unsubscribe" ? { version: 1 } : { from: linkOptions.hostId, method };
+        let fallback: unknown = { from: linkOptions.hostId, method };
+        if (method === "initialize") fallback = {};
+        if (method === "x-ahp-host/unsubscribe") fallback = { version: 1 };
+        if (method === "subscribe") fallback = { snapshot: { resource: "ahp-root://", state: { activeSessions: 0 } } };
+        if (method === "listSessions") fallback = { items: [] };
         const reply = script === undefined
           ? Promise.resolve(method === "x-ahp-host/delivery/admit" ? { version: 1, admitted: true } : fallback)
           : script(params);
@@ -199,12 +203,15 @@ const createFixture = async (options: FixtureOptions = {}) => {
 
   // The local method table. Each handler records that this host served the request itself.
   const localCalls: { readonly method: string; readonly params: unknown }[] = [];
+  const localScripts = new Map<string, (params: unknown) => unknown>();
   const serveLocally = (method: string) => (params: unknown): unknown => {
     localCalls.push({ method, params });
-    return { local: method };
+    const script = localScripts.get(method);
+    return script === undefined ? { local: method } : script(params);
   };
   const handlers: JsonRpcHandlers = {
-    initialize: () => ({ protocolVersion: "1.0.0", serverSeq: 0, snapshots: [] }),
+    initialize: (params) => localScripts.has("initialize") ? localScripts.get("initialize")?.(params) : ({ protocolVersion: "1.0.0", serverSeq: 0, snapshots: params !== undefined && "initialSubscriptions" in params && Array.isArray(params.initialSubscriptions) && params.initialSubscriptions.includes("ahp-root://") ? [{ resource: "ahp-root://", state: { activeSessions: 0 } }] : [] }),
+    listSessions: (params) => localScripts.has("listSessions") ? localScripts.get("listSessions")?.(params) : ({ items: [] }),
     fetchTurns: serveLocally("fetchTurns"),
     subscribe: (params) => {
       localCalls.push({ method: "subscribe", params });
@@ -254,6 +261,9 @@ const createFixture = async (options: FixtureOptions = {}) => {
     script: (hostId: string, method: string, reply: LinkScript): void => {
       scripts.set(`${hostId} ${method}`, reply);
     },
+    scriptLocal: (method: string, reply: (params: unknown) => unknown): void => {
+      localScripts.set(method, reply);
+    },
     failConnect: (hostId: string, error: Error): void => {
       connectFailures.set(hostId, error);
     },
@@ -274,6 +284,237 @@ const createFixture = async (options: FixtureOptions = {}) => {
 };
 
 describe("host router", () => {
+  it.each(["throw", "reject"] as const)("resets or cleans up root owners when local unsubscribe %ss", async (failure) => {
+    const fixture = await createFixture();
+    await fixture.request("subscribe", { channel: "ahp-root://" });
+    fixture.scriptLocal("unsubscribe", () => {
+      if (failure === "throw") throw refusal("local");
+      return Promise.reject(refusal("local"));
+    });
+    await settled(fixture.invoke("unsubscribe", { channel: "ahp-root://" }, "notification").reply);
+    expect(fixture.contextCloses() > 0 || ["host-b", "host-c"].every((host) => fixture.sends(host, "x-ahp-host/unsubscribe") === 1)).toBe(true);
+  });
+
+  it("serializes root subscribe and unsubscribe without leaving a late owner subscribed", async () => {
+    const fixture = await createFixture();
+    const pending = Promise.withResolvers<unknown>();
+    fixture.script("host-b", "subscribe", () => pending.promise);
+    const subscription = fixture.invoke("subscribe", { channel: "ahp-root://" });
+    await turn();
+    const unsubscribe = fixture.invoke("unsubscribe", { channel: "ahp-root://" }, "notification");
+    await turn();
+    expect(fixture.localCalls.some((entry) => entry.method === "unsubscribe")).toBe(false);
+    pending.resolve({ snapshot: { resource: "ahp-root://", state: { activeSessions: 1 } } });
+    await subscription.reply;
+    subscription.settle();
+    await unsubscribe.reply;
+    unsubscribe.settle();
+    expect(fixture.sends("host-b", "x-ahp-host/unsubscribe")).toBe(1);
+    expect(fixture.sends("host-c", "x-ahp-host/unsubscribe")).toBe(1);
+    expect(fixture.contextCloses()).toBe(0);
+  });
+
+  it("serializes root initialization against a later unsubscribe", async () => {
+    const fixture = await createFixture();
+    const pending = Promise.withResolvers<unknown>();
+    fixture.script("host-b", "subscribe", () => pending.promise);
+    const initialization = fixture.invoke("initialize", { ...INITIALIZE, initialSubscriptions: ["ahp-root://"] });
+    await turn();
+    const unsubscribe = fixture.invoke("unsubscribe", { channel: "ahp-root://" }, "notification");
+    await turn();
+    expect(fixture.localCalls.some((entry) => entry.method === "unsubscribe")).toBe(false);
+    pending.resolve({ snapshot: { resource: "ahp-root://", state: { activeSessions: 1 } } });
+    await initialization.reply;
+    initialization.settle();
+    await unsubscribe.reply;
+    unsubscribe.settle();
+    expect(fixture.sends("host-b", "x-ahp-host/unsubscribe")).toBe(1);
+    expect(fixture.sends("host-c", "x-ahp-host/unsubscribe")).toBe(1);
+  });
+
+  it("allows local-only initialization failure to be retried on the same connection", async () => {
+    const fixture = await createFixture({ members: (rows) => rows.filter((row) => row.hostId === "host-a") });
+    let calls = 0;
+    fixture.scriptLocal("initialize", () => {
+      calls++;
+      if (calls === 1) throw refusal("local");
+      return { protocolVersion: "1.0.0", serverSeq: 0, snapshots: [] };
+    });
+    const params = { ...INITIALIZE, initialSubscriptions: ["ahp-root://"] };
+    const error = rejection(await settled(fixture.request("initialize", params)));
+    expect(error.message).toBe(REFUSAL_MESSAGE);
+    expect(fixture.contextCloses()).toBe(0);
+    await expect(fixture.request("initialize", params)).resolves.toMatchObject({ snapshots: [] });
+    expect(fixture.contextCloses()).toBe(0);
+  });
+
+  it("resets a failed local initialization when a route link already exists", async () => {
+    const fixture = await createFixture();
+    const remote = sessionUri("existing-link");
+    fixture.store.set(remote, "host-b");
+    await fixture.request("fetchTurns", { channel: remote });
+    fixture.scriptLocal("initialize", () => {
+      throw refusal("local");
+    });
+    const error = rejection(await settled(fixture.request("initialize", { ...INITIALIZE, initialSubscriptions: ["ahp-root://"] })));
+    expect(error.message).toBe(REFUSAL_MESSAGE);
+    expect(fixture.contextCloses()).toBe(1);
+    expect(fixture.link("host-b").closes()).toBe(1);
+  });
+
+  it("preserves a local list error while sanitizing a remote list error", async () => {
+    const local = await createFixture();
+    local.scriptLocal("listSessions", () => Promise.reject(refusal("local")));
+    const localError = rejection(await settled(local.request("listSessions", { channel: "ahp-root://" })));
+    expect(localError).toEqual(refusal("local"));
+    const remote = await createFixture();
+    remote.script("host-b", "listSessions", () => Promise.reject(refusal("host-b")));
+    const remoteError = rejection(await settled(remote.request("listSessions", { channel: "ahp-root://" })));
+    expect(remoteError.code).toBe(routeUnavailable().code);
+    expect(remoteError.message).toBe(routeUnavailable().message);
+  });
+
+  it.each([{ items: [null] }, { items: [], nextCursor: 7 }])("rejects malformed remote list page %#", async (page) => {
+    const fixture = await createFixture();
+    fixture.script("host-b", "listSessions", () => Promise.resolve(page));
+    const error = rejection(await settled(fixture.request("listSessions", { channel: "ahp-root://" })));
+    expect(error.code).toBe(routeUnavailable().code);
+    expect(error.message).toBe(routeUnavailable().message);
+  });
+
+  it.each([{ resource: "wrong", state: { activeSessions: 1 } }, { resource: "ahp-root://", state: { activeSessions: "1" } }])("rejects malformed root snapshot %#", async (snapshot) => {
+    const fixture = await createFixture();
+    fixture.script("host-b", "subscribe", () => Promise.resolve({ snapshot }));
+    const error = rejection(await settled(fixture.request("subscribe", { channel: "ahp-root://" })));
+    expect(error.code).toBe(routeUnavailable().code);
+    expect(error.message).toBe(routeUnavailable().message);
+  });
+
+  it("rejects list aggregation when the connection link cap is exhausted", async () => {
+    const fixture = await createFixture({ maxLinksPerConnection: 1 });
+    const error = rejection(await settled(fixture.request("listSessions", { channel: "ahp-root://" })));
+    expect(error.code).toBe(routeUnavailable().code);
+    expect(error.message).toBe(routeUnavailable().message);
+  });
+  it.each(["error reply", "unavailable link", "link cap", "malformed reply"] as const)("DH03-04 does not return a partial root count on %s", async (failure) => {
+    const fixture = await createFixture(failure === "link cap" ? { maxLinksPerConnection: 1 } : {});
+    fixture.script("host-b", "subscribe", () => Promise.resolve({ snapshot: { resource: "ahp-root://", state: { activeSessions: 2 } } }));
+    if (failure === "error reply") fixture.script("host-c", "subscribe", () => Promise.reject(routeUnavailable()));
+    if (failure === "unavailable link") fixture.failConnect("host-c", routeUnavailable());
+    if (failure === "malformed reply") fixture.script("host-c", "subscribe", () => Promise.resolve({}));
+    const error = rejection(await settled(fixture.request("subscribe", { channel: "ahp-root://" })));
+    expect(error.code).toBe(routeUnavailable().code);
+    expect(error.message).toBe(routeUnavailable().message);
+    expect(fixture.sends("host-b", "x-ahp-host/unsubscribe")).toBe(1);
+    expect(fixture.link("host-b").requests.find((entry) => entry.method === "x-ahp-host/unsubscribe")?.ordered).toBe(false);
+    expect(fixture.localCalls).toContainEqual({ method: "unsubscribe", params: { channel: "ahp-root://" } });
+    expect(fixture.contextCloses()).toBe(0);
+  });
+
+  it("DH03-04 reports a link initialization failure without resetting after cleanup", async () => {
+    const fixture = await createFixture();
+    fixture.script("host-c", "initialize", () => Promise.reject(routeUnavailable()));
+    const error = rejection(await settled(fixture.request("subscribe", { channel: "ahp-root://" })));
+    expect(error.message).toBe(routeUnavailable().message);
+    expect(fixture.contextCloses()).toBe(0);
+    expect(fixture.sends("host-b", "x-ahp-host/unsubscribe")).toBe(1);
+  });
+
+  it("DH03-04 resets when failed root subscription cleanup is refused", async () => {
+    const fixture = await createFixture();
+    fixture.script("host-c", "subscribe", () => Promise.reject(refusal("host-c")));
+    fixture.script("host-b", "x-ahp-host/unsubscribe", () => Promise.reject(refusal("host-b")));
+    const error = rejection(await settled(fixture.request("subscribe", { channel: "ahp-root://" })));
+    expect(error.code).toBe(routeUnavailable().code);
+    expect(error.message).toBe(routeUnavailable().message);
+    expect(fixture.contextCloses()).toBe(1);
+    expect(fixture.router.stats().connections).toBe(0);
+  });
+
+  it("DH03-04 clears counts after failure and can subscribe completely again", async () => {
+    const fixture = await createFixture();
+    fixture.script("host-b", "subscribe", () => Promise.resolve({ snapshot: { resource: "ahp-root://", state: { activeSessions: 2 } } }));
+    fixture.script("host-c", "subscribe", () => Promise.reject(refusal("host-c")));
+    await settled(fixture.request("subscribe", { channel: "ahp-root://" }));
+    fixture.script("host-c", "subscribe", () => Promise.resolve({ snapshot: { resource: "ahp-root://", state: { activeSessions: 0 } } }));
+    expect(await fixture.request("subscribe", { channel: "ahp-root://" })).toMatchObject({ snapshot: { state: { activeSessions: 2 } } });
+    expect(fixture.sends("host-b", "subscribe")).toBe(2);
+  });
+
+  it.each(["failure", "timeout", "malformed"] as const)("DH03-04 refuses a %s owner list page", async (failure) => {
+    const fixture = await createFixture();
+    fixture.script("host-b", "listSessions", () => Promise.resolve({ items: [{ resource: "ahp-session:/b", modifiedAt: 1 }] }));
+    fixture.script("host-c", "listSessions", () => failure === "malformed" ? Promise.resolve({ items: "bad" }) : Promise.reject(failure === "timeout" ? routeOutcomeUnknown() : refusal("host-c")));
+    const error = rejection(await settled(fixture.request("listSessions", { channel: "ahp-root://" })));
+    expect(error.code).toBe(routeUnavailable().code);
+    expect(error.message).toBe(routeUnavailable().message);
+  });
+
+  it("DH03-04 merges healthy and empty owner lists", async () => {
+    const fixture = await createFixture();
+    fixture.script("host-b", "listSessions", () => Promise.resolve({ items: [{ resource: "ahp-session:/b", modifiedAt: 1 }] }));
+    expect(await fixture.request("listSessions", { channel: "ahp-root://" })).toEqual({ items: [{ resource: "ahp-session:/b", modifiedAt: 1 }] });
+  });
+
+  it.each(["root owner fails", "second session is refused"] as const)("DH03-04 resets failed initialize after its error reply when %s", async (failure) => {
+    const fixture = await createFixture();
+    const first = sessionUri("first");
+    const second = sessionUri("second");
+    fixture.store.set(first, "host-b");
+    fixture.store.set(second, "host-c");
+    fixture.script("host-b", "subscribe", (params) => Promise.resolve({ snapshot: {
+      resource: (params as { channel: string }).channel, state: { activeSessions: 1 },
+    } }));
+    fixture.script("host-c", "subscribe", () => Promise.reject(refusal("host-c")));
+    const initialSubscriptions = failure === "root owner fails" ? [first, "ahp-root://"] : [first, second];
+    const attempt = fixture.invoke("initialize", { ...INITIALIZE, initialSubscriptions });
+    const error = rejection(await settled(attempt.reply));
+    const expected = failure === "root owner fails" ? routeUnavailable() : refusal("host-c");
+    expect(error.code).toBe(expected.code);
+    expect(error.message).toBe(expected.message);
+    const link = fixture.link("host-b");
+    expect(link.requests).toContainEqual(expect.objectContaining({ method: "subscribe", params: { channel: first } }));
+    expect(link.requests.some((request) => request.method === "x-ahp-host/unsubscribe" && JSON.stringify(request.params).includes(first))).toBe(false);
+    expect(link.closes()).toBe(0);
+    expect(fixture.contextCloses()).toBe(0);
+    attempt.settle();
+    expect(link.closes()).toBe(1);
+    expect(fixture.contextCloses()).toBe(1);
+    expect(fixture.router.stats().connections).toBe(0);
+  });
+
+  it("DH03-04 settles the initialize error before closing when a subscribed link is lost", async () => {
+    const fixture = await createFixture();
+    const first = sessionUri("first-lost");
+    const second = sessionUri("second-lost");
+    fixture.store.set(first, "host-b");
+    fixture.store.set(second, "host-c");
+    fixture.script("host-b", "subscribe", () => Promise.resolve({ snapshot: { resource: first } }));
+    fixture.script("host-c", "subscribe", () => {
+      fixture.link("host-b").close();
+      return Promise.reject(routeUnavailable());
+    });
+    const attempt = fixture.invoke("initialize", { ...INITIALIZE, initialSubscriptions: [first, second] });
+    const error = rejection(await settled(attempt.reply));
+    expect(error.message).toBe(routeUnavailable().message);
+    expect(fixture.contextCloses()).toBe(0);
+    attempt.settle();
+    expect(fixture.contextCloses()).toBe(1);
+    expect(fixture.router.stats().connections).toBe(0);
+  });
+
+  it("DH03-04 closes root links on initialize failure", async () => {
+    const fixture = await createFixture();
+    fixture.script("host-b", "subscribe", () => Promise.resolve({ snapshot: { resource: "ahp-root://", state: { activeSessions: 2 } } }));
+    fixture.script("host-c", "subscribe", () => Promise.reject(refusal("host-c")));
+    const error = rejection(await settled(fixture.request("initialize", { ...INITIALIZE, initialSubscriptions: ["ahp-root://"] })));
+    expect(error.code).toBe(routeUnavailable().code);
+    expect(error.message).toBe(routeUnavailable().message);
+    expect(fixture.sends("host-b", "x-ahp-host/unsubscribe")).toBe(0);
+    expect(fixture.link("host-b").closes()).toBe(1);
+    expect(fixture.contextCloses()).toBe(1);
+  });
+
   it("fans root unsubscribe to every subscribed owner and subscribes afresh", async () => {
     const fixture = await createFixture();
     for (const host of ["host-b", "host-c"]) fixture.script(host, "subscribe", () => Promise.resolve({ snapshot: { resource: "ahp-root://", state: { activeSessions: 2 } } }));

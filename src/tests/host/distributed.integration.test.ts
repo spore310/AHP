@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { sessionUri } from "../../../examples/host/support";
-import { createCluster } from "./cluster";
+import { openHostLink, type HostLink } from "@host";
+import { routeUnavailable } from "@host/helpers/routing/link";
+import { ExamplePeer, sessionUri } from "../../../examples/host/support";
+import { createCluster, onCleanup } from "./cluster";
 
 const cluster = async (hostIds: readonly string[]) => {
   const created = await createCluster(hostIds);
@@ -8,6 +10,67 @@ const cluster = async (hostIds: readonly string[]) => {
 };
 
 describe("distributed namespace routing", () => {
+  it("DH03-04 sends the initialize error before closing the failed batch", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    await cluster.start("review-a");
+    const endpoint = cluster.endpoints.get("review-b");
+    if (endpoint === undefined) throw new Error("missing endpoint");
+    await cluster.start("review-b", { routing: {
+      host: "127.0.0.1", port: Number(new URL(endpoint).port), endpoint,
+      connect: async (options) => {
+        const link = await openHostLink(options);
+        return { ...link, request: (method, params, after, ordered, timeoutMs) => {
+          if (method === "subscribe" && JSON.stringify(params).includes("ahp-root://")) return Promise.reject(routeUnavailable());
+          return link.request(method, params, after, ordered, timeoutMs);
+        } };
+      },
+    } });
+    const alpha = sessionUri("initialize-batch");
+    const owner = await cluster.peer("review-a", "senior");
+    await owner.call("createSession", { channel: alpha });
+    const watcher = await ExamplePeer.connect(cluster.url("review-b"), "senior");
+    onCleanup(() => watcher.close());
+    const reply = await watcher.request("initialize", { channel: "ahp-root://", clientId: "batch", protocolVersions: ["1.0.0"], initialSubscriptions: [alpha, "ahp-root://"] });
+    expect(reply.error).toEqual({ code: -32603, message: "Routed request unavailable" });
+    await watcher.wait(() => watcher.closed ? true : undefined, 2_000, "failed initialize connection close");
+    expect(watcher.frames).toContainEqual(expect.objectContaining({ id: reply.id, error: reply.error }));
+  });
+  it("DH03-04 refuses incomplete views when a live member is disconnected", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    await cluster.start("review-a");
+    const endpoint = cluster.endpoints.get("review-b");
+    if (endpoint === undefined) throw new Error("missing endpoint");
+    const links: HostLink[] = [];
+    let disconnected = false;
+    await cluster.start("review-b", { routing: {
+      host: "127.0.0.1", port: Number(new URL(endpoint).port), endpoint,
+      connect: async (options) => {
+        if (disconnected) throw routeUnavailable();
+        const link = await openHostLink(options);
+        links.push(link);
+        return link;
+      },
+    } });
+    const alpha = sessionUri("alpha");
+    const beta = sessionUri("beta");
+    const owner = await cluster.peer("review-a", "senior");
+    const ingress = await cluster.peer("review-b", "senior");
+    await owner.call("createSession", { channel: alpha });
+    await ingress.call("createSession", { channel: beta });
+    const healthy = await ingress.call<{ items: { resource: string }[] }>("listSessions", { channel: "ahp-root://" });
+    expect(healthy.items.map((item) => item.resource).sort()).toEqual([alpha, beta]);
+    const root = await ingress.call<{ snapshot: { state: { activeSessions: number } } }>("subscribe", { channel: "ahp-root://" });
+    expect(root.snapshot.state.activeSessions).toBe(2);
+    ingress.notify("unsubscribe", { channel: "ahp-root://" });
+    await ingress.call("ping", { channel: "ahp-root://" });
+    disconnected = true;
+    for (const link of links) link.close();
+    expect(cluster.node("review-a").host.status().phase).toBe("active");
+    const list = await ingress.request("listSessions", { channel: "ahp-root://" });
+    expect(list.error).toEqual({ code: -32603, message: "Routed request unavailable" });
+    const subscribed = await ingress.request("subscribe", { channel: "ahp-root://" });
+    expect(subscribed.error).toEqual({ code: -32603, message: "Routed request unavailable" });
+  });
   it("DH03-01/02 stops remote root output and resubscribes without duplicates", async () => {
     const { peer } = await cluster(["review-a", "review-b"]);
     const alpha = sessionUri("alpha");
