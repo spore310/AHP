@@ -1,6 +1,6 @@
 # Execution ledger
 
-**P01 verified. P02 partial (DH02-01, 02, 03, 04, 09, 10 pass). P03 is next by explicit user decision; the open P02 rows are carried into P04, P06 and P07.** DH00-03 remains open by explicit user decision.
+**P01 verified. P02 partial (DH02-01, 02, 03, 04, 09, 10 pass). P03 partial (DH03-03, 05, 06, 07, 09 open); P04 is next; the open P02 rows are carried into P04, P06 and P07.** DH00-03 remains open by explicit user decision.
 
 ## Packet progress
 
@@ -9,7 +9,7 @@
 | [P00](packets/P00_Baseline_Reconciliation.md) | BLOCKED on DH00-03 | BASE-ENV | [P00 evidence](evidence/P00_INSPECTION.md) | Historical source hash mismatch | P01 exception granted |
 | [P01](packets/P01_Authority_Freshness.md) | VERIFIED | e54f308245dd | [P01 handoff](handoffs/P01.md) | None | Start P02 (record D05 first) |
 | [P02](packets/P02_Buffered_Delivery.md) | PARTIAL | 36a10c6d1ad2 | [P02 handoff](handoffs/P02.md) | Open parts of DH02-05, 06, 07, 08 | P03 exception granted; close the open parts in P04, P06, P07 |
-| [P03](packets/P03_Routing_Subscriptions.md) | IN PROGRESS | 9da31ba90568 | [P03 handoff](handoffs/P03.md) | DH03-09, 10 not run; T17-T22 process proofs open | DH03-10 and DH03-09, then the process fixtures |
+| [P03](packets/P03_Routing_Subscriptions.md) | PARTIAL | 07407249328e + 982adb7 | [P03 handoff](handoffs/P03.md) | DH03-03, 05, 06, 07, 09 proof remains open | P04 next; retain open P03 proof |
 | [P04](packets/P04_Authorized_Pagination.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P05](packets/P05_Horizontal_Scaling.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P06](packets/P06_Lifecycle_Capacity_Ordering.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
@@ -23,13 +23,13 @@
 | Finding | State | Owner | Evidence/disposition |
 | --- | --- | --- | --- |
 | F01 | Local and remote held paths fixed and tested; replies and root counts remain | P01/P02 | Held output is rechecked at release (DH02-01, DH02-02) and remote held output needs the owner's answer (DH02-04). [P02 handoff](handoffs/P02.md) |
-| F02 | FIXED in memory; independent-process proof open | P03 | Root unsubscribe is acknowledged by every participating owner or the connection is reset. [P03 handoff](handoffs/P03.md) |
+| F02 | VERIFIED | P03 | T17: unsubscribe silence and fresh SQL count. Root unsubscribe is acknowledged by every participating owner or the connection is reset. [P03 handoff](handoffs/P03.md) |
 | F03 | OPEN, source and local catalogue measurement | P04 | Catalogue ceilings and unstable continuation |
-| F04 | FIXED in memory; independent-process proof open | P03 | A failed owner or malformed page fails the aggregate explicitly. [P03 handoff](handoffs/P03.md) |
+| F04 | VERIFIED | P03 | T18: stopped owner fails root/list during live lease, recovers after expiry. A failed owner or malformed page fails the aggregate explicitly. [P03 handoff](handoffs/P03.md) |
 | F05 | Verified for the example review-role grant | P01/P02 | [Grant withdrawal, canonical restoration and acknowledgement](evidence/P01_VERIFICATION.md). Held unsolicited output awaits P02. |
 | F06 | VERIFIED | P01 | [Host expiry, rotation, caller setup, durable generation fencing and the T08 retained-link proof](evidence/P01_VERIFICATION.md). |
-| F07 | FIXED in memory; independent-process proof open | P03 | Existing root subscriptions are reset when the eligible owner set changes, found by the existing sweep. [P03 handoff](handoffs/P03.md) |
-| F08 | FIXED in memory; independent-process proof open | P03 | Child references resolve to the session owner; submissions spanning owners are rejected. [P03 handoff](handoffs/P03.md) |
+| F07 | VERIFIED | P03 | T19: third host joins; watcher resets and reconnects. Existing root subscriptions are reset when the eligible owner set changes, found by the existing sweep. [P03 handoff](handoffs/P03.md) |
+| F08 | VERIFIED | P03 | T20: child routes to owner; cross-owner submission rejected without a row. Child references resolve to the session owner; submissions spanning owners are rejected. [P03 handoff](handoffs/P03.md) |
 | F09 | REPRODUCE FIRST | P06 | Repeated activation/watch resource lifetime |
 | F10 | OPEN, source configuration gap | P06 | Distributed local sequence override |
 | F11 | VERIFY BOUNDS | P06/P08 | Aggregate queue/resource budget |
@@ -44,6 +44,7 @@
 
 | Evidence ID | Acceptance IDs | Exact candidate | Command / assertion | Result | Artifact / limits |
 | --- | --- | --- | --- | --- | --- |
+| P03-ROUTING-MP | DH03-01 through DH03-10 (partial where noted) | 07407249328e0e99c125f97e2f58fb7e7981478235a9e96ceec2e2dfe3e89b9e on 1f39c20 plus 982adb7 | Independent-process routing fixture, PostgreSQL 17.12, T17–T22 and DH03-09/10 | Five consecutive full passes: 0b4bedfef68c4a839316aad521a9bcff, 57bf90398a78491d833949bd5e847f54, d27f5fd5add64de4aee8c8dde60cabd5, e6cfbd6b2f25472d8f679d4c9ebf3a8a, c473c5afeea84f24a7b5a5551700ed23 | [P03 handoff](handoffs/P03.md); pre-P03 sensitivity stops at first failure; individual proof gaps remain |
 | BASELINE-ROUTER | Planning evidence only | Reviewed remote SHA + source hashes | Focused diagnostic in evidence/BASELINE.md | Four defective outcomes reproduced | Boundary fakes; not a feature PASS |
 
 | BASE-ENV, BASE-GATE | DH00-01, DH00-02 | Original checkout and 47 untracked plan files | Git inventory, pnpm validate and individual stages | Initial lint failed. The independent baseline suite passed 1,741 tests. | [Original evidence](evidence/LOCAL_BASELINE.md) |
