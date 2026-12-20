@@ -1,6 +1,6 @@
 # Execution ledger
 
-**P01 verified. P02 partial (DH02-01, 02, 03, 04, 09, 10 pass). P03 partial (DH03-03, 05, 06, 07, 09 open); P04 is partial (DH04-01 through DH04-10 retain proof gaps); P05 is next. DH02-07 root-catalogue cursor evidence is covered; other open P02 parts remain.** DH00-03 remains open by explicit user decision.
+**P01 verified. P02 partial (DH02-01, 02, 03, 04, 09, 10 pass). P03 partial (DH03-03, 05, 06, 07, 09 open); P04 is partial (DH04-01, 03, 04 and 07 pass; DH04-02, 05, 06, 08, 09 and 10 retain proof gaps); P05 is next. DH02-07 root-catalogue cursor evidence is covered; other open P02 parts remain.** DH00-03 remains open by explicit user decision.
 
 ## Packet progress
 
@@ -10,7 +10,7 @@
 | [P01](packets/P01_Authority_Freshness.md) | VERIFIED | e54f308245dd | [P01 handoff](handoffs/P01.md) | None | Start P02 (record D05 first) |
 | [P02](packets/P02_Buffered_Delivery.md) | PARTIAL | 36a10c6d1ad2 | [P02 handoff](handoffs/P02.md) | Open parts of DH02-05, 06, 07, 08 | P03 exception granted; close the open parts in P04, P06, P07 |
 | [P03](packets/P03_Routing_Subscriptions.md) | PARTIAL | 07407249328e + 982adb7 | [P03 handoff](handoffs/P03.md) | DH03-03, 05, 06, 07, 09 proof remains open | P04 next; retain open P03 proof |
-| [P04](packets/P04_Authorized_Pagination.md) | PARTIAL | 509d30e plus later committed changes; product SHA-256 e9b4182368927602c050c9a4d976c38b7cc1204426f8ac902e4c39d3f5ef5c22 | [P04 handoff](handoffs/P04.md) | DH04-01 through DH04-10 retain proof gaps | P05 next; retain P04 proof gaps |
+| [P04](packets/P04_Authorized_Pagination.md) | PARTIAL | 509d30e plus later committed changes; product SHA-256 e9b4182368927602c050c9a4d976c38b7cc1204426f8ac902e4c39d3f5ef5c22 | [P04 handoff](handoffs/P04.md) | DH04-01, 03, 04 and 07 pass; DH04-02, 05, 06, 08, 09 and 10 retain proof gaps | P05 next; retain P04 proof gaps |
 | [P05](packets/P05_Horizontal_Scaling.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P06](packets/P06_Lifecycle_Capacity_Ordering.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P07](packets/P07_Work_Tools_Recovery.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
