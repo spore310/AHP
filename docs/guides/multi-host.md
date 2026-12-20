@@ -160,8 +160,11 @@ topology: {
   refused while the first is live.
 - The internal listener must not be reachable by clients. It accepts only
   current members that present a valid proof for that destination.
-- `transferSession(uri, hostId)` moves one session. `drain({ transferTo })`
-  moves all of a host's sessions before it stops.
+- `transferSession(uri, hostId)` moves one session. `drain()` hands sessions
+  sequentially to active, capable peers by default, spreading them round-robin.
+  `drain({ handOver: false })` opts out; `drain({ transferTo: hostId })`
+  selects one target even when hand-over is disabled, using local snapshots
+  without a start deadline. Single and replicated modes are unchanged.
 - Retirement is final and wins over a move. A session that is being retired
   is not transferred or adopted, and a session that is being moved cannot be
   retired until the move has finished.
@@ -212,8 +215,20 @@ A standby is alive and not ready. Do not restart a process because `/readyz`
 fails. An active host that loses its database ownership connection stops and
 fails `/livez`, so its supervisor starts a fresh instance.
 
-Call `drain()` on `SIGTERM`. Allow a termination grace period longer than the
-transport shutdown timeout of 5 seconds per listener plus any transfers.
+Call `drain()` on `SIGTERM`. For automatic hand-over, its `handOverDeadlineMs`
+option defaults to 20,000 ms and limits when new transfers may start, not how long a started
+transfer may take. Transfers are sequential and the started transfer is awaited:
+hand-over may exceed the deadline by one transfer and its store write wait.
+Membership and catalogue reads and shutdown are also awaited outside that bound.
+Allow a termination grace period longer than this plus the transport shutdown timeout
+of 5 seconds per listener. A process killed mid-transfer leaves an atomically
+committed or rolled-back database transaction; a rolled-back session remains
+owned by the departing host. A refusal leaves ownership unchanged; if a selected
+peer leaves before accepting a session, that session remains with the draining
+host. A lost commit acknowledgement can leave the outcome unknown. No session
+is retired. A fenced or stopped host starts no further drain transfers, though
+an already-started transfer can settle. Clients of moved sessions may need to
+reconnect and subscribe again.
 
 ## TLS between hosts
 

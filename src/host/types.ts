@@ -168,10 +168,11 @@ export interface AHPServerHandle {
   readonly sessions: SessionsFactory;
   status(): HostStatus;
   /**
-   * Stops admitting traffic, reports unready, optionally hands this host's
-   * sessions to another member, then stops. Durable resources are not retired.
+   * Stops admitting traffic and hands distributed sessions over by default.
+   * The automatic hand-over deadline limits starting transfers, not completion of one already started.
+   * An explicit target overrides the opt-out and has no start deadline. Durable resources are not retired.
    */
-  drain(options?: { readonly transferTo?: string }): Promise<void>;
+  drain(options?: { readonly transferTo?: string; readonly handOver?: boolean; readonly handOverDeadlineMs?: number }): Promise<void>;
   /** Live members of this host's namespace, from the coordination store. */
   members(): Promise<readonly HostMember[]>;
   /** Moves one session this host owns to another active member that supports its provider. */

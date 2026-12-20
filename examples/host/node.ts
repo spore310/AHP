@@ -157,9 +157,9 @@ const shutdown = (signal: string): void => {
   if (stopping) return;
   stopping = true;
   log("signal", { signal });
-  // A rolling replacement drains: unready first, optional handoff, then release. Nothing durable is retired.
+  // A rolling replacement drains: unready first, handover, then release. Nothing durable is retired.
   const transferTo = env("AHP_DRAIN_TRANSFER_TO");
-  void host.drain(transferTo === undefined ? undefined : { transferTo }).catch(() => undefined).finally(() => {
+  void host.drain({ ...(transferTo === undefined ? {} : { transferTo }), ...(env("AHP_DRAIN_HAND_OVER") === "0" ? { handOver: false } : {}) }).catch(() => undefined).finally(() => {
     void authorityPool?.end().catch(() => undefined);
     control?.close();
     process.exitCode = 0;

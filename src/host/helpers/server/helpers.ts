@@ -657,6 +657,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     }
   };
   let shutdown: Promise<void> | undefined;
+  let draining: Promise<void> | undefined;
   const stop = (): Promise<void> => {
     if (shutdown !== undefined) return shutdown;
     const completion = Promise.withResolvers<undefined>();
@@ -741,21 +742,56 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
       ...(currentLease?.coordination === undefined ? {} : { generation: currentLease.coordination.generation, authorityRevision: currentLease.coordination.authorityRevision() }),
       ...(currentLease === undefined ? {} : { epoch: currentLease.epoch }),
     }),
-    async drain(input) {
+    drain(input) {
+      if (draining !== undefined) return draining;
       if (stopped) return stop();
-      // Unready first: new connections are refused while admitted work settles.
-      phase = "draining";
-      const coordination = currentLease?.coordination;
-      await coordination?.setRole("draining").catch(() => undefined);
-      const durable = sessions.durability;
-      if (input?.transferTo !== undefined && durable !== undefined && topology?.shared === true) {
-        for (const snapshot of sessions.listSessionSnapshots()) {
-          await durable.transfer(snapshot.resource, input.transferTo).catch(() => {
+      const deadlineMs = input?.handOverDeadlineMs ?? 20_000;
+      if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > 300_000) return Promise.reject(new TypeError("Invalid hand-over deadline."));
+      draining = (async () => {
+        const deadline = performance.now() + deadlineMs;
+        // Unready first: new connections are refused while admitted work settles.
+        phase = "draining";
+        const coordination = currentLease?.coordination;
+        await coordination?.setRole("draining").catch(() => undefined);
+        const durable = sessions.durability;
+        if (durable !== undefined && topology?.shared === true && coordination && (input?.transferTo !== undefined || input?.handOver !== false)) {
+          const current = () => !stopped && hostCurrent() && currentLease?.isOpen() === true && currentLease.coordination === coordination;
+          try {
+            if (input?.transferTo !== undefined) {
+              for (const snapshot of sessions.listSessionSnapshots()) {
+                if (!current()) break;
+                await durable.transfer(snapshot.resource, input.transferTo).catch(() => {
+                  diagnostic("hostRecoveryFailed");
+                });
+              }
+            } else if (current()) {
+              const members = (await coordination.members()).filter((member) => member.hostId !== topology.hostId
+                && member.role === "active" && admission?.allows(member.hostId, "serve") !== false);
+              let after: string | undefined;
+              let nextTarget = 0;
+              while (current() && performance.now() < deadline) {
+                const page = await coordination.listOwned(after);
+                if (page.length === 0) break;
+                for (const session of page) {
+                  if (!current() || performance.now() >= deadline) break;
+                  after = session.ref.instanceId;
+                  const eligible = members.filter((member) => Array.isArray(member.capabilities.providers) && member.capabilities.providers.includes(session.providerId));
+                  const target = eligible.length ? eligible[nextTarget++ % eligible.length]?.hostId : undefined;
+                  if (target === undefined) continue;
+                  await durable.transfer(session.ref.id, target).catch(() => {
+                    diagnostic("hostRecoveryFailed");
+                  });
+                }
+                if (page.length < 64) break;
+              }
+            }
+          } catch {
             diagnostic("hostRecoveryFailed");
-          });
+          }
         }
-      }
-      return stop();
+        return stop();
+      })();
+      return draining;
     },
     members: async () => requireCoordination().members(),
     async transferSession(sessionUri, toHostId) {

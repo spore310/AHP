@@ -144,8 +144,26 @@ role or session authority.
 - Upgrades are refused with `503` unless the host is ready.
 - Losing ownership, an expired membership lease, or a superseded policy
   revision stops the host. A supervisor starts a fresh instance.
-- `drain()` reports unready, marks the member draining, optionally transfers
-  its sessions, then stops. It retires nothing durable.
+- `drain()` reports unready and marks the member draining. Distributed hosts
+  hand sessions sequentially to active, capable peers by default, spreading
+  them round-robin. `drain({ handOver: false })` opts out;
+  `drain({ transferTo: "host-id" })` overrides the opt-out and selects one
+  target using the local snapshots without a start deadline. Single and
+  replicated hosts keep their existing behavior.
+- The optional `handOverDeadlineMs` automatic hand-over start deadline defaults
+  to 20,000 ms and accepts integer values from 1 through 300,000 ms. Once
+  reached, no more transfers start; an in-flight transfer is awaited, so the
+  hand-over can exceed the deadline by that one transfer and its store write
+  wait. Membership, catalogue reads, and shutdown are also awaited outside
+  this bound. Refusals are diagnosed and leave ownership unchanged: if a
+  selected peer leaves before accepting a session, that session remains owned
+  by the draining host. A lost commit acknowledgement can instead leave the
+  outcome unknown. No session is retired. A process killed mid-transfer leaves
+  an atomically committed or rolled-back ownership transaction; rolled-back
+  sessions remain owned by the departing host.
+- A fenced or stopped host does not start another drain transfer; a transfer
+  already started can still settle. Clients of moved sessions may need to
+  reconnect and subscribe again.
 - `stop()` and `drain()` are idempotent.
 
 ## Routing

@@ -354,8 +354,11 @@ export async function assertCredentialRotation(connectionString: string, schema:
     }
     const expected = (await sql.query<{ session_uri: string; owner_host_id: string; title: string }>("SELECT session_uri,owner_host_id,durable_state->>'title' AS title FROM sessions WHERE lifecycle_status<>'retired' ORDER BY session_uri")).rows;
     assert.equal(expected.length, 3, "DH05-08: three sessions");
-    type Metrics = { restarts: number; maxUnavailable: number; failedLists: number; completeLists: number; unavailableConnections: number };
-    let metrics: Metrics = { restarts: 0, maxUnavailable: 0, failedLists: 0, completeLists: 0, unavailableConnections: 0 };
+    const expectedSessions = nodes.map(({ hostId }) => ({ session_uri: `ahp-session:/${hostId}`, title: `title-${hostId}` }))
+      .sort((a, b) => a.session_uri.localeCompare(b.session_uri));
+    assert.deepEqual(expected.map(({ session_uri, title }) => ({ session_uri, title })), expectedSessions, "DH05-08: initial session titles");
+    type Metrics = { restarts: number; maxUnavailable: number; failedLists: number; completeLists: number; unavailableConnections: number; ownerChanges: number };
+    let metrics: Metrics = { restarts: 0, maxUnavailable: 0, failedLists: 0, completeLists: 0, unavailableConnections: 0, ownerChanges: 0 };
     const assertMonitor = (): void => {
       if (monitorFailure) throw monitorFailure;
     };
@@ -370,7 +373,9 @@ export async function assertCredentialRotation(connectionString: string, schema:
           assert.ok(active.every((row) => row.count <= 1 && nodes.some((node) => node.hostId === row.host_id)), "DH05-08: maxInstances");
           sample.maxUnavailable = Math.max(sample.maxUnavailable, nodes.length - active.filter((row) => row.current > 0).length);
           const rows = (await sql.query<{ session_uri: string; owner_host_id: string; title: string }>("SELECT session_uri,owner_host_id,durable_state->>'title' AS title FROM sessions WHERE lifecycle_status<>'retired' ORDER BY session_uri")).rows;
-          assert.deepEqual(rows, expected, "DH05-08: owner and title preserved");
+          assert.deepEqual(rows.map(({ session_uri, title }) => ({ session_uri, title })), expectedSessions, "DH05-08: sessions and titles preserved");
+          assert.equal(new Set(rows.map(({ session_uri }) => session_uri)).size, rows.length, "DH05-08: exactly one owner per session");
+          assert.ok(rows.every(({ owner_host_id }) => nodes.some(({ hostId }) => hostId === owner_host_id)), "DH05-08: owners are rotation hosts");
         } catch (error) {
           monitorFailure ??= error instanceof Error ? error : new Error(String(error));
           return;
@@ -422,18 +427,22 @@ export async function assertCredentialRotation(connectionString: string, schema:
       }
     })();
     const step = async (label: string, action: () => Promise<void>): Promise<void> => {
-      metrics = { restarts: 0, maxUnavailable: 0, failedLists: 0, completeLists: 0, unavailableConnections: 0 };
+      metrics = { restarts: 0, maxUnavailable: 0, failedLists: 0, completeLists: 0, unavailableConnections: 0, ownerChanges: 0 };
       await action();
       await delay(500);
       assertMonitor();
-      console.log(`DH05-08 ${label}: store-stopped=${String(metrics.restarts)} max-unavailable=${String(metrics.maxUnavailable)} failed-lists=${String(metrics.failedLists)} complete-lists=${String(metrics.completeLists)} unavailable-connections=${String(metrics.unavailableConnections)}`);
+      console.log(`DH05-08 ${label}: store-stopped=${String(metrics.restarts)} max-unavailable=${String(metrics.maxUnavailable)} failed-lists=${String(metrics.failedLists)} complete-lists=${String(metrics.completeLists)} unavailable-connections=${String(metrics.unavailableConnections)} owner-changes=${String(metrics.ownerChanges)}`);
     };
     const restart = async (node: typeof nodes[number], key: "old" | "new"): Promise<void> => {
       const previous = running.get(node.hostId);
       assert.ok(previous);
+      const before = (await sql.query<{ session_uri: string; owner_host_id: string }>("SELECT session_uri,owner_host_id FROM sessions WHERE lifecycle_status<>'retired'")).rows;
       await previous.stop();
       running.delete(node.hostId);
       running.set(node.hostId, await start(node, key));
+      const after = (await sql.query<{ session_uri: string; owner_host_id: string }>("SELECT session_uri,owner_host_id FROM sessions WHERE lifecycle_status<>'retired'")).rows;
+      const owners = new Map(before.map(({ session_uri, owner_host_id }) => [session_uri, owner_host_id]));
+      metrics.ownerChanges += after.filter(({ session_uri, owner_host_id }) => owners.has(session_uri) && owners.get(session_uri) !== owner_host_id).length;
       assertMonitor();
     };
     const revision = async (next: number, key: "old" | "new"): Promise<void> => {

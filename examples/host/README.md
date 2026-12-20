@@ -23,6 +23,19 @@ certificate and endpoint hostname. TLS configuration also enables the SDK's
 `requireTls` policy, which rejects plaintext routing endpoints. With all three
 variables unset, routing retains its existing behavior.
 
+On graceful shutdown distributed hosts hand sessions sequentially to active,
+capable peers by default. Set `AHP_DRAIN_HAND_OVER=0` to leave them owned by
+this host, or `AHP_DRAIN_TRANSFER_TO` to select one target (which overrides the
+opt-out); an explicit target has no start deadline. For automatic hand-over,
+the 20-second start deadline prevents starting further transfers, but one
+in-flight transfer is awaited and can extend hand-over by its store write wait.
+Membership and catalogue reads and shutdown are also awaited outside that
+bound. If a selected peer leaves before accepting a session, that session
+remains owned by the draining host. A process killed mid-transfer leaves an
+atomic commit or rollback; a rolled-back session remains owned by the departing
+host. A fenced or stopped host starts no further drain transfers, though an
+already-started transfer can settle. Clients may need to reconnect.
+
 This is server-authenticated TLS: the routing link carries no client
 certificate, so client-certificate checks are not tested. Hosts authenticate
 one another using membership credentials inside the encrypted link. Protect

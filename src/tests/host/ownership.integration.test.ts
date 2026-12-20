@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createHostAdmission } from "@host";
 import { sessionUri } from "../../../examples/host/support";
 import { createCluster, eventually, onCleanup, sharedNamespace } from "./cluster";
+import { createGates, instrumentStorage } from "./instrument";
 
 const title = (uri: string, value: string, clientSeq = 1) => ({ channel: uri, clientSeq, action: { type: "session/titleChanged", title: value } });
 
@@ -196,6 +197,260 @@ describe("session ownership in a shared namespace", () => {
     expect(b.host.sessions.authorization?.getResource(alpha)).toEqual(identity);
     expect(b.host.sessions.getSessionSnapshot(alpha)?.state.lifecycle).toBe("ready");
     expect((await b.host.members()).map((member) => member.hostId)).toEqual(["review-b"]);
+  });
+
+  it("spreads default drain across active members that serve the sessions", async () => {
+    const cluster = await createCluster(["review-a", "review-b", "review-c"]);
+    const channels = ["spread-1", "spread-2", "spread-3", "spread-4"].map(sessionUri);
+    const a = await cluster.peer("review-a", "senior");
+    for (const channel of channels) await a.call("createSession", { channel });
+    await cluster.node("review-a").host.drain();
+    const b = cluster.node("review-b").host;
+    const c = cluster.node("review-c").host;
+    await eventually(() => b.sessions.listSessionSnapshots().length === 2 && c.sessions.listSessionSnapshots().length === 2, "spread recovery");
+    for (const id of ["review-b", "review-c"]) {
+      const peer = await cluster.peer(id, "senior", `drain-${id}`);
+      const listed = await peer.call<{ items: { resource: string }[] }>("listSessions", { channel: "ahp-root://" });
+      expect(listed.items.map((item) => item.resource).sort()).toEqual([...channels].sort());
+      for (const snapshot of cluster.node(id).host.sessions.listSessionSnapshots()) {
+        const result = await peer.call<{ snapshot: { state: { lifecycle: string } } }>("subscribe", { channel: snapshot.resource });
+        expect(result.snapshot.state.lifecycle).toBe("ready");
+      }
+    }
+  });
+
+  it("skips active peers that cannot restore the session provider", async () => {
+    const cluster = await createCluster(["review-a", "review-b", "review-c"], {}, false);
+    await cluster.start("review-a");
+    await cluster.start("review-c");
+    const credential = cluster.membership.credentials.get("review-b");
+    if (!credential) throw new Error("fixture");
+    const admission = createHostAdmission({ hostId: "review-b", policy: cluster.membership.policy, credential });
+    const incapable = await cluster.storage.acquire("review-b", () => undefined, { namespaceId: sharedNamespace, instanceId: "incapable", shared: true,
+      policy: admission.policy, capabilities: { providers: ["other-provider"] } });
+    onCleanup(() => incapable.release());
+    const peer = await cluster.peer("review-a", "senior");
+    const channel = sessionUri("capable-target");
+    await peer.call("createSession", { channel });
+    await cluster.node("review-a").host.drain();
+    await eventually(() => cluster.node("review-c").host.sessions.getSessionSnapshot(channel), "capable target recovery");
+    expect(await incapable.coordination?.locate({ sessionUri: channel })).toMatchObject({ hostId: "review-c" });
+  });
+
+  it("leaves sessions owned when hand-over is disabled or no target exists", async () => {
+    for (const disabled of [true, false]) {
+      const cluster = await createCluster(disabled ? ["review-a", "review-b"] : ["review-a"]);
+      const channel = sessionUri(disabled ? "opt-out" : "no-target");
+      const peer = await cluster.peer("review-a", "senior");
+      await peer.call("createSession", { channel });
+      await cluster.node("review-a").host.drain(disabled ? { handOver: false } : undefined);
+      const restarted = await cluster.start("review-a");
+      expect(restarted.host.sessions.getSessionSnapshot(channel)).toBeDefined();
+    }
+  });
+
+  it("uses an explicit target even when automatic hand-over is disabled", async () => {
+    const cluster = await createCluster(["review-a", "review-b", "review-c"]);
+    const peer = await cluster.peer("review-a", "senior");
+    const channels = ["explicit-1", "explicit-2"].map(sessionUri);
+    for (const channel of channels) await peer.call("createSession", { channel });
+    await cluster.node("review-a").host.drain({ handOver: false, transferTo: "review-c" });
+    await eventually(() => cluster.node("review-c").host.sessions.listSessionSnapshots().length === 2, "explicit recovery");
+    expect(cluster.node("review-b").host.sessions.listSessionSnapshots()).toHaveLength(0);
+  });
+
+  it("continues after a refused transfer without retiring the failed session", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const instrumented = instrumentStorage(cluster.storage, createGates());
+    const events: string[] = [];
+    await cluster.start("review-a", { storage: instrumented.storage, onDiagnostic: (event) => {
+      events.push(event);
+    } });
+    await cluster.start("review-b");
+    const peer = await cluster.peer("review-a", "senior");
+    const channels = ["failed-1", "failed-2"].map(sessionUri);
+    for (const channel of channels) await peer.call("createSession", { channel });
+    instrumented.control.outages.set("transfer", 1);
+    await cluster.node("review-a").host.drain();
+    await eventually(() => cluster.node("review-b").host.sessions.listSessionSnapshots().length === 1, "successful transfer");
+    const restarted = await cluster.start("review-a");
+    expect(restarted.host.sessions.listSessionSnapshots()).toHaveLength(1);
+    expect(events).toContain("hostRecoveryFailed");
+    expect([...restarted.host.sessions.listSessionSnapshots(), ...cluster.node("review-b").host.sessions.listSessionSnapshots()].map((s) => s.resource).sort()).toEqual(channels.sort());
+  });
+
+  it.each([false, true])("does not start another transfer after credential expiry (explicit: %s)", async (explicit) => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    let clock = Date.now();
+    const expiry = clock + 60_000;
+    const membership = { ...cluster.membership, policy: { ...cluster.membership.policy,
+      members: cluster.membership.policy.members.map((member) => member.hostId === "review-a"
+        ? { ...member, credentials: member.credentials.map((verifier) => ({ ...verifier, expiresAt: new Date(expiry).toISOString() })) }
+        : member) } };
+    const gates = createGates();
+    const instrumented = instrumentStorage(cluster.storage, gates);
+    onCleanup(() => {
+      gates.releaseAll();
+      return Promise.resolve();
+    });
+    const a = await cluster.start("review-a", { membership, credentialClock: () => clock, storage: instrumented.storage });
+    await cluster.start("review-b", { membership });
+    const peer = await cluster.peer("review-a", "senior");
+    const channels = ["fenced-first", "fenced-later"].map(sessionUri);
+    for (const channel of channels) await peer.call("createSession", { channel });
+    const hold = gates.hold("transfer:before");
+    const draining = a.host.drain(explicit ? { transferTo: "review-b" } : undefined);
+    try {
+      await hold.reached;
+      clock = expiry;
+    } finally {
+      hold.release();
+    }
+    await draining;
+    expect(instrumented.control.calls.get("transfer")).toBe(1);
+    const restarted = await cluster.start("review-a", { membership });
+    expect(restarted.host.sessions.listSessionSnapshots().length).toBeGreaterThanOrEqual(1);
+    await eventually(() => restarted.host.sessions.listSessionSnapshots().length + cluster.node("review-b").host.sessions.listSessionSnapshots().length === 2, "fenced sessions recovered");
+    expect([...restarted.host.sessions.listSessionSnapshots(), ...cluster.node("review-b").host.sessions.listSessionSnapshots()].map((s) => s.resource).sort()).toEqual(channels.sort());
+  });
+
+  it.each([false, true])("does not transfer when credentials expired before drain (explicit: %s)", async (explicit) => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    let clock = Date.now();
+    const expiry = clock + 60_000;
+    const membership = { ...cluster.membership, policy: { ...cluster.membership.policy,
+      members: cluster.membership.policy.members.map((member) => member.hostId === "review-a"
+        ? { ...member, credentials: member.credentials.map((verifier) => ({ ...verifier, expiresAt: new Date(expiry).toISOString() })) }
+        : member) } };
+    const instrumented = instrumentStorage(cluster.storage, createGates());
+    const a = await cluster.start("review-a", { membership, credentialClock: () => clock, storage: instrumented.storage });
+    await cluster.start("review-b", { membership });
+    const peer = await cluster.peer("review-a", "senior");
+    const channel = sessionUri("expired-at-drain");
+    await peer.call("createSession", { channel });
+    clock = expiry;
+    await a.host.drain(explicit ? { transferTo: "review-b" } : undefined);
+    expect(instrumented.control.calls.get("transfer") ?? 0).toBe(0);
+    const restarted = await cluster.start("review-a", { membership });
+    expect(restarted.host.sessions.getSessionSnapshot(channel)?.state.lifecycle).toBe("ready");
+  });
+
+  it("keeps a session when its selected peer leaves during hand-over", async () => {
+    const cluster = await createCluster(["review-a", "review-b", "review-c"], {}, false);
+    const gates = createGates();
+    const instrumented = instrumentStorage(cluster.storage, gates);
+    onCleanup(() => {
+      gates.releaseAll();
+      return Promise.resolve();
+    });
+    const a = await cluster.start("review-a", { storage: instrumented.storage });
+    const b = await cluster.start("review-b");
+    const c = await cluster.start("review-c");
+    const peer = await cluster.peer("review-a", "senior");
+    const channels = ["leaving-1", "leaving-2"].map(sessionUri);
+    for (const channel of channels) await peer.call("createSession", { channel });
+    const hold = gates.hold("transfer:before");
+    const draining = a.host.drain();
+    try {
+      await hold.reached;
+      await b.stop();
+    } finally {
+      hold.release();
+    }
+    await draining;
+    await eventually(() => c.host.sessions.listSessionSnapshots().length === 1, "remaining peer recovery");
+    const restarted = await cluster.start("review-a");
+    expect(restarted.host.sessions.listSessionSnapshots()).toHaveLength(1);
+    expect(restarted.host.sessions.listSessionSnapshots()[0]?.state.lifecycle).toBe("ready");
+    expect([...restarted.host.sessions.listSessionSnapshots(), ...c.host.sessions.listSessionSnapshots()].map((s) => s.resource).sort()).toEqual(channels.sort());
+  });
+
+  it("does not impose the automatic start deadline on an explicit target", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const gates = createGates();
+    const instrumented = instrumentStorage(cluster.storage, gates);
+    onCleanup(() => {
+      gates.releaseAll();
+      return Promise.resolve();
+    });
+    const a = await cluster.start("review-a", { storage: instrumented.storage });
+    const b = await cluster.start("review-b");
+    const peer = await cluster.peer("review-a", "senior");
+    const channels = ["explicit-deadline-1", "explicit-deadline-2"].map(sessionUri);
+    for (const channel of channels) await peer.call("createSession", { channel });
+    // Explicit hand-over uses local snapshots, not the coordination catalogue.
+    instrumented.control.outages.set("listOwned", 1);
+    const hold = gates.hold("transfer:before");
+    const draining = a.host.drain({ transferTo: "review-b", handOverDeadlineMs: 50 });
+    try {
+      await hold.reached;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    } finally {
+      hold.release();
+    }
+    await draining;
+    expect(instrumented.control.calls.get("transfer")).toBe(2);
+    expect(instrumented.control.outages.get("listOwned")).toBe(1);
+    await eventually(() => b.host.sessions.listSessionSnapshots().length === 2, "explicit deadline recovery");
+  });
+
+  it("joins concurrent drains without starting a second transfer", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const gates = createGates();
+    const instrumented = instrumentStorage(cluster.storage, gates);
+    onCleanup(() => {
+      gates.releaseAll();
+      return Promise.resolve();
+    });
+    const a = await cluster.start("review-a", { storage: instrumented.storage });
+    await cluster.start("review-b");
+    const peer = await cluster.peer("review-a", "senior");
+    const channel = sessionUri("concurrent-drain");
+    await peer.call("createSession", { channel });
+    const hold = gates.hold("transfer:before");
+    const first = a.host.drain();
+    try {
+      await hold.reached;
+      const second = a.host.drain();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(a.host.status().phase).toBe("draining");
+      expect(instrumented.control.calls.get("transfer")).toBe(1);
+      hold.release();
+      await Promise.all([first, second]);
+    } finally {
+      hold.release();
+    }
+    await eventually(() => cluster.node("review-b").host.sessions.getSessionSnapshot(channel), "concurrent drain recovery");
+  });
+
+  it("awaits an in-flight transfer and starts no more after the deadline", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const gates = createGates();
+    const instrumented = instrumentStorage(cluster.storage, gates);
+    onCleanup(() => {
+      gates.releaseAll();
+      return Promise.resolve();
+    });
+    await cluster.start("review-a", { storage: instrumented.storage });
+    await cluster.start("review-b");
+    const peer = await cluster.peer("review-a", "senior");
+    const channels = ["deadline-1", "deadline-2"].map(sessionUri);
+    for (const channel of channels) await peer.call("createSession", { channel });
+    const hold = gates.hold("transfer:before");
+    const draining = cluster.node("review-a").host.drain({ handOverDeadlineMs: 50 });
+    try {
+      await hold.reached;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(cluster.node("review-a").host.status().phase).toBe("draining");
+    } finally {
+      hold.release();
+    }
+    await draining;
+    expect(instrumented.control.calls.get("transfer")).toBe(1);
+    await eventually(() => cluster.node("review-b").host.sessions.listSessionSnapshots().length === 1, "deadline transfer");
+    const restarted = await cluster.start("review-a");
+    expect(restarted.host.sessions.listSessionSnapshots()).toHaveLength(1);
+    expect([...restarted.host.sessions.listSessionSnapshots(), ...cluster.node("review-b").host.sessions.listSessionSnapshots()].map((s) => s.resource).sort()).toEqual(channels.sort());
   });
 
   it("H2-04 H2-05 revokes cached authority on every member of the namespace", async () => {

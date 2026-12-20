@@ -76,7 +76,7 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
     for (const node of nodes) credentials.set(node.hostId, await save(`${node.hostId}.json`, membership.credentials.get(node.hostId)));
     const local = { schema, namespaceId, directory, credentials, nodes, sql };
     type NamespaceFixture = typeof local;
-    const start = async (node: (typeof nodes)[number], maxLinks?: number, target: NamespaceFixture = local) => {
+    const start = async (node: (typeof nodes)[number], maxLinks?: number, target: NamespaceFixture = local, retainOwned = false) => {
       const controlPort = await freePort();
       const child = spawn(process.execPath, [createRequire(import.meta.url).resolve("vite-node/cli"), "examples/host/node.ts"], {
         windowsHide: true, stdio: ["ignore", "pipe", "ignore", "ipc"], env: { ...process.env, AHP_HOST_MODE: "distributed",
@@ -84,6 +84,8 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
           AHP_MEMBERSHIP_DIR: target.directory, AHP_CREDENTIAL_FILE: target.credentials.get(node.hostId), AHP_ROUTING_HOST: "127.0.0.1", AHP_ROUTING_ENDPOINT: node.endpoint,
           AHP_ROUTING_PORT: String(node.routingPort), AHP_PUBLIC_HOST: "127.0.0.1", AHP_PUBLIC_PORT: "0", AHP_CONTROL_HOST: "127.0.0.1",
           AHP_CONTROL_PORT: String(controlPort), AHP_ADOPTION: "manual", AHP_DATABASE_POOL: "4", AHP_LEASE_MS: String(leaseMs), AHP_EVENT_POLL_MS: "100",
+          // DH05-01 needs a same-owner restart; DH05-05 needs B's sessions to remain unavailable while B is away.
+          ...(retainOwned ? { AHP_DRAIN_HAND_OVER: "0" } : {}),
           ...(maxLinks === undefined ? {} : { AHP_EXAMPLE_MAX_LINKS: String(maxLinks) }) },
       });
       const exited = once(child, "exit");
@@ -332,7 +334,7 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
     const bSession = "ahp-session:/scale-b";
     await scenario("DH05-01", async () => {
       a = await start(aConfig);
-      b = await start(bConfig);
+      b = await start(bConfig, undefined, local, true);
       writerA = await connect(a.url, "senior");
       await writerA.call("createSession", { channel: aSession });
       const writerB = await connect(b.url, "senior");
@@ -347,7 +349,7 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
       assert.ok(before);
       await b.stop();
       await until(async () => (await sql.query("SELECT 1 FROM host_members WHERE host_id=$1 AND lease_expires_at>clock_timestamp()", [bConfig.hostId])).rowCount === 0, "old lease expired");
-      b = await start(bConfig);
+      b = await start(bConfig, undefined, local, true);
       const after = (await sql.query<{ instance_id: string; generation: string }>("SELECT instance_id,generation::text FROM host_members WHERE host_id=$1 AND role='active'", [bConfig.hostId])).rows[0];
       assert.ok(after);
       assert.notEqual(after.instance_id, before.instance_id);

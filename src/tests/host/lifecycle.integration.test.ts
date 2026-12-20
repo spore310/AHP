@@ -67,6 +67,9 @@ describe("single and replicated host lifecycle", () => {
     expect((await fetch(`http://127.0.0.1:${String(address.port)}${HOST_HEALTH_READY_PATH}`)).status).toBe(426);
     expect(host.routingStats()).toEqual({ connections: 0, links: 0, pending: 0, held: 0 });
     await expect(host.members()).rejects.toThrow();
+    await expect(host.drain({ handOverDeadlineMs: 0 })).rejects.toThrow("Invalid hand-over deadline.");
+    expect(host.status()).toMatchObject({ phase: "active", ready: true });
+    await host.drain();
     await Promise.all([host.stop(), host.stop()]);
     expect(host.status().phase).toBe("stopped");
     await expect(host.start()).rejects.toThrow();
