@@ -1,0 +1,386 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, readFile, rmdir, unlink, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { Pool } from "pg";
+import { parseUnknownJson } from "@jsonrpc";
+import { createExampleMembership, ExamplePeer, freePort } from "../../../../../examples/host/support";
+
+/** Independent-process scaling evidence in a fresh PostgreSQL schema. */
+export async function assertHorizontalScaling(connectionString: string, schema: string, namespaceId: string): Promise<void> {
+  const leaseMs = 1_500;
+  // The shared-host sweep and membership cache each run for 2,000 ms (server/helpers.ts, routing/router.ts).
+  const sweepMs = 2_000;
+  const joinBoundMs = 2 * sweepMs;
+  const resetBoundMs = leaseMs + joinBoundMs;
+  const sql = new Pool({ connectionString, max: 3, options: `-c search_path=${schema}` });
+  const directory = await mkdtemp(join(tmpdir(), "ahp-scaling-"));
+  const files: string[] = [];
+  const cleanup: (() => Promise<void>)[] = [];
+  const scenario = async (id: string, run: () => Promise<void>): Promise<void> => {
+    try {
+      await run();
+    } catch (error) {
+      throw new Error(`${id}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+  };
+  const until = async (check: () => Promise<boolean>, label: string): Promise<void> => {
+    const deadline = Date.now() + 10_000;
+    while (!await check()) {
+      assert.ok(Date.now() < deadline, label);
+      await delay(20);
+    }
+  };
+  const waitPort = async (port: number): Promise<void> => {
+    await until(async () => new Promise<boolean>((resolve) => {
+      const socket = createConnection({ host: "127.0.0.1", port });
+      socket.setTimeout(500);
+      socket.once("connect", () => {
+        socket.destroy();
+        resolve(true);
+      });
+      socket.once("timeout", () => {
+        socket.destroy();
+        resolve(false);
+      });
+      socket.once("error", () => {
+        socket.destroy();
+        resolve(false);
+      });
+    }), `port ${String(port)} ready`);
+  };
+  const save = async (name: string, data: unknown): Promise<string> => {
+    const path = join(directory, name);
+    await writeFile(path, JSON.stringify(data), { flag: "wx", mode: 0o600 });
+    files.push(path);
+    return path;
+  };
+  try {
+    await sql.query(await readFile(new URL("../../../../../examples/host/application-authority.sql", import.meta.url), "utf8"));
+    const nodes = await Promise.all(["scale-a", "scale-b", "scale-c"].map(async (hostId) => {
+      const routingPort = await freePort();
+      return { hostId, routingPort, endpoint: `ws://127.0.0.1:${String(routingPort)}/`, maxInstances: hostId === "scale-b" ? 1 : 2 };
+    }));
+    const membership = createExampleMembership(namespaceId, nodes);
+    await save("policy.json", membership.policy);
+    const credentials = new Map<string, string>();
+    for (const node of nodes) credentials.set(node.hostId, await save(`${node.hostId}.json`, membership.credentials.get(node.hostId)));
+    const start = async (node: (typeof nodes)[number]) => {
+      const controlPort = await freePort();
+      const child = spawn(process.execPath, [createRequire(import.meta.url).resolve("vite-node/cli"), "examples/host/node.ts"], {
+        windowsHide: true, stdio: ["ignore", "pipe", "ignore", "ipc"], env: { ...process.env, AHP_HOST_MODE: "distributed",
+          AHP_HOST_ID: node.hostId, AHP_NAMESPACE_ID: namespaceId, AHP_DATABASE_URL: connectionString, AHP_DATABASE_SCHEMA: schema,
+          AHP_MEMBERSHIP_DIR: directory, AHP_CREDENTIAL_FILE: credentials.get(node.hostId), AHP_ROUTING_HOST: "127.0.0.1", AHP_ROUTING_ENDPOINT: node.endpoint,
+          AHP_ROUTING_PORT: String(node.routingPort), AHP_PUBLIC_HOST: "127.0.0.1", AHP_PUBLIC_PORT: "0", AHP_CONTROL_HOST: "127.0.0.1",
+          AHP_CONTROL_PORT: String(controlPort), AHP_ADOPTION: "manual", AHP_DATABASE_POOL: "4", AHP_LEASE_MS: String(leaseMs), AHP_EVENT_POLL_MS: "100" },
+      });
+      const exited = once(child, "exit");
+      const stop = async () => {
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+        await exited;
+      };
+      cleanup.push(stop);
+      assert.ok(child.stdout);
+      const ready = Promise.withResolvers<number>();
+      createInterface({ input: child.stdout }).on("line", (line) => {
+        if (!line.startsWith("{")) return;
+        const record = parseUnknownJson(line) as { event?: string; port?: number };
+        if (record.event === "listening" && record.port) ready.resolve(record.port);
+      });
+      const timer = setTimeout(() => {
+        ready.reject(new Error("Host startup deadline exceeded."));
+      }, 30_000);
+      try {
+        const port = await Promise.race([ready.promise, exited.then(() => {
+          throw new Error("Host exited before listening.");
+        })]);
+        await waitPort(port);
+        await waitPort(node.routingPort);
+        await waitPort(controlPort);
+        return { url: `ws://127.0.0.1:${String(port)}`, control: `http://127.0.0.1:${String(controlPort)}`, stop };
+      } finally { clearTimeout(timer); }
+    };
+    const connect = async (url: string, subject: string): Promise<ExamplePeer> => {
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        let peer: ExamplePeer | undefined;
+        try {
+          peer = await ExamplePeer.connect(url, subject);
+          await peer.initialize(subject);
+          const connected = peer;
+          cleanup.push(() => connected.close());
+          return connected;
+        } catch (error) {
+          await peer?.close();
+          if (Date.now() >= deadline) throw error;
+          await delay(20);
+        }
+      }
+    };
+    const refused = async (id: string, hostId: string, credentialId: string, configuredNamespace = namespaceId): Promise<void> => {
+      const instanceId = `refused-${id}`;
+      const publicPort = await freePort();
+      const routingPort = await freePort();
+      const controlPort = await freePort();
+      const count = (await sql.query<{ count: number }>("SELECT count(*)::int AS count FROM sessions")).rows[0]?.count;
+      const configured = nodes.find((node) => node.hostId === hostId);
+      const child = spawn(process.execPath, [createRequire(import.meta.url).resolve("vite-node/cli"), "examples/host/node.ts"], {
+        windowsHide: true, stdio: ["ignore", "ignore", "ignore", "ipc"], env: { ...process.env, AHP_HOST_MODE: "distributed",
+          AHP_HOST_ID: hostId, AHP_INSTANCE_ID: instanceId, AHP_NAMESPACE_ID: configuredNamespace, AHP_DATABASE_URL: connectionString,
+          AHP_DATABASE_SCHEMA: schema, AHP_MEMBERSHIP_DIR: directory, AHP_CREDENTIAL_FILE: credentials.get(credentialId),
+          AHP_ROUTING_HOST: "127.0.0.1", AHP_ROUTING_ENDPOINT: configured?.endpoint ?? `ws://127.0.0.1:${String(routingPort)}/`,
+          AHP_ROUTING_PORT: String(routingPort), AHP_PUBLIC_HOST: "127.0.0.1", AHP_PUBLIC_PORT: String(publicPort),
+          AHP_CONTROL_HOST: "127.0.0.1", AHP_CONTROL_PORT: String(controlPort), AHP_ADOPTION: "manual", AHP_DATABASE_POOL: "4",
+          AHP_LEASE_MS: String(leaseMs), AHP_EVENT_POLL_MS: "100" },
+      });
+      const exited = once(child, "exit");
+      cleanup.push(async () => {
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+        await exited;
+      });
+      const result = await Promise.race([exited, delay(30_000, undefined, { ref: false }).then(() => {
+        throw new Error(`${id} did not exit`);
+      })]);
+      assert.notEqual(result[0], 0, `${id} refused`);
+      assert.equal((await sql.query("SELECT 1 FROM host_members WHERE host_id=$1 AND instance_id=$2 AND role='active' AND lease_expires_at>clock_timestamp()", [hostId, instanceId])).rowCount, 0);
+      await assert.rejects(ExamplePeer.connect(`ws://127.0.0.1:${String(publicPort)}`, "senior"));
+      assert.equal((await sql.query<{ count: number }>("SELECT count(*)::int AS count FROM sessions")).rows[0]?.count, count);
+    };
+    const [aConfig, bConfig, cConfig] = nodes;
+    assert.ok(aConfig && bConfig && cConfig);
+    let a!: Awaited<ReturnType<typeof start>>;
+    let b!: Awaited<ReturnType<typeof start>>;
+    let writerA!: ExamplePeer;
+    const aSession = "ahp-session:/scale-a";
+    const bSession = "ahp-session:/scale-b";
+    await scenario("DH05-01", async () => {
+      a = await start(aConfig);
+      b = await start(bConfig);
+      writerA = await connect(a.url, "senior");
+      await writerA.call("createSession", { channel: aSession });
+      const writerB = await connect(b.url, "senior");
+      await writerB.call("createSession", { channel: bSession });
+      const owners = await sql.query<{ session_uri: string; owner_host_id: string; instance_id: string }>(
+        `SELECT s.session_uri,s.owner_host_id,m.instance_id FROM sessions s JOIN host_members m ON m.host_id=s.owner_host_id
+         WHERE s.session_uri=ANY($1::text[]) AND m.role='active' ORDER BY s.session_uri`, [[aSession, bSession]]);
+      assert.equal(owners.rows.length, 2);
+      assert.deepEqual(owners.rows.map((row) => row.owner_host_id), [aConfig.hostId, bConfig.hostId]);
+      assert.ok(owners.rows.every((row) => row.instance_id.length > 0));
+      const before = (await sql.query<{ instance_id: string; generation: string }>("SELECT instance_id,generation::text FROM host_members WHERE host_id=$1 AND role='active'", [bConfig.hostId])).rows[0];
+      assert.ok(before);
+      await b.stop();
+      await until(async () => (await sql.query("SELECT 1 FROM host_members WHERE host_id=$1 AND lease_expires_at>clock_timestamp()", [bConfig.hostId])).rowCount === 0, "old lease expired");
+      b = await start(bConfig);
+      const after = (await sql.query<{ instance_id: string; generation: string }>("SELECT instance_id,generation::text FROM host_members WHERE host_id=$1 AND role='active'", [bConfig.hostId])).rows[0];
+      assert.ok(after);
+      assert.notEqual(after.instance_id, before.instance_id);
+      assert.notEqual(after.generation, before.generation);
+      assert.equal((await sql.query<{ owner_host_id: string }>("SELECT owner_host_id FROM sessions WHERE session_uri=$1", [bSession])).rows[0]?.owner_host_id, bConfig.hostId);
+    });
+    await scenario("DH05-02 distributed", async () => {
+      await refused("same-id", aConfig.hostId, aConfig.hostId);
+      const writer = await connect(a.url, "senior");
+      await writer.call("createSession", { channel: "ahp-session:/scale-after-refusal" });
+      const active = (await sql.query<{ host_id: string }>("SELECT host_id FROM host_members WHERE host_id=ANY($1::text[]) AND role='active' AND lease_expires_at>clock_timestamp() ORDER BY host_id", [[aConfig.hostId, bConfig.hostId]])).rows;
+      assert.deepEqual(active, [{ host_id: aConfig.hostId }, { host_id: bConfig.hostId }]);
+    });
+    await scenario("DH05-03", async () => {
+      await refused("unknown-id", "scale-unknown", aConfig.hostId);
+      await refused("max-instances", bConfig.hostId, bConfig.hostId);
+      await refused("wrong-key", aConfig.hostId, bConfig.hostId);
+      await refused("namespace", aConfig.hostId, aConfig.hostId, "ahp-namespace:conformance/other");
+    });
+    await scenario("DH05-06", async () => {
+      const c = await start(cConfig);
+      const writerC = await connect(c.url, "senior");
+      const cSession = "ahp-session:/scale-c";
+      await writerC.call("createSession", { channel: cSession });
+      const rows = (await sql.query<{ session_uri: string; owner_host_id: string }>("SELECT session_uri,owner_host_id FROM sessions WHERE session_uri=ANY($1::text[]) ORDER BY session_uri", [[aSession, cSession]])).rows;
+      assert.deepEqual(rows, [{ session_uri: aSession, owner_host_id: aConfig.hostId }, { session_uri: cSession, owner_host_id: cConfig.hostId }]);
+    });
+    await scenario("DH05-05", async () => {
+      const watcher = await connect(a.url, "observer");
+      await watcher.call("subscribe", { channel: "ahp-root://" });
+      const events = (await sql.query<{ count: number; max: string }>("SELECT count(*)::int AS count,coalesce(max(seq),0)::text AS max FROM host_events")).rows[0];
+      const before = (await sql.query<{ instance_id: string }>("SELECT instance_id FROM host_members WHERE host_id=$1 AND role='active'", [bConfig.hostId])).rows[0];
+      assert.ok(before);
+      const removalStarted = Date.now();
+      const removalReset = once(watcher.socket, "close").then(() => Date.now());
+      await b.stop();
+      const removedAt = await Promise.race([removalReset, delay(resetBoundMs, undefined, { ref: false }).then(() => {
+        throw new Error("removal reset deadline exceeded");
+      })]);
+      assert.ok(removedAt - removalStarted <= resetBoundMs, "removal reset within lease and sweep bound");
+      await until(async () => (await sql.query("SELECT 1 FROM host_members WHERE host_id=$1 AND lease_expires_at>clock_timestamp()", [bConfig.hostId])).rowCount === 0, "old lease expired");
+      // Let the membership cache expire before building the replacement watcher.
+      await delay(sweepMs);
+      const joiningWatcher = await connect(a.url, "observer");
+      await joiningWatcher.call("subscribe", { channel: "ahp-root://" });
+      const joinReset = once(joiningWatcher.socket, "close").then(() => Date.now());
+      const starting = start(bConfig);
+      starting.catch(() => undefined);
+      await until(async () => (await sql.query("SELECT 1 FROM host_members WHERE host_id=$1 AND instance_id<>$2 AND role='active' AND lease_expires_at>clock_timestamp()", [bConfig.hostId, before.instance_id])).rowCount === 1, "replacement membership");
+      const joinObserved = Date.now();
+      b = await starting;
+      const joinedAt = await Promise.race([joinReset, delay(joinBoundMs, undefined, { ref: false }).then(() => {
+        throw new Error("join reset deadline exceeded");
+      })]);
+      assert.ok(joinedAt - joinObserved <= joinBoundMs, "join reset within cache and sweep bound");
+      const replacement = (await sql.query<{ instance_id: string }>("SELECT instance_id FROM host_members WHERE host_id=$1 AND role='active'", [bConfig.hostId])).rows[0];
+      assert.ok(replacement);
+      assert.notEqual(replacement.instance_id, before.instance_id);
+      const fresh = await connect(a.url, "observer");
+      const root = await fresh.call<{ snapshot: { state: { activeSessions: number } } }>("subscribe", { channel: "ahp-root://" });
+      const count = (await sql.query<{ count: number }>("SELECT count(*)::int AS count FROM sessions WHERE lifecycle_status <> 'retired'")).rows[0]?.count;
+      assert.equal(root.snapshot.state.activeSessions, count);
+      assert.deepEqual((await sql.query<{ count: number; max: string }>("SELECT count(*)::int AS count,coalesce(max(seq),0)::text AS max FROM host_events")).rows[0], events,
+        "no host events throughout removal and rejoin");
+    });
+    await scenario("DH05-07", async () => {
+      const writerB = await connect(b.url, "senior");
+      const channel = "ahp-session:/scale-transfer";
+      await writerB.call("createSession", { channel });
+      await writerB.call("subscribe", { channel });
+      writerB.notify("dispatchAction", { channel, clientSeq: 1, action: { type: "session/titleChanged", title: "before transfer" } });
+      await until(async () => (await sql.query<{ title: string }>("SELECT durable_state->>'title' AS title FROM sessions WHERE session_uri=$1", [channel])).rows[0]?.title === "before transfer", "title committed");
+      const query = "SELECT session_uri,session_instance_id::text AS instance_id,owner_host_id,ownership_epoch::text AS epoch,durable_state->>'title' AS title FROM sessions WHERE session_uri=$1";
+      type Row = { session_uri: string; instance_id: string; owner_host_id: string; epoch: string; title: string };
+      const before = (await sql.query<Row>(query, [channel])).rows[0];
+      assert.ok(before);
+      assert.equal(before.owner_host_id, bConfig.hostId);
+      const transfer = await fetch(`${b.control}/transfer?session=${encodeURIComponent(channel)}&to=${encodeURIComponent(aConfig.hostId)}`, { method: "POST" });
+      assert.ok(transfer.ok, "transfer accepted");
+      await b.stop();
+      const after = (await sql.query<Row>(query, [channel])).rows[0];
+      assert.ok(after);
+      assert.equal(after.session_uri, before.session_uri);
+      assert.equal(after.instance_id, before.instance_id);
+      assert.equal(after.title, before.title);
+      assert.equal(after.owner_host_id, aConfig.hostId);
+      assert.ok(BigInt(after.epoch) > BigInt(before.epoch));
+      await writerA.call("subscribe", { channel });
+      writerA.notify("dispatchAction", { channel, clientSeq: 1, action: { type: "session/titleChanged", title: "after transfer" } });
+      await until(async () => (await sql.query<Row>(query, [channel])).rows[0]?.title === "after transfer", "new owner writes");
+      assert.notEqual((await sql.query<Row>(query, [channel])).rows[0]?.epoch, before.epoch);
+    });
+  } finally {
+    for (const close of cleanup.reverse()) await close().catch(() => undefined);
+    await sql.end();
+    for (const file of files) await unlink(file);
+    await rmdir(directory);
+  }
+}
+
+/** Replicas use an exclusive store, so this part has its own migrated schema. */
+export async function assertReplicatedScaling(connectionString: string, schema: string, namespaceId: string): Promise<void> {
+  const sql = new Pool({ connectionString, max: 2, options: `-c search_path=${schema}` });
+  const directory = await mkdtemp(join(tmpdir(), "ahp-replicated-"));
+  const files: string[] = [];
+  const cleanup: (() => Promise<void>)[] = [];
+  const leaseMs = 1_500;
+  const retryMs = 100;
+  const until = async (check: () => Promise<boolean>, label: string): Promise<void> => {
+    const deadline = Date.now() + 10_000;
+    while (!await check()) {
+      assert.ok(Date.now() < deadline, label);
+      await delay(20);
+    }
+  };
+  try {
+    const membership = createExampleMembership(namespaceId, [{ hostId: "scale-replica", maxInstances: 2 }]);
+    const save = async (name: string, data: unknown): Promise<string> => {
+      const path = join(directory, name);
+      await writeFile(path, JSON.stringify(data), { flag: "wx", mode: 0o600 });
+      files.push(path);
+      return path;
+    };
+    await save("policy.json", membership.policy);
+    const credential = await save("replica.json", membership.credentials.get("scale-replica"));
+    const start = async (instanceId: string) => {
+      const controlPort = await freePort();
+      const child = spawn(process.execPath, [createRequire(import.meta.url).resolve("vite-node/cli"), "examples/host/node.ts"], {
+        windowsHide: true, stdio: ["ignore", "pipe", "ignore", "ipc"], env: { ...process.env, AHP_HOST_MODE: "replicated",
+          AHP_HOST_ID: "scale-replica", AHP_INSTANCE_ID: instanceId, AHP_NAMESPACE_ID: namespaceId, AHP_DATABASE_URL: connectionString,
+          AHP_DATABASE_SCHEMA: schema, AHP_MEMBERSHIP_DIR: directory, AHP_CREDENTIAL_FILE: credential,
+          AHP_ROUTING_PORT: undefined, AHP_ROUTING_ENDPOINT: undefined, AHP_PUBLIC_HOST: "127.0.0.1", AHP_PUBLIC_PORT: "0",
+          AHP_CONTROL_HOST: "127.0.0.1", AHP_CONTROL_PORT: String(controlPort), AHP_ADOPTION: "manual", AHP_DATABASE_POOL: "4",
+          AHP_LEASE_MS: String(leaseMs), AHP_STANDBY_RETRY_MS: String(retryMs), AHP_EVENT_POLL_MS: "100" },
+      });
+      const exited = once(child, "exit");
+      const stop = async (): Promise<void> => {
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+        await exited;
+      };
+      cleanup.push(stop);
+      assert.ok(child.stdout);
+      const ready = Promise.withResolvers<number>();
+      createInterface({ input: child.stdout }).on("line", (line) => {
+        if (!line.startsWith("{")) return;
+        const record = parseUnknownJson(line) as { event?: string; port?: number };
+        if (record.event === "listening" && record.port) ready.resolve(record.port);
+      });
+      const timer = setTimeout(() => {
+        ready.reject(new Error("replica startup deadline exceeded"));
+      }, 30_000);
+      try {
+        const port = await Promise.race([ready.promise, exited.then(() => {
+          throw new Error("replica exited before listening");
+        })]);
+        for (const target of [port, controlPort]) {
+          await until(async () => new Promise<boolean>((resolve) => {
+            const socket = createConnection({ host: "127.0.0.1", port: target });
+            socket.setTimeout(500);
+            socket.once("connect", () => {
+              socket.destroy();
+              resolve(true);
+            });
+            socket.once("timeout", () => {
+              socket.destroy();
+              resolve(false);
+            });
+            socket.once("error", () => {
+              socket.destroy();
+              resolve(false);
+            });
+          }), `replica port ${String(target)} ready`);
+        }
+        return { url: `ws://127.0.0.1:${String(port)}`, stop };
+      } finally { clearTimeout(timer); }
+    };
+    const ready = (url: string): Promise<boolean> => fetch(`${url.replace("ws://", "http://")}/readyz`).then((response) => response.ok, () => false);
+    const first = await start("replica-1");
+    await until(async () => (await sql.query("SELECT 1 FROM host_members WHERE instance_id='replica-1' AND role='active' AND lease_expires_at>clock_timestamp()")).rowCount === 1 && await ready(first.url), "first replica active");
+    const second = await start("replica-2");
+    await until(async () => (await sql.query("SELECT 1 FROM host_members WHERE instance_id='replica-2' AND role='standby' AND lease_expires_at>clock_timestamp()")).rowCount === 1, "second replica standby");
+    assert.deepEqual((await sql.query<{ instance_id: string; role: string }>("SELECT instance_id,role FROM host_members WHERE host_id='scale-replica' AND lease_expires_at>clock_timestamp() ORDER BY instance_id")).rows,
+      [{ instance_id: "replica-1", role: "active" }, { instance_id: "replica-2", role: "standby" }]);
+    await assert.rejects(ExamplePeer.connect(second.url, "senior"), /503/u);
+    const active = await ExamplePeer.connect(first.url, "senior");
+    cleanup.push(() => active.close());
+    await active.initialize("replica-active");
+    await active.call("createSession", { channel: "ahp-session:/replica-before" });
+    await first.stop();
+    await until(async () => (await sql.query("SELECT 1 FROM host_members WHERE instance_id='replica-2' AND role='active' AND lease_expires_at>clock_timestamp()")).rowCount === 1 && await ready(second.url), "standby promoted");
+    const promoted = await ExamplePeer.connect(second.url, "senior");
+    cleanup.push(() => promoted.close());
+    await promoted.initialize("replica-promoted");
+    const channel = "ahp-session:/replica-after";
+    await promoted.call("createSession", { channel });
+    const snapshot = await promoted.call<{ snapshot: { resource: string } }>("subscribe", { channel });
+    assert.equal(snapshot.snapshot.resource, channel);
+    assert.equal((await sql.query<{ owner_host_id: string }>("SELECT owner_host_id FROM sessions WHERE session_uri=$1", [channel])).rows[0]?.owner_host_id, "scale-replica");
+  } catch (error) {
+    throw new Error(`DH05-02 replicated: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  } finally {
+    for (const close of cleanup.reverse()) await close().catch(() => undefined);
+    await sql.end();
+    for (const file of files) await unlink(file);
+    await rmdir(directory);
+  }
+}
