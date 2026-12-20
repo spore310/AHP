@@ -114,8 +114,9 @@ per logical host, per-session ownership and a durable event table.
 Migration `0006_catalogue_version` adds one counter row per schema. Each
 committed session creation, retirement, transfer or nonempty adoption advances
 it in the same transaction. This serializes catalogue changes on one row per
-namespace. Stop older hosts before applying 0006 and do not restart binaries
-that do not advance the counter; 0006 does not fence those binaries itself.
+namespace. Stop every host before applying 0006: the migration refuses a held
+host lease, and its guard refuses hosts that do not announce coordination
+protocol 3.
 
 A pre-0005 binary cannot acquire a migrated store: `host_state_guard` refuses
 its acquisition statement. Apply the migration only after stopping every

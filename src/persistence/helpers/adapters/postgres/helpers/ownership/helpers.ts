@@ -8,7 +8,7 @@ import type { PostgresOptions } from "../../types";
 import type { PostgresOwnership } from "./types";
 
 const unavailable = (): RepositoryError => new RepositoryError("database", "Durable host ownership is unavailable.");
-const PROTOCOL = "SELECT set_config('ahp.host_protocol','2',true), set_config('ahp.host_id',$1,true)";
+const PROTOCOL = "SELECT set_config('ahp.host_protocol','3',true), set_config('ahp.host_id',$1,true)";
 /** Single-key space, above every relation oid, so it never meets the pre-0005 store lock or reservation locks. */
 export const LEASE_KEY = "(($1::bigint << 32) | 'host_state'::regclass::oid::bigint)";
 const EVENT_PAGE = 512;
@@ -332,7 +332,7 @@ export const acquirePostgresOwnership = async (
         if (fenced.rowCount !== 1 || !isOpen()) throw unavailable();
         // Only a transaction that passed the epoch fence may act as this host.
         const held = await client.query<{ policy: string; authority: string }>(
-          `SELECT set_config('ahp.host_protocol','2',true), set_config('ahp.host_id',$1,true),
+          `SELECT set_config('ahp.host_protocol','3',true), set_config('ahp.host_id',$1,true),
              n.policy_revision::text AS policy, n.authority_revision::text AS authority
            FROM host_namespaces n WHERE EXISTS (SELECT FROM host_members m WHERE m.host_id=$1 AND m.instance_id=$2
              AND m.generation=$3::bigint AND m.role IN ('active','draining') AND m.lease_expires_at>clock_timestamp())

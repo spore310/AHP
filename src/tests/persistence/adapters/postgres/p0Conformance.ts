@@ -262,6 +262,33 @@ const hostCoordinationUpgrade = async (first: Pool, second: Pool, upgrade: strin
   }
 };
 
+const catalogueVersionUpgrade = async (first: Pool, second: Pool, upgrade: string): Promise<void> => {
+  const client = await first.connect();
+  const legacy = await second.connect();
+  try {
+    await legacy.query("SELECT pg_advisory_lock((lease_slot::bigint << 32) | 'host_state'::regclass::oid::bigint) FROM host_state WHERE host_id='p0-conformance'");
+    await assert.rejects(client.query(upgrade), /every existing host of this store to be stopped/);
+    await client.query("ROLLBACK");
+    await legacy.query("SELECT pg_advisory_unlock_all()");
+    await client.query(upgrade);
+    const before = (await client.query("SELECT ownership_epoch FROM host_state ORDER BY host_id")).rows;
+    await client.query("BEGIN");
+    await client.query("SELECT set_config('ahp.host_protocol','2',true)");
+    await assert.rejects(client.query("UPDATE host_state SET ownership_epoch=ownership_epoch+1 WHERE host_id='p0-conformance'"), /host coordination protocol 3/);
+    await client.query("ROLLBACK");
+    assert.deepEqual((await client.query("SELECT ownership_epoch FROM host_state ORDER BY host_id")).rows, before);
+    await client.query("BEGIN");
+    await client.query("SELECT set_config('ahp.host_protocol','3',true)");
+    assert.equal((await client.query("UPDATE host_state SET ownership_epoch=ownership_epoch WHERE host_id='p0-conformance'")).rowCount, 1);
+    await client.query("ROLLBACK");
+  } finally {
+    await client.query("ROLLBACK").catch(() => undefined);
+    await legacy.query("SELECT pg_advisory_unlock_all()");
+    client.release();
+    legacy.release();
+  }
+};
+
 /** Run only against an explicitly supplied, migrated disposable PostgreSQL 17 database. */
 export const runP0PostgresConformance = async (input: string): Promise<void> => {
   const url = new URL(input);
@@ -314,7 +341,7 @@ export const runP0PostgresConformance = async (input: string): Promise<void> => 
         client4.release();
       }
       await hostCoordinationUpgrade(first, second, await migration("0005_host_coordination"));
-      await first.query(await migration("0006_catalogue_version"));
+      await catalogueVersionUpgrade(first, second, await migration("0006_catalogue_version"));
       await testP1Schema(first);
       await ownership(url.href, first, second);
       const providerUrl = new URL(url);

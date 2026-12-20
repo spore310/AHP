@@ -255,6 +255,7 @@ const createFixture = async (options: FixtureOptions = {}) => {
     ["x-ahp/work/get"]: serveLocally("x-ahp/work/get"),
     subscribe: (params) => {
       localCalls.push({ method: "subscribe", params });
+      if (localScripts.has("subscribe")) return localScripts.get("subscribe")?.(params);
       return params !== undefined && "channel" in params && params.channel === "ahp-root://"
         ? { snapshot: { resource: "ahp-root://", state: { activeSessions: 0 } } }
         : { local: "subscribe" };
@@ -877,6 +878,37 @@ describe("host router", () => {
     expect(fixture.sends("host-b", "subscribe")).toBe(3);
   });
 
+  it("validates initialization before reading the catalogue", async () => {
+    let reads = 0;
+    const fixture = await createFixture({ catalogueVersion: () => {
+      reads++;
+      return Promise.reject(new Error("unavailable"));
+    } });
+    fixture.scriptLocal("initialize", () => {
+      throw new RpcError(-32602, "invalid parameters");
+    });
+    const result = await settled(fixture.request("initialize", { ...INITIALIZE, channel: "invalid", initialSubscriptions: ["ahp-root://"] }));
+    expect(rejection(result).message).toBe("invalid parameters");
+    expect(reads).toBe(0);
+  });
+
+  it("rolls back a fresh local root subscription that throws during initialization retry", async () => {
+    const fixture = await createFixture();
+    let unsubscribes = 0;
+    fixture.scriptLocal("unsubscribe", () => {
+      unsubscribes++;
+    });
+    fixture.scriptLocal("subscribe", () => {
+      throw new Error("subscribe failed");
+    });
+    fixture.script("host-b", "subscribe", () => {
+      fixture.bumpCatalogue();
+      return Promise.resolve({ snapshot: { resource: "ahp-root://", state: { activeSessions: 0 } } });
+    });
+    await settled(fixture.request("initialize", { ...INITIALIZE, initialSubscriptions: ["ahp-root://"] }));
+    expect(unsubscribes).toBe(2);
+  });
+
   it("retries the root snapshot of initialization without repeating initialization", async () => {
     const fixture = await createFixture();
     let calls = 0;
@@ -920,6 +952,7 @@ describe("host router", () => {
     await turn();
     expect(fixture.contextCloses()).toBe(1);
     expect(fixture.frames).toEqual([]);
+    expect(fixture.sends("host-b", "listSessions")).toBe(1);
   });
 
   it("resets a held remote count if the catalogue moves during delivery admission", async () => {

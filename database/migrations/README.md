@@ -92,8 +92,9 @@ the `host_server_seq` sequence, a `lease_slot` on `host_state`, and
 `0006_catalogue_version.sql` adds `host_catalogue_version`, one monotone
 counter row per schema. The row survives namespace recreation. Session
 creation, retirement, transfer and adoption update it in their own transaction;
-concurrent catalogue changes serialize on that row. Stop older hosts before
-applying this migration and do not restart binaries that do not update it.
+concurrent catalogue changes serialize on that row. Stop every host before applying
+this migration: its preflight refuses a held host lease, and its guard refuses
+hosts that do not announce coordination protocol 3.
 Like the other tables, access follows the schema owner's grants; the migration
 does not grant privileges to PUBLIC.
 

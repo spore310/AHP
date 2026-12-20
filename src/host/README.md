@@ -278,11 +278,13 @@ uses pages of 64 durable rows, up to 4,096 rows per host. Root snapshots and
 count updates apply these checks too; each count refresh also requests an authorized
 complete page from each remote owner and resets the connection on failure. Routed
 lists and root snapshots read the namespace catalogue version before and after
-aggregation. A change retries up to twice, then returns `Routed request unavailable`.
+aggregation. Any catalogue change anywhere in the namespace, even unrelated to
+the list, can trigger up to two retries, then JSON-RPC error `-32603` (`Routed
+request unavailable`).
 Count refreshes also bracket their checks with the version; if their cached counts
 cannot be reconciled safely, or the version changes during the refresh, the watcher
 connection resets and the client must resubscribe for a fresh snapshot. An ordinary
-local count change can continue when the remote authorized page counts still match.
+transfer resets root-count watchers. An ordinary local count change can continue when the remote authorized page counts still match.
 Each attempt uses at least two small version reads (one additional verification
 read); a changed continuation digest or held remote count may need another read. The previous ingress
 owned-set fingerprint recheck is removed. The ingress still performs one owned-session

@@ -5,6 +5,7 @@ import type { TrustedHandshakeContext } from "@agents/types";
 import { RpcError, type JsonRpcMessage, type JsonRpcParams } from "@jsonrpc";
 import type { HostMember } from "@persistence/helpers/durability/types";
 import type { JsonRpcHandler, JsonRpcInvocation, WebSocketConnectionContext } from "@websocket/types";
+import { initializeParamsSchema } from "@websocket/helpers/ahp/types";
 import { HOST_FORWARDED_HEADER, HOST_FORWARDED_MAX_BYTES, HOST_PROOF_HEADER } from "../../constants";
 import { bindDigest } from "../admission";
 import { deliveryIdentity, openHostLink, routeUnavailable } from "./link";
@@ -326,8 +327,7 @@ export const createHostRouter = (options: HostRouterOptions & {
       let acceptedVersion: string | undefined;
       if (coordination !== undefined) {
         try {
-          let changed = false;
-          for (let attempt = 0; attempt < 3; attempt++) {
+          {
             const basis = await catalogueVersion(coordination);
             const eligible = await activeMembers(true);
             const [, , ...pages] = await Promise.all([checkOwners(eligible), options.checkLocalCatalogue(), ...eligible.map(async (member) => {
@@ -342,13 +342,10 @@ export const createHostRouter = (options: HostRouterOptions & {
               // A local count event can account for a local catalogue change only when
               // every remote count still matches its fresh authorized page. Otherwise
               // old subscription counts cannot safely be repaired by this event.
-              if (changed || (route.rootCatalogueVersion !== basis && (source !== LOCAL || route.counts.get(LOCAL) === count
-                || eligible.some((member, index) => route.counts.get(member.hostId) !== pages[index])))) throw routeUnavailable();
+              if (route.rootCatalogueVersion !== basis && (source !== LOCAL || route.counts.get(LOCAL) === count
+                || eligible.some((member, index) => route.counts.get(member.hostId) !== pages[index]))) throw routeUnavailable();
               acceptedVersion = basis;
-              break;
-            }
-            changed = true;
-            if (attempt === 2) throw routeUnavailable();
+            } else throw routeUnavailable();
           }
         } catch {
           fail(route);
@@ -585,17 +582,17 @@ export const createHostRouter = (options: HostRouterOptions & {
     return typeof snapshot.state.activeSessions === "number" || remote > 0 ? { ...snapshot, state: { ...snapshot.state, activeSessions: own + remote } } : snapshot;
   };
   const initialize = async (route: Route, handler: JsonRpcHandler, params: JsonRpcParams, context: WebSocketConnectionContext, invocation: JsonRpcInvocation, unsubscribeLocal: () => unknown, subscribeLocal: () => unknown, markAttempt: () => void): Promise<unknown> => {
-    const coordination = options.coordination();
-    const hasRoot = isRecord(params) && Array.isArray(params.initialSubscriptions) && params.initialSubscriptions.includes(ROOT);
-    const basis = hasRoot && coordination !== undefined ? await catalogueVersion(coordination) : undefined;
-    if (hasRoot && coordination !== undefined) await checkIngressCatalogue();
-    if (!isRecord(params) || !Array.isArray(params.initialSubscriptions) || typeof params.clientId !== "string" || !Array.isArray(params.protocolVersions)) {
+    if (!initializeParamsSchema.safeParse(params).success || !isRecord(params) || !Array.isArray(params.initialSubscriptions) || typeof params.clientId !== "string" || !Array.isArray(params.protocolVersions)) {
       const result = await handler(params, context, invocation);
       if (isRecord(params) && typeof params.clientId === "string" && Array.isArray(params.protocolVersions)) {
         route.initialize = { clientId: params.clientId, protocolVersions: params.protocolVersions.filter((entry): entry is string => typeof entry === "string") };
       }
       return result;
     }
+    const coordination = options.coordination();
+    const hasRoot = params.initialSubscriptions.includes(ROOT);
+    const basis = hasRoot && coordination !== undefined ? await catalogueVersion(coordination) : undefined;
+    if (hasRoot && coordination !== undefined) await checkIngressCatalogue();
     const remote: { readonly uri: string; readonly hostId: string }[] = [];
     const local: unknown[] = [];
     for (const uri of params.initialSubscriptions as unknown[]) {
@@ -632,9 +629,14 @@ export const createHostRouter = (options: HostRouterOptions & {
         if (attempt === 2 || options.coordination() !== coordination) throw routeUnavailable();
         currentBasis = await catalogueVersion(coordination);
         await checkIngressCatalogue();
-        const fresh = await subscribeLocal();
-        if (!isRecord(fresh) || !isRecord(fresh.snapshot) || fresh.snapshot.resource !== ROOT) throw routeUnavailable();
-        rootSnapshot = fresh.snapshot;
+        try {
+          const fresh = await subscribeLocal();
+          if (!isRecord(fresh) || !isRecord(fresh.snapshot) || fresh.snapshot.resource !== ROOT) throw routeUnavailable();
+          rootSnapshot = fresh.snapshot;
+        } catch (error) {
+          await rollbackRoot(route, unsubscribeLocal);
+          throw error;
+        }
       }
       throw routeUnavailable();
     }
