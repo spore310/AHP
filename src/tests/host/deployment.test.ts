@@ -14,7 +14,7 @@ const all = (source: string, pattern: RegExp): string[] => [...source.matchAll(p
 
 describe("deployment examples", () => {
   it("H9-06 the Kubernetes manifests use the SDK's probe paths, settings the example host reads, and the documented identity mapping", () => {
-    expect(manifests).toEqual(["distributed.yaml", "namespace.yaml", "postgres.yaml", "replicated.yaml", "setup.yaml", "single.yaml"]);
+    expect(manifests).toEqual(["distributed.yaml", "namespace.yaml", "networkpolicy.yaml", "postgres.yaml", "replicated.yaml", "setup.yaml", "single.yaml"]);
     for (const name of hostManifests) {
       const manifest = text(`kubernetes/${name}`);
       // Each probe is wired to the endpoint with that meaning, on the public port.
@@ -59,7 +59,14 @@ describe("deployment examples", () => {
     expect(distributed).toMatch(/name: AHP_HOST_ID\s+valueFrom: \{ fieldRef: \{ fieldPath: metadata\.name \} \}/u);
     expect(distributed).toContain("{ name: AHP_HOST_MODE, value: distributed }");
     // The internal endpoint is the pod's stable DNS name on the headless Service, and is never the public Service.
-    expect(distributed).toContain("value: \"ws://$(AHP_HOST_ID).support-tools-internal:7000/\"");
+    expect(distributed).toContain("value: \"wss://$(AHP_HOST_ID).support-tools-internal:7000/\"");
+    expect(distributed).toContain("{ name: AHP_ROUTING_TLS_CERT, value: /var/run/ahp/tls/server.crt }");
+    expect(distributed).toContain("{ name: AHP_ROUTING_TLS_KEY, value: /var/run/ahp/tls/server.key }");
+    expect(distributed).toContain("{ name: AHP_ROUTING_TLS_CA, value: /var/run/ahp/tls/ca.crt }");
+    expect(distributed).toContain("{ name: tls, mountPath: /var/run/ahp/tls/server.crt, subPathExpr: $(AHP_HOST_ID).crt, readOnly: true }");
+    expect(distributed).toContain("{ name: tls, mountPath: /var/run/ahp/tls/server.key, subPathExpr: $(AHP_HOST_ID).key, readOnly: true }");
+    expect(distributed).toContain("{ name: tls, mountPath: /var/run/ahp/tls/ca.crt, subPath: ca.crt, readOnly: true }");
+    expect(distributed).toMatch(/- name: tls\s+secret: \{ secretName: support-tools-tls \}/u);
     expect(distributed).toMatch(/name: support-tools-internal\nspec:[\s\S]*?clusterIP: None[\s\S]*?publishNotReadyAddresses: true[\s\S]*?- \{ name: internal, port: 7000, targetPort: internal \}/u);
     expect(distributed).toMatch(/name: support-tools\nspec:[\s\S]*?- \{ name: ahp, port: 80, targetPort: ahp \}/u);
     // Each pod mounts only its own credential.
@@ -67,10 +74,49 @@ describe("deployment examples", () => {
     // The acceptance driver creates the policy with exactly these host names and endpoints.
     const driver = text("kubernetes/acceptance.ts");
     expect(driver).toContain("const tools = [\"support-tools-0\", \"support-tools-1\", \"support-tools-2\"] as const;");
-    expect(driver).toContain("`ws://${hostId}.support-tools-internal:7000/`");
+    expect(driver).toContain("`wss://${hostId}.support-tools-internal:7000/`");
     // The policy admits the replicas, the surge pod and the pods that may still be terminating.
     expect(driver).toContain("{ hostId: \"support-app\", maxInstances: 5 }");
     expect(replicated).toContain("(maxInstances: 5)");
+  });
+
+  it("H9-06 network policies restrict routing and PostgreSQL ingress to the intended pods", () => {
+    const policies = text("kubernetes/networkpolicy.yaml").replace(/^#.*\n/gmu, "").trim();
+    expect(policies).toBe(`apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: support-tools-ingress
+spec:
+  podSelector:
+    matchLabels: { app: support-tools }
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - { protocol: TCP, port: 8080 }
+    - from:
+        - podSelector:
+            matchLabels: { app: support-tools }
+      ports:
+        - { protocol: TCP, port: 7000 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-ingress
+spec:
+  podSelector:
+    matchLabels: { app: postgres }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app: support-tools }
+        - podSelector:
+            matchLabels: { app: support-app }
+        - podSelector:
+            matchLabels: { job-name: ahp-example-migrate }
+      ports:
+        - { protocol: TCP, port: 5432 }`);
   });
 
   it("H9-06 the Compose file uses settings the example host reads and checks health through the readiness endpoint", () => {

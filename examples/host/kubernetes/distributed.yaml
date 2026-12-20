@@ -62,7 +62,10 @@ spec:
             - { name: AHP_ROUTING_HOST, value: 0.0.0.0 }
             - { name: AHP_ROUTING_PORT, value: "7000" }
             # Must equal the endpoint listed for this host in policy.json.
-            - { name: AHP_ROUTING_ENDPOINT, value: "ws://$(AHP_HOST_ID).support-tools-internal:7000/" }
+            - { name: AHP_ROUTING_ENDPOINT, value: "wss://$(AHP_HOST_ID).support-tools-internal:7000/" }
+            - { name: AHP_ROUTING_TLS_CERT, value: /var/run/ahp/tls/server.crt }
+            - { name: AHP_ROUTING_TLS_KEY, value: /var/run/ahp/tls/server.key }
+            - { name: AHP_ROUTING_TLS_CA, value: /var/run/ahp/tls/ca.crt }
             - { name: AHP_MEMBERSHIP_DIR, value: /var/run/ahp/membership }
             - { name: AHP_CREDENTIAL_FILE, value: /var/run/ahp/credential.json }
             - { name: AHP_LEASE_MS, value: "3000" }
@@ -76,6 +79,10 @@ spec:
             - { name: policy, mountPath: /var/run/ahp/membership, readOnly: true }
             # Only this pod's own credential file is mounted into its container.
             - { name: credentials, mountPath: /var/run/ahp/credential.json, subPathExpr: $(AHP_HOST_ID).json, readOnly: true }
+            - { name: tls, mountPath: /var/run/ahp/tls/server.crt, subPathExpr: $(AHP_HOST_ID).crt, readOnly: true }
+            - { name: tls, mountPath: /var/run/ahp/tls/server.key, subPathExpr: $(AHP_HOST_ID).key, readOnly: true }
+            - { name: tls, mountPath: /var/run/ahp/tls/ca.crt, subPath: ca.crt, readOnly: true }
+            - { name: tls, mountPath: /var/run/ahp/tls/other-ca.crt, subPath: other-ca.crt, readOnly: true }
           startupProbe:
             httpGet: { path: /startupz, port: ahp }
             periodSeconds: 2
@@ -92,3 +99,5 @@ spec:
           secret: { secretName: support-tools-policy }
         - name: credentials
           secret: { secretName: support-tools-credentials }
+        - name: tls
+          secret: { secretName: support-tools-tls }

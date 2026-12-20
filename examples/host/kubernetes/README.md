@@ -15,7 +15,7 @@ Nothing in the SDK calls the Kubernetes API.
 | [`replicated.yaml`](replicated.yaml) | Scenario B: two replicas of one host name. One is active, one is a standby. |
 | [`distributed.yaml`](distributed.yaml) | Scenario D: a StatefulSet of three hosts active in one shared namespace. |
 | [`networkpolicy.yaml`](networkpolicy.yaml) | Ingress restrictions for distributed routing and PostgreSQL. |
-| [`acceptance.ts`](acceptance.ts) | Applies everything, creates the membership Secrets, and runs twelve checks. |
+| [`acceptance.ts`](acceptance.ts) | Applies everything, creates the membership and routing TLS Secrets, and runs thirteen checks. |
 
 Scenario C, independent namespaces, is the single or replicated manifest
 applied once per SDK namespace with a different `AHP_NAMESPACE_ID`.
@@ -36,7 +36,7 @@ applied once per SDK namespace with a different `AHP_NAMESPACE_ID`.
 
 ## Run it
 
-You need `kubectl`, a cluster with a NetworkPolicy-enforcing CNI, and the
+You need local `openssl`, `kubectl`, a cluster with a NetworkPolicy-enforcing CNI, and the
 example, PostgreSQL and probe images in that cluster. With minikube:
 
 ```sh
@@ -49,9 +49,10 @@ The driver uses the current `kubectl` context. Set `AHP_KUBE_CONTEXT` to
 choose another. It deletes the `ahp-example` Namespace when it finishes. Pass
 `--keep` to leave everything running, and run it again to repeat the checks
 against the same pods. A namespace kept by an older driver with only three
-pre-authorized distributed identities must be deleted before re-running: the
-driver does not replace an existing membership Secret. `--json <file>` writes
-the results.
+pre-authorized distributed identities or plaintext endpoints must be deleted before
+re-running: the driver does not replace an existing membership Secret. The driver
+also reuses the TLS Secret when the namespace is kept; its two-day certificates
+are for short-lived runs only. `--json <file>` writes the results.
 
 | Check | What it proves |
 | --- | --- |
@@ -67,6 +68,7 @@ the results.
 | K10 | A rolling update of the replicated host replaces both replicas and ends with one active pod, one standby and the session intact. |
 | K11 | Five pre-authorized identities scale 1→3→5→3; new sessions route and appear in the merged catalogue, and transfers to pod 0 advance their database ownership epochs before scale-down. |
 | K12 | An unauthorized pod cannot reach routing or PostgreSQL; a pod with the distributed host-set label can reach routing. |
+| K13 | Cross-pod routing works over TLS; plaintext, an untrusted CA and a certificate name mismatch are refused. |
 
 ## What to know before adapting these
 
@@ -99,10 +101,15 @@ the results.
   pods and the setup Job; it requires an enforcing CNI. Protect the ability to
   create or relabel pods: labels are not authentication. Public port 8080 remains
   open, and these policies do not restrict egress.
-- The example uses `ws:` between pods. For TLS, list `wss:` endpoints in the
-  policy and set `requireTls`, `routing.tls` and `routing.clientTls` as the
-  [guide](../../../docs/guides/multi-host.md#tls-between-hosts) describes.
-  The example host program does not read certificates from the environment.
+- The distributed example uses `wss:` between pods. The driver uses local
+  OpenSSL to generate a throwaway CA and per-pod server certificates with pod
+  DNS names in an OS temporary directory, creates a Secret, and removes the
+  temporary files. Each pod mounts only its own server key and certificate.
+  A second CA certificate is mounted only for the negative test. This is
+  server-authenticated TLS, not mutual TLS: no client certificate is sent or
+  tested; hosts authenticate with membership credentials inside the encrypted
+  link. For production TLS policy see the
+  [guide](../../../docs/guides/multi-host.md#tls-between-hosts).
 - All host credentials are keys of one Secret here, and `subPathExpr` mounts
   one key per pod. The kubelet can read the whole Secret. Use one Secret per
   host or a secrets driver if that matters to you.

@@ -87,6 +87,10 @@ const membership = membershipDirectory === undefined
       credentials: new Map([[hostId, credentialSource()]]),
     };
 const routingPort = integer("AHP_ROUTING_PORT");
+const routingCert = env("AHP_ROUTING_TLS_CERT");
+const routingKey = env("AHP_ROUTING_TLS_KEY");
+const routingCa = env("AHP_ROUTING_TLS_CA");
+if ((routingCert === undefined) !== (routingKey === undefined)) throw new Error("AHP_ROUTING_TLS_CERT and AHP_ROUTING_TLS_KEY must be set together.");
 const maxLinks = integer("AHP_EXAMPLE_MAX_LINKS");
 if (maxLinks !== undefined && (maxLinks < 1 || maxLinks > 64)) throw new Error("AHP_EXAMPLE_MAX_LINKS must be between 1 and 64.");
 const connect = exampleRoutingConnect();
@@ -116,6 +120,8 @@ const node = createExampleNode({
     ? {}
     : { routing: { host: env("AHP_ROUTING_HOST") ?? "127.0.0.1", port: routingPort, endpoint: required("AHP_ROUTING_ENDPOINT"),
         ...(connect === undefined ? {} : { connect }),
+        ...(routingCert === undefined || routingKey === undefined ? {} : { tls: { cert: readFileSync(routingCert), key: readFileSync(routingKey) } }),
+        ...(routingCa === undefined ? {} : { clientTls: { ca: readFileSync(routingCa), rejectUnauthorized: true } }),
         ...(maxLinks === undefined ? {} : { maxLinksPerConnection: maxLinks }),
         ...(integer("AHP_ROUTE_TIMEOUT_MS") === undefined ? {} : { requestTimeoutMs: integer("AHP_ROUTE_TIMEOUT_MS") }) } }),
   ...(integer("AHP_LEASE_MS") === undefined ? {} : { leaseMs: integer("AHP_LEASE_MS") }),

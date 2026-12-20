@@ -15,3 +15,14 @@ When unset, both retain the authorizer's default of 128. This setting does not
 change any production configuration. `AHP_EXAMPLE_MAX_LINKS` optionally sets the
 per-connection routing link limit to an integer from 1 through 64; when unset,
 the routing default is 8.
+
+For an opt-in TLS routing listener, set `AHP_ROUTING_TLS_CERT` and
+`AHP_ROUTING_TLS_KEY` to PEM file paths; both must be set together. Set
+`AHP_ROUTING_TLS_CA` to the PEM CA file trusted when dialing `wss:` routing
+endpoints. The link verifies the certificate and endpoint hostname. With these
+variables unset, routing retains its existing behavior.
+
+This is server-authenticated TLS: the routing link carries no client
+certificate, so client-certificate checks are not tested. Hosts authenticate
+one another using membership credentials inside the encrypted link. Protect
+private keys and use the SDK's `requireTls` policy when TLS must be mandatory.

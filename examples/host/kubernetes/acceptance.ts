@@ -17,7 +17,7 @@
  * unless `--keep` is given.
  */
 import assert from "node:assert/strict";
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -135,7 +135,33 @@ const owners = async (app: string, uri: string): Promise<{ pod: string; title?: 
 
 const tools = ["support-tools-0", "support-tools-1", "support-tools-2"] as const;
 const authorizedTools = [...tools, "support-tools-3", "support-tools-4"];
-const toolsEndpoint = (hostId: string): string => `ws://${hostId}.support-tools-internal:7000/`;
+const toolsEndpoint = (hostId: string): string => `wss://${hostId}.support-tools-internal:7000/`;
+
+/** A fresh test CA and a distinct server certificate for each authorized StatefulSet pod. */
+const ensureRoutingTls = async (): Promise<void> => {
+  if (await kubectl("get", "secret", "support-tools-tls").then(() => true, () => false)) return;
+  const directory = mkdtempSync(join(tmpdir(), "ahp-routing-tls-"));
+  const path = (name: string): string => join(directory, name);
+  const openssl = (...args: string[]): void => {
+    execFileSync("openssl", args, { stdio: "ignore" });
+  };
+  try {
+    for (const name of ["ca", "other-ca"]) openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+      "-subj", `/CN=ahp-example-${name}`, "-keyout", path(`${name}.key`), "-out", path(`${name}.crt`));
+    const files = [`--from-file=ca.crt=${path("ca.crt")}`, `--from-file=other-ca.crt=${path("other-ca.crt")}`];
+    for (const [index, host] of authorizedTools.entries()) {
+      const dns = `${host}.support-tools-internal`;
+      openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", `/CN=${dns}`, "-keyout", path(`${host}.key`), "-out", path(`${host}.csr`));
+      writeFileSync(path("extensions.cnf"), `subjectAltName=DNS:${dns}\nextendedKeyUsage=serverAuth\n`);
+      openssl("x509", "-req", "-in", path(`${host}.csr`), "-CA", path("ca.crt"), "-CAkey", path("ca.key"), "-set_serial", String(index + 1),
+        "-days", "2", "-extfile", path("extensions.cnf"), "-out", path(`${host}.crt`));
+      for (const extension of ["key", "crt"]) files.push(`--from-file=${host}.${extension}=${path(`${host}.${extension}`)}`);
+    }
+    await kubectl("create", "secret", "generic", "support-tools-tls", ...files);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+};
 
 /** Creates the membership Secrets once. Regenerating them would create a second, conflicting root of trust. */
 const ensureMembership = async (name: string, namespaceId: string, hosts: Parameters<typeof createExampleMembership>[1]): Promise<void> => {
@@ -189,6 +215,7 @@ try {
   });
   await kubectl("apply", "-f", manifest("postgres.yaml"));
   await kubectl("rollout", "status", "deployment/postgres", "--timeout=240s");
+  await ensureRoutingTls();
   await ensureMembership("support-tools", "ahp-namespace:support/shared", authorizedTools.map((hostId) => ({ hostId, endpoint: toolsEndpoint(hostId) })));
   await ensureMembership("support-app", "ahp-namespace:support-app/default", [{ hostId: "support-app", maxInstances: 5 }]);
   await kubectl("apply", "-f", manifest("setup.yaml"));
@@ -498,6 +525,28 @@ try {
     });
   });
 
+  await check("K13", "routing uses verified TLS and rejects plaintext, an untrusted CA and a mismatched name", async () => {
+    const uri = sessionUri(`k8s-tls-${run}`);
+    await client("pod/support-tools-0", 8080, "senior", "k8s-tls-owner", async (peer) => {
+      await peer.call("createSession", { channel: uri });
+    });
+    await client("pod/support-tools-1", 8080, "senior", "k8s-tls-ingress", async (peer) => {
+      const result = await peer.call<{ snapshot: { state: { lifecycle: string } } }>("subscribe", { channel: uri });
+      assert.equal(result.snapshot.state.lifecycle, "ready");
+      assert.ok((await status("support-tools-1")).routing.links >= 1);
+    });
+    const dns = "support-tools-0.support-tools-internal";
+    const tlsProbe = `const tls=require('node:tls'),fs=require('node:fs'); const s=tls.connect({host:process.argv[1],port:7000,servername:process.argv[2],ca:fs.readFileSync(process.argv[3])}); s.setTimeout(5000,()=>process.exit(2)); s.on('secureConnect',()=>{console.log('verified');s.end()}); s.on('error',e=>{console.log(e.code);process.exit(0)});`;
+    const probe = (...args: string[]): Promise<string> => kubectl("exec", "support-tools-1", "--", "node", "-e", tlsProbe, dns, ...args);
+    assert.equal((await probe(dns, "/var/run/ahp/tls/ca.crt")).trim(), "verified");
+    for (const [name, ca, expected] of [[dns, "other-ca.crt", "UNABLE_TO_VERIFY_LEAF_SIGNATURE"], ["wrong.support-tools-internal", "ca.crt", "ERR_TLS_CERT_ALTNAME_INVALID"]]) {
+      assert.ok(name && ca && expected);
+      assert.equal((await probe(name, `/var/run/ahp/tls/${ca}`)).trim(), expected);
+    }
+    const plain = `const WebSocket=require('ws');const s=new WebSocket('ws://'+process.argv[1]+':7000/',{handshakeTimeout:5000});s.on('open',()=>process.exit(1));s.on('error',()=>{console.log('refused');process.exit(0)});`;
+    assert.equal((await kubectl("exec", "support-tools-1", "--", "node", "-e", plain, dns)).trim(), "refused");
+  });
+
   await check("K12", "network policy blocks unauthorized peers from routing and PostgreSQL while allowing a host-set peer", async () => {
     const host = (await pods("support-tools")).find((pod) => pod.ready && pod.ip !== undefined);
     const database = (await pods("postgres")).find((pod) => pod.ready && pod.ip !== undefined);
@@ -532,4 +581,4 @@ try {
 const failed = results.filter((result) => !result.ok);
 process.stdout.write(`\n${String(results.length - failed.length)} of ${String(results.length)} Kubernetes checks passed.\n`);
 if (jsonAt !== -1) writeFileSync(process.argv[jsonAt + 1] ?? "kubernetes-acceptance.json", JSON.stringify({ at: new Date().toISOString(), results }, undefined, 2));
-process.exitCode = failed.length === 0 && results.length === 12 ? 0 : 1;
+process.exitCode = failed.length === 0 && results.length === 13 ? 0 : 1;
