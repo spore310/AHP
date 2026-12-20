@@ -1,4 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
+import { Server } from "node:net";
+import * as hostModule from "@host";
+import { createExamplePersistence } from "../../../examples/advanced/persistence";
+import { createActionSequence } from "@sessions";
+import { createGates, instrumentStorage } from "./instrument";
+import { eventually } from "./cluster";
 import assert from "node:assert/strict";
 import {
   captureHostTopology, formatNamespaceId, isHostSlug, namespaceSchemaName, parseNamespaceId, resolveNamespaceId,
@@ -6,7 +12,7 @@ import {
 } from "@host";
 import { createMemoryDurableStorage } from "@persistence";
 import { mockProvider } from "@sessions/mock";
-import { createExampleMembership } from "../../../examples/host/support";
+import { createExampleMembership, createExampleNode, ExamplePeer, sessionUri, sharePersistence } from "../../../examples/host/support";
 
 const hostId = "support-app";
 const defaultNamespaceId = "ahp-namespace:support-app/default";
@@ -225,6 +231,63 @@ describe("host topology capture", () => {
     extra: Partial<AHPServerOptions> = { security }): AHPServerOptions =>
     options({ hostId, mode: "distributed", admission: admissionFor(defaultNamespaceId, endpoint), routing, ...overrides }, sessions, extra);
   const runtime = () => ({ signal: new AbortController().signal, onStandby: vi.fn<() => void>() });
+
+  it.each(["sequence", "nextServerSeq"] as const)("DH06-07 rejects distributed %s before side effects", async (kind) => {
+    const { provider } = createExamplePersistence();
+    if (!provider.durability) throw new Error("fixture");
+    const storage = instrumentStorage(provider.durability, createGates());
+    const membership = createExampleMembership(defaultNamespaceId, [{ hostId, endpoint }]);
+    const listen = vi.spyOn(Server.prototype, "listen");
+    const create = hostModule.createAHPServer;
+    const sequence = createActionSequence();
+    const spy = vi.spyOn(hostModule, "createAHPServer").mockImplementation((input) => create({ ...input, sessions: { ...input.sessions,
+      ...(kind === "sequence" ? { sequence } : { nextServerSeq: () => 1 }) } }));
+    let node: ReturnType<typeof createExampleNode> | undefined;
+    try {
+      expect(() => {
+        node = createExampleNode({ hostId, mode: "distributed", namespaceId: defaultNamespaceId, membership,
+          storage: storage.storage, persistence: sharePersistence(provider), routing });
+      }).toThrow(new TypeError("Invalid host topology: distributed mode does not support custom session sequence allocation."));
+      expect(storage.control.acquisitions).toBe(0);
+      expect(storage.control.calls.size).toBe(0);
+      expect(listen).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      listen.mockRestore();
+      await node?.stop();
+    }
+  });
+
+  it.each(["single", "replicated"] as const)("DH06-07 uses an injected sequence in %s mode", async (mode) => {
+    const { provider } = createExamplePersistence();
+    if (!provider.durability) throw new Error("fixture");
+    const membership = createExampleMembership(defaultNamespaceId, [{ hostId }]);
+    const sequence = createActionSequence(41);
+    const create = hostModule.createAHPServer;
+    const spy = vi.spyOn(hostModule, "createAHPServer").mockImplementation((input) => create({ ...input, sessions: { ...input.sessions, sequence } }));
+    const node = createExampleNode({ hostId, mode, namespaceId: defaultNamespaceId, membership,
+      storage: provider.durability, persistence: sharePersistence(provider) });
+    let peer: ExamplePeer | undefined;
+    try {
+      expect(node.host.sessions.getCurrentServerSeq()).toBe(40);
+      const address = await node.host.start();
+      await eventually(() => node.host.status().ready, "host ready");
+      peer = await ExamplePeer.connect(`ws://127.0.0.1:${String(address.port)}/`, "senior");
+      await peer.initialize("sequence-test");
+      const channel = sessionUri("injected-sequence");
+      await peer.call("createSession", { channel });
+      await peer.call("subscribe", { channel });
+      const before = sequence.current();
+      peer.notify("dispatchAction", { channel, clientSeq: 1, action: { type: "session/titleChanged", title: "Sequenced" } });
+      const action = await peer.wait(() => peer?.actions(channel).find((item) => item.action.title === "Sequenced"), 5_000, "sequenced action");
+      expect(action.serverSeq).toBe(before + 1);
+      expect(node.host.sessions.getCurrentServerSeq()).toBe(action.serverSeq);
+    } finally {
+      spy.mockRestore();
+      await peer?.close();
+      await node.stop();
+    }
+  });
 
   it("H1-01 leaves a host without topology unchanged", () => {
     expect(captureHostTopology(options())).toBeUndefined();

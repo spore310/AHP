@@ -301,7 +301,12 @@ request that names only a non-session resource is handled locally.
 
 In a shared namespace the store allocates every native sequence value, so a
 later allocation on any host is greater than every earlier one. A host
-obtains its values inside its ordered write slot.
+obtains its values inside its ordered write slot. Distributed hosts reject
+`sessions.sequence` and `sessions.nextServerSeq` during construction, before
+startup, with `TypeError: Invalid host topology: distributed mode does not support custom session sequence allocation.`
+Single and replicated hosts retain custom sequence injection. A future
+verifiable shared-allocation capability could permit distributed injection;
+no such capability is currently supported.
 
 A connection that has a link to another owner passes actions through an
 order gate. An action is released only after every other source confirms it

@@ -49,6 +49,9 @@ export const captureHostTopology = (options: AHPServerOptions): CapturedTopology
   const instanceId = input.instanceId ?? randomUUID();
   if (typeof instanceId !== "string" || !instanceId.trim() || Buffer.byteLength(instanceId) > 512) invalid("the runtime instance identifier is invalid.");
   const shared = mode === "distributed";
+  if (shared && (options.sessions.sequence !== undefined || options.sessions.nextServerSeq !== undefined)) {
+    invalid("distributed mode does not support custom session sequence allocation.");
+  }
   const standby = mode === "replicated";
   if (mode !== "single") {
     if (durability === undefined) invalid(`${mode} mode requires durable storage.`);

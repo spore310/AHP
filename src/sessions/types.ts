@@ -226,12 +226,15 @@ export interface SessionsFactoryOptions {
    * Shared action-sequence port. The same instance may be injected into other
    * producers so envelopes stay on one cursor. When omitted, the factory creates
    * its own. `getCurrentServerSeq()` reads `current()` and never allocates.
+   * Distributed hosts reject custom sequences and use the shared store; a future
+   * verifiable shared-allocation capability could allow injection.
    */
   readonly sequence?: ActionSequence;
   /**
    * Legacy allocator adapter. Used only when {@link sequence} is omitted. The
    * adapter's `current()` tracks calls this factory makes, not other producers
-   * that invoke the same function directly. Prefer {@link sequence}.
+   * that invoke the same function directly. Prefer {@link sequence}. Distributed
+   * hosts reject this option; they allocate from the shared store.
    */
   readonly nextServerSeq?: () => number;
   /**

@@ -20,6 +20,7 @@ describe("example process shutdown", () => {
     process.exitCode = originalExitCode;
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
+    process.channel?.ref();
     vi.useRealTimers();
   });
   it.each(["clean", "failure"] as const)("reports %s drain without exiting while it is pending", async (outcome) => {
@@ -41,8 +42,12 @@ describe("example process shutdown", () => {
     fixture.status.mockReturnValue({ phase: "stopped", ready: false });
     const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as typeof process.exit);
     const output = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    if (process.channel) vi.spyOn(process.channel, "unref").mockImplementation(() => undefined);
+    const before = events.listeners("message");
     await import("../../../examples/host/node");
-    events.emit("message", "drain");
+    const added = events.listeners("message").filter((listener) => !before.includes(listener));
+    expect(added).toHaveLength(1);
+    added[0]?.("drain");
     await vi.advanceTimersByTimeAsync(200);
     expect(exit).not.toHaveBeenCalled();
     if (outcome === "failure") pending.reject(new Error("shutdown failure"));
