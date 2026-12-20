@@ -14,7 +14,7 @@ Nothing in the SDK calls the Kubernetes API.
 | [`single.yaml`](single.yaml) | Scenario A: one host, one derived namespace. |
 | [`replicated.yaml`](replicated.yaml) | Scenario B: two replicas of one host name. One is active, one is a standby. |
 | [`distributed.yaml`](distributed.yaml) | Scenario D: a StatefulSet of three hosts active in one shared namespace. |
-| [`acceptance.ts`](acceptance.ts) | Applies everything, creates the membership Secrets, and runs ten checks. |
+| [`acceptance.ts`](acceptance.ts) | Applies everything, creates the membership Secrets, and runs eleven checks. |
 
 Scenario C, independent namespaces, is the single or replicated manifest
 applied once per SDK namespace with a different `AHP_NAMESPACE_ID`.
@@ -47,7 +47,10 @@ pnpm exec vite-node examples/host/kubernetes/acceptance.ts
 The driver uses the current `kubectl` context. Set `AHP_KUBE_CONTEXT` to
 choose another. It deletes the `ahp-example` Namespace when it finishes. Pass
 `--keep` to leave everything running, and run it again to repeat the checks
-against the same pods. `--json <file>` writes the results.
+against the same pods. A namespace kept by an older driver with only three
+pre-authorized distributed identities must be deleted before re-running: the
+driver does not replace an existing membership Secret. `--json <file>` writes
+the results.
 
 | Check | What it proves |
 | --- | --- |
@@ -61,6 +64,7 @@ against the same pods. `--json <file>` writes the results.
 | K8 | A rolling restart of every host completes. Each session keeps one owner and its state. |
 | K9 | The single-host manifest runs one ready host with its derived namespace. |
 | K10 | A rolling update of the replicated host replaces both replicas and ends with one active pod, one standby and the session intact. |
+| K11 | Five pre-authorized identities scale 1→3→5→3; new sessions route and appear in the merged catalogue, and transfers to pod 0 advance their database ownership epochs before scale-down. |
 
 ## What to know before adapting these
 

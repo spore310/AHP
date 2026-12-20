@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { HOST_HEALTH_LIVE_PATH, HOST_HEALTH_READY_PATH, HOST_HEALTH_STARTUP_PATH } from "@host";
+import { HOST_HEALTH_LIVE_PATH, HOST_HEALTH_READY_PATH, HOST_HEALTH_STARTUP_PATH, namespaceSchemaName } from "@host";
 import { parseUnknownJson } from "@jsonrpc";
 import { createExampleMembership, ExamplePeer, sessionUri } from "../support";
 
@@ -134,6 +134,7 @@ const owners = async (app: string, uri: string): Promise<{ pod: string; title?: 
 };
 
 const tools = ["support-tools-0", "support-tools-1", "support-tools-2"] as const;
+const authorizedTools = [...tools, "support-tools-3", "support-tools-4"];
 const toolsEndpoint = (hostId: string): string => `ws://${hostId}.support-tools-internal:7000/`;
 
 /** Creates the membership Secrets once. Regenerating them would create a second, conflicting root of trust. */
@@ -188,7 +189,7 @@ try {
   });
   await kubectl("apply", "-f", manifest("postgres.yaml"));
   await kubectl("rollout", "status", "deployment/postgres", "--timeout=240s");
-  await ensureMembership("support-tools", "ahp-namespace:support/shared", tools.map((hostId) => ({ hostId, endpoint: toolsEndpoint(hostId) })));
+  await ensureMembership("support-tools", "ahp-namespace:support/shared", authorizedTools.map((hostId) => ({ hostId, endpoint: toolsEndpoint(hostId) })));
   await ensureMembership("support-app", "ahp-namespace:support-app/default", [{ hostId: "support-app", maxInstances: 5 }]);
   await kubectl("apply", "-f", manifest("setup.yaml"));
   await kubectl("wait", "--for=condition=complete", "job/ahp-example-migrate", "--timeout=300s");
@@ -234,6 +235,108 @@ try {
     assert.deepEqual([activeStatus.hostId, standbyStatus.hostId], ["support-app", "support-app"]);
     assert.deepEqual([activeStatus.instanceId, standbyStatus.instanceId], [active.uid, standby.uid]);
     assert.deepEqual([activeStatus.phase, standbyStatus.phase], ["active", "standby"]);
+  });
+
+  await check("K11", "distributed hosts scale 1 to 3 to 5 to 3 with transferred sessions and advanced ownership epochs", async () => {
+    const original = (await read<{ spec: { replicas: number } }>("get", "statefulset", "support-tools")).spec.replicas;
+    const schema = namespaceSchemaName("ahp-namespace:support/shared");
+    assert.match(schema, /^[a-z_][a-z0-9_]*$/u);
+    type SessionRow = { session_uri: string; owner_host_id: string; ownership_epoch: string };
+    const rows = async (): Promise<SessionRow[]> => {
+      const query = `SELECT coalesce(json_agg(row_to_json(s)), '[]'::json) FROM (SELECT session_uri, owner_host_id, ownership_epoch::text FROM "${schema}".sessions WHERE lifecycle_status <> 'retired') s`;
+      const output = await kubectl("exec", "deployment/postgres", "--", "sh", "-c",
+        "psql -X -v ON_ERROR_STOP=1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -At -c \"$1\"", "--", query);
+      return parseUnknownJson(output) as SessionRow[];
+    };
+    const ready = async (count: number): Promise<Pod[]> => until(async () => {
+      const current = await pods("support-tools");
+      return current.length === count && current.every((pod) => pod.ready && !pod.terminating) ? current : undefined;
+    }, `${String(count)} ready distributed hosts`, 300_000);
+    const scale = async (count: number): Promise<Pod[]> => {
+      await kubectl("scale", "statefulset/support-tools", `--replicas=${String(count)}`);
+      const current = await ready(count);
+      assert.deepEqual(current.map((pod) => pod.name), authorizedTools.slice(0, count));
+      for (const pod of current) {
+        const reported = await status(pod.name);
+        assert.equal(reported.hostId, pod.name);
+        assert.equal(reported.instanceId, pod.uid);
+      }
+      await until(async () => (await serviceAddresses("support-tools")).length === count, "Service endpoints match scale");
+      return current;
+    };
+    const sessions = new Map<string, string>();
+    const catalogue = async (): Promise<void> => {
+      await until(async () => {
+        await client("service/support-tools", 80, "senior", `k8s-scale-list-${run}`, async (peer) => {
+          const resources: string[] = [];
+          let cursor: string | undefined;
+          do {
+            const page: { items: { resource: string }[]; nextCursor?: string } = await peer.call("listSessions", { channel: "ahp-root://", limit: 50, ...(cursor === undefined ? {} : { cursor }) });
+            resources.push(...page.items.map((item) => item.resource));
+            cursor = page.nextCursor;
+          } while (cursor !== undefined);
+          assert.equal(new Set(resources).size, resources.length);
+          for (const uri of sessions.values()) assert.ok(resources.includes(uri), `catalogue missing ${uri}`);
+        });
+        return true;
+      }, "complete scaled catalogue");
+    };
+    try {
+      for (const count of [1, 3, 5]) {
+        const current = await scale(count);
+        for (const pod of current) {
+          if (sessions.has(pod.name)) continue;
+          const uri = sessionUri(`k8s-scale-${pod.name}-${run}`);
+          await client(`pod/${pod.name}`, 8080, "senior", `k8s-scale-write-${pod.name}-${run}`, async (peer) => {
+            await peer.call("createSession", { channel: uri });
+          });
+          sessions.set(pod.name, uri);
+          assert.deepEqual((await owners("support-tools", uri)).map((owner) => owner.pod), [pod.name]);
+        }
+        for (const [owner, uri] of sessions) {
+          await client("service/support-tools", 80, "senior", `k8s-scale-service-${owner}-${run}`, async (peer) => {
+            const result = await peer.call<{ snapshot: { state: { lifecycle: string } } }>("subscribe", { channel: uri });
+            assert.equal(result.snapshot.state.lifecycle, "ready");
+          });
+          const other = current.find((pod) => pod.name !== owner);
+          if (other) await client(`pod/${other.name}`, 8080, "senior", `k8s-scale-cross-${owner}-${run}`, async (peer) => {
+            const result = await peer.call<{ snapshot: { state: { lifecycle: string } } }>("subscribe", { channel: uri });
+            assert.equal(result.snapshot.state.lifecycle, "ready");
+          });
+        }
+        await catalogue();
+      }
+      for (const pod of authorizedTools.slice(3)) {
+        const owned = (await rows()).filter((row) => row.owner_host_id === pod);
+        assert.ok(owned.some((row) => row.session_uri === sessions.get(pod)));
+        for (const before of owned) {
+          assert.equal((await rows()).filter((row) => row.session_uri === before.session_uri).length, 1);
+          await through(`pod/${pod}`, 9090, async (port) => {
+            const params = new URLSearchParams({ session: before.session_uri, to: "support-tools-0" });
+            const response = await fetch(`http://127.0.0.1:${String(port)}/transfer?${params.toString()}`, { method: "POST", signal: AbortSignal.timeout(30_000) });
+            assert.equal(response.status, 200, `transfer ${before.session_uri}`);
+          });
+          const after = (await rows()).filter((row) => row.session_uri === before.session_uri);
+          assert.equal(after.length, 1);
+          const moved = after[0];
+          assert.ok(moved);
+          assert.equal(moved.owner_host_id, "support-tools-0");
+          assert.ok(BigInt(moved.ownership_epoch) > BigInt(before.ownership_epoch));
+          await until(async () => {
+            const found = await owners("support-tools", before.session_uri);
+            return found.length === 1 && found[0]?.pod === "support-tools-0" ? true : undefined;
+          }, `one new owner of ${before.session_uri}`);
+        }
+      }
+      await scale(3);
+      await catalogue();
+      for (const uri of sessions.values()) await client("service/support-tools", 80, "senior", `k8s-scale-final-${run}`, async (peer) => {
+        const result = await peer.call<{ snapshot: { state: { lifecycle: string } } }>("subscribe", { channel: uri });
+        assert.equal(result.snapshot.state.lifecycle, "ready");
+      });
+    } finally {
+      await scale(original);
+    }
   });
 
   await check("K4", "a client on one pod reaches a session owned by another pod over the headless Service", async () => {
@@ -402,4 +505,4 @@ try {
 const failed = results.filter((result) => !result.ok);
 process.stdout.write(`\n${String(results.length - failed.length)} of ${String(results.length)} Kubernetes checks passed.\n`);
 if (jsonAt !== -1) writeFileSync(process.argv[jsonAt + 1] ?? "kubernetes-acceptance.json", JSON.stringify({ at: new Date().toISOString(), results }, undefined, 2));
-process.exitCode = failed.length === 0 && results.length === 10 ? 0 : 1;
+process.exitCode = failed.length === 0 && results.length === 11 ? 0 : 1;
