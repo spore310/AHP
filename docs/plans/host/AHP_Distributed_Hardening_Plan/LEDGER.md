@@ -10,12 +10,12 @@
 | [P01](packets/P01_Authority_Freshness.md) | VERIFIED | e54f308245dd | [P01 handoff](handoffs/P01.md) | None | Start P02 (record D05 first) |
 | [P02](packets/P02_Buffered_Delivery.md) | PARTIAL | 36a10c6d1ad2 | [P02 handoff](handoffs/P02.md) | Open parts of DH02-05, 06, 07, 08 | P03 exception granted; close the open parts in P04, P06, P07 |
 | [P03](packets/P03_Routing_Subscriptions.md) | PARTIAL | 07407249328e + 982adb7 | [P03 handoff](handoffs/P03.md) | DH03-03, 05, 06, 07, 09 proof remains open | P04 next; retain open P03 proof |
-| [P04](packets/P04_Authorized_Pagination.md) | PARTIAL | 509d30e plus later committed changes; product SHA-256 e9b4182368927602c050c9a4d976c38b7cc1204426f8ac902e4c39d3f5ef5c22 | [P04 handoff](handoffs/P04.md) | DH04-01, 03, 04 and 07 pass; DH04-02, 05, 06, 08, 09 and 10 retain proof gaps | P05 next; retain P04 proof gaps |
+| [P04](packets/P04_Authorized_Pagination.md) | PARTIAL | 509d30e plus later committed changes; product SHA-256 e9b4182368927602c050c9a4d976c38b7cc1204426f8ac902e4c39d3f5ef5c22 | [P04 handoff](handoffs/P04.md) | DH04-01, 03, 04 and 07 pass; DH04-02, 05, 06, 08, 09 and 10 retain proof gaps | User decision: carry the open P04 proof gaps to P09; start P05 next |
 | [P05](packets/P05_Horizontal_Scaling.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P06](packets/P06_Lifecycle_Capacity_Ordering.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P07](packets/P07_Work_Tools_Recovery.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P08](packets/P08_Production_Deployment.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
-| [P09](packets/P09_Conformance_Review.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P09](packets/P09_Conformance_Review.md) | NOT STARTED | Not yet captured locally | [P09 handoff](handoffs/P09.md) | Carried P03 and P04 proof gaps | Wait for dependencies; address carried gaps and read packet |
 | [P10](packets/P10_Archive_Final_Handoff.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 
 ## Finding disposition
