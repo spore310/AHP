@@ -147,6 +147,13 @@ role or session authority.
 - Upgrades are refused with `503` unless the host is ready.
 - Losing ownership, an expired membership lease, or a superseded policy
   revision stops the host. A supervisor starts a fresh instance.
+- Once draining starts, newly dispatched public and relayed operations are
+  refused with JSON-RPC `-32603`, `Routed request unavailable`. Internal
+  `x-ahp-host/` operations remain available for host coordination: existing
+  relay links use private sync, unsubscribe and delivery-admit requests to
+  settle or clean up earlier work, and agent attachment shares that private
+  protocol. The exemption covers the prefix rather than a partially verified
+  subset. New public WebSocket upgrades are refused with HTTP 503.
 - `drain()` reports unready and marks the member draining. Distributed hosts
   hand sessions sequentially to active, capable peers by default, spreading
   them round-robin. `drain({ handOver: false })` opts out;

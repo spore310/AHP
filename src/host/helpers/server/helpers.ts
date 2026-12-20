@@ -336,6 +336,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     }
   };
   const beforeDispatch = (dispatch: WebSocketDispatchContext): void | Promise<void> => {
+    if (phase === "draining" && !dispatch.method.startsWith("x-ahp-host/")) throw routeUnavailable();
     const next = (): void | Promise<void> => {
       const check = () => {
         if (!hostCurrent() || (prepareNamespace && dispatch.context.isSecurityCurrent?.() !== true)) {

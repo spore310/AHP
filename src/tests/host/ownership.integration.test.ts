@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createHostAdmission } from "@host";
+import * as routingModule from "@host/helpers/routing";
 import { sessionUri } from "../../../examples/host/support";
 import { createCluster, eventually, onCleanup, sharedNamespace } from "./cluster";
-import { createGates, instrumentStorage } from "./instrument";
+import { createGates, gatedLinks, instrumentStorage } from "./instrument";
 
 const title = (uri: string, value: string, clientSeq = 1) => ({ channel: uri, clientSeq, action: { type: "session/titleChanged", title: value } });
 
@@ -197,6 +198,155 @@ describe("session ownership in a shared namespace", () => {
     expect(b.host.sessions.authorization?.getResource(alpha)).toEqual(identity);
     expect(b.host.sessions.getSessionSnapshot(alpha)?.state.lifecycle).toBe("ready");
     expect((await b.host.members()).map((member) => member.hostId)).toEqual(["review-b"]);
+  });
+
+  it("DH06-03 finishes an admitted durable write before hand-over", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const gates = createGates();
+    const instrumented = instrumentStorage(cluster.storage, gates);
+    onCleanup(() => {
+      gates.releaseAll();
+      return Promise.resolve();
+    });
+    const bStorage = instrumentStorage(cluster.storage, createGates());
+    const a = await cluster.start("review-a", { storage: instrumented.storage });
+    const b = await cluster.start("review-b", { storage: bStorage.storage });
+    const peer = await cluster.peer("review-a", "senior");
+    const channel = sessionUri("drain-admitted-write");
+    await peer.call("createSession", { channel });
+    await peer.call("subscribe", { channel });
+    const ref = a.host.sessions.authorization?.getResource(channel);
+    if (!ref) throw new Error("Missing session");
+    expect(await bStorage.control.lease?.coordination?.locate({ sessionUri: channel })).toMatchObject({ hostId: "review-a" });
+    const hold = gates.hold("commitState:before");
+    const transfer = gates.hold("transfer:before");
+    peer.notify("dispatchAction", title(channel, "admitted"));
+    await hold.reached;
+    const draining = a.host.drain({ transferTo: "review-b" });
+    try {
+      expect(a.host.status().phase).toBe("draining");
+      expect(instrumented.control.calls.get("transfer") ?? 0).toBe(0);
+      hold.release();
+      await transfer.reached;
+      expect(await bStorage.control.lease?.sessions.get(ref)).toMatchObject({ state: { title: "admitted" } });
+      expect(await bStorage.control.lease?.coordination?.locate({ sessionUri: channel })).toMatchObject({ hostId: "review-a" });
+      transfer.release();
+      await draining;
+      await eventually(() => peer.closed, "client connection closed after hand-over");
+      await eventually(() => b.host.sessions.getSessionSnapshot(channel), "handed-over session");
+      expect(b.host.sessions.getSessionSnapshot(channel)?.state.title).toBe("admitted");
+      expect(await bStorage.control.lease?.coordination?.locate({ sessionUri: channel })).toMatchObject({ hostId: "review-b" });
+    } finally {
+      hold.release();
+      transfer.release();
+      await draining.catch(() => undefined);
+    }
+  }, 15_000);
+
+  it("DH06-03 refuses a new connection while a hand-over is in progress", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const gates = createGates();
+    const instrumented = instrumentStorage(cluster.storage, gates);
+    onCleanup(() => {
+      gates.releaseAll();
+      return Promise.resolve();
+    });
+    const a = await cluster.start("review-a", { storage: instrumented.storage });
+    await cluster.start("review-b");
+    const peer = await cluster.peer("review-a", "senior");
+    const channel = sessionUri("drain-connection");
+    await peer.call("createSession", { channel });
+    const hold = gates.hold("transfer:before");
+    const draining = a.host.drain({ transferTo: "review-b" });
+    try {
+      await hold.reached;
+      expect(a.host.status().phase).toBe("draining");
+      await expect(cluster.peer("review-a", "senior", "late")).rejects.toThrow("Upgrade refused with status 503");
+    } finally {
+      hold.release();
+      await draining;
+    }
+    expect(cluster.node("review-b").host.sessions.getSessionSnapshot(channel)).toBeDefined();
+  });
+
+  it("DH06-03 refuses new work on an established connection while draining", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const gates = createGates();
+    const instrumented = instrumentStorage(cluster.storage, gates);
+    onCleanup(() => {
+      gates.releaseAll();
+      return Promise.resolve();
+    });
+    const a = await cluster.start("review-a", { storage: instrumented.storage });
+    await cluster.start("review-b");
+    const peer = await cluster.peer("review-a", "senior");
+    const channel = sessionUri("drain-existing");
+    const rejected = sessionUri("drain-new-work");
+    await peer.call("createSession", { channel });
+    const hold = gates.hold("transfer:before");
+    const draining = a.host.drain({ transferTo: "review-b" });
+    try {
+      await hold.reached;
+      expect(a.host.status().phase).toBe("draining");
+      const reply = await peer.request("createSession", { channel: rejected });
+      expect(reply.error).toEqual({ code: -32603, message: "Routed request unavailable" });
+      expect(a.host.sessions.getSessionSnapshot(rejected)).toBeUndefined();
+      expect(await instrumented.control.lease?.coordination?.locate({ sessionUri: rejected })).toBeUndefined();
+    } finally {
+      hold.release();
+      await draining;
+    }
+    expect(cluster.node("review-b").host.sessions.getSessionSnapshot(rejected)).toBeUndefined();
+  });
+
+  it("DH06-03 refuses new relayed work on an established peer link while draining", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const gates = createGates();
+    const instrumented = instrumentStorage(cluster.storage, gates);
+    onCleanup(() => {
+      gates.releaseAll();
+      return Promise.resolve();
+    });
+    const received: string[] = [];
+    const original = routingModule.createRelayListener;
+    const listener = vi.spyOn(routingModule, "createRelayListener").mockImplementation((options) => original({ ...options, beforeDispatch: (dispatch) => {
+      received.push(dispatch.method);
+      return options.beforeDispatch?.(dispatch);
+    } }));
+    let a: Awaited<ReturnType<typeof cluster.start>>;
+    try {
+      a = await cluster.start("review-a", { storage: instrumented.storage });
+    } finally {
+      listener.mockRestore();
+    }
+    const endpoint = cluster.endpoints.get("review-b");
+    if (!endpoint) throw new Error("Missing endpoint");
+    await cluster.start("review-b", { routing: { host: "127.0.0.1", port: Number(new URL(endpoint).port), endpoint, connect: gatedLinks(gates) } });
+    const owner = await cluster.peer("review-a", "senior");
+    const remote = await cluster.peer("review-b", "senior");
+    const channel = sessionUri("drain-relay");
+    await owner.call("createSession", { channel });
+    await remote.call("subscribe", { channel });
+    const ref = a.host.sessions.authorization?.getResource(channel);
+    if (!ref) throw new Error("Missing session");
+    const stored = await instrumented.control.lease?.sessions.get(ref);
+    const forward = gates.hold("forward:disposeSession");
+    const request = remote.request("disposeSession", { channel });
+    await forward.reached;
+    const hold = gates.hold("listOwned:before");
+    const draining = a.host.drain();
+    try {
+      await hold.reached;
+      forward.release();
+      const reply = await request;
+      expect(received).toContain("disposeSession");
+      expect(reply.error).toEqual({ code: -32603, message: "Routed request unavailable" });
+      expect(await instrumented.control.lease?.sessions.get(ref)).toEqual(stored);
+    } finally {
+      forward.release();
+      hold.release();
+      await draining;
+    }
   });
 
   it("spreads default drain across active members that serve the sessions", async () => {
