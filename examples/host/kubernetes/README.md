@@ -14,7 +14,8 @@ Nothing in the SDK calls the Kubernetes API.
 | [`single.yaml`](single.yaml) | Scenario A: one host, one derived namespace. |
 | [`replicated.yaml`](replicated.yaml) | Scenario B: two replicas of one host name. One is active, one is a standby. |
 | [`distributed.yaml`](distributed.yaml) | Scenario D: a StatefulSet of three hosts active in one shared namespace. |
-| [`acceptance.ts`](acceptance.ts) | Applies everything, creates the membership Secrets, and runs eleven checks. |
+| [`networkpolicy.yaml`](networkpolicy.yaml) | Ingress restrictions for distributed routing and PostgreSQL. |
+| [`acceptance.ts`](acceptance.ts) | Applies everything, creates the membership Secrets, and runs twelve checks. |
 
 Scenario C, independent namespaces, is the single or replicated manifest
 applied once per SDK namespace with a different `AHP_NAMESPACE_ID`.
@@ -35,12 +36,12 @@ applied once per SDK namespace with a different `AHP_NAMESPACE_ID`.
 
 ## Run it
 
-You need `kubectl`, a cluster, and the example image in that cluster. With
-minikube:
+You need `kubectl`, a cluster with a NetworkPolicy-enforcing CNI, and the
+example, PostgreSQL and probe images in that cluster. With minikube:
 
 ```sh
 docker compose -f examples/host/docker-compose.yaml build tools-a
-minikube image load ahp-multi-host-example:local postgres:17.12-bookworm
+minikube image load ahp-multi-host-example:local postgres:17.12-bookworm busybox:1.36.1
 pnpm exec vite-node examples/host/kubernetes/acceptance.ts
 ```
 
@@ -65,6 +66,7 @@ the results.
 | K9 | The single-host manifest runs one ready host with its derived namespace. |
 | K10 | A rolling update of the replicated host replaces both replicas and ends with one active pod, one standby and the session intact. |
 | K11 | Five pre-authorized identities scale 1→3→5→3; new sessions route and appear in the merged catalogue, and transfers to pod 0 advance their database ownership epochs before scale-down. |
+| K12 | An unauthorized pod cannot reach routing or PostgreSQL; a pod with the distributed host-set label can reach routing. |
 
 ## What to know before adapting these
 
@@ -92,8 +94,11 @@ the results.
 - The internal Service sets `publishNotReadyAddresses`. The coordination
   store decides which member may be dialled, not Kubernetes readiness.
 - The internal port must not be reachable by clients. Do not add it to an
-  Ingress or a public Service. Add a NetworkPolicy if your cluster enforces
-  them.
+  Ingress or a public Service. The example NetworkPolicy permits routing only
+  from pods with the distributed host-set label and PostgreSQL only from host
+  pods and the setup Job; it requires an enforcing CNI. Protect the ability to
+  create or relabel pods: labels are not authentication. Public port 8080 remains
+  open, and these policies do not restrict egress.
 - The example uses `ws:` between pods. For TLS, list `wss:` endpoints in the
   policy and set `requireTls`, `routing.tls` and `routing.clientTls` as the
   [guide](../../../docs/guides/multi-host.md#tls-between-hosts) describes.

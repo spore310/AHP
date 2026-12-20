@@ -6,10 +6,10 @@
  * readiness behaviour, the pod-name and pod-UID identity mapping, routing
  * between pods, pod replacement, failover of a replicated host and a rolling
  * restart. It needs `kubectl`, a cluster that can run the example image
- * (`ahp-multi-host-example:local`) and nothing else.
+ * (`ahp-multi-host-example:local`), PostgreSQL, and the `busybox:1.36.1` probe image.
  *
  *   docker compose -f examples/host/docker-compose.yaml build tools-a
- *   minikube image load ahp-multi-host-example:local postgres:17.12-bookworm
+ *   minikube image load ahp-multi-host-example:local postgres:17.12-bookworm busybox:1.36.1
  *   pnpm exec vite-node examples/host/kubernetes/acceptance.ts [--keep] [--json <file>]
  *
  * Set AHP_KUBE_CONTEXT to use a context other than the current one. Everything
@@ -179,7 +179,7 @@ const run = Date.now().toString(36);
 const appSession = sessionUri(`k8s-app-${run}`);
 const alpha = sessionUri(`k8s-alpha-${run}`);
 const beta = sessionUri(`k8s-beta-${run}`);
-const files = ["postgres.yaml", "setup.yaml", "single.yaml", "replicated.yaml", "distributed.yaml"];
+const files = ["postgres.yaml", "setup.yaml", "single.yaml", "replicated.yaml", "distributed.yaml", "networkpolicy.yaml"];
 
 try {
   await kubectl("apply", "-f", manifest("namespace.yaml"));
@@ -193,7 +193,7 @@ try {
   await ensureMembership("support-app", "ahp-namespace:support-app/default", [{ hostId: "support-app", maxInstances: 5 }]);
   await kubectl("apply", "-f", manifest("setup.yaml"));
   await kubectl("wait", "--for=condition=complete", "job/ahp-example-migrate", "--timeout=300s");
-  for (const file of ["single.yaml", "replicated.yaml", "distributed.yaml"]) await kubectl("apply", "-f", manifest(file));
+  for (const file of ["single.yaml", "replicated.yaml", "distributed.yaml", "networkpolicy.yaml"]) await kubectl("apply", "-f", manifest(file));
 
   await check("K2", "three distinct logical hosts become ready, and each pod name and pod UID is the SDK host and instance identity", async () => {
     await kubectl("rollout", "status", "statefulset/support-tools", "--timeout=300s");
@@ -497,6 +497,33 @@ try {
       assert.equal(subscribed.snapshot.state.lifecycle, "ready");
     });
   });
+
+  await check("K12", "network policy blocks unauthorized peers from routing and PostgreSQL while allowing a host-set peer", async () => {
+    const host = (await pods("support-tools")).find((pod) => pod.ready && pod.ip !== undefined);
+    const database = (await pods("postgres")).find((pod) => pod.ready && pod.ip !== undefined);
+    assert.ok(host?.ip && database?.ip);
+    const denied = `network-denied-${run}`;
+    const allowed = `network-allowed-${run}`;
+    try {
+      for (const [name, label] of [[denied, "app=network-probe"], [allowed, "app=support-tools"]]) {
+        assert.ok(name && label);
+        await kubectl("run", name, "--image=busybox:1.36.1", "--image-pull-policy=IfNotPresent", `--labels=${label}`, "--", "sleep", "3600");
+        await kubectl("wait", "--for=condition=ready", `pod/${name}`, "--timeout=120s");
+      }
+      const connect = async (name: string, address: string, port: string): Promise<string> => (await kubectl(
+        "exec", name, "--", "sh", "-c", "command -v nc >/dev/null || { echo no-nc >&2; exit 2; }; if nc -z -w 3 \"$1\" \"$2\" >/dev/null 2>&1; then echo open; else echo blocked rc=$?; fi",
+        "probe", address, port,
+      )).trim();
+      const allowedRouting = await connect(allowed, host.ip, "7000");
+      assert.equal(allowedRouting, "open", `allowed host-set peer must reach routing: ${allowedRouting}`);
+      const deniedRouting = await connect(denied, host.ip, "7000");
+      assert.match(deniedRouting, /^blocked rc=[1-9]/u, `unauthorized peer must not reach routing: ${deniedRouting}`);
+      const deniedDatabase = await connect(denied, database.ip, "5432");
+      assert.match(deniedDatabase, /^blocked rc=[1-9]/u, `unauthorized peer must not reach PostgreSQL: ${deniedDatabase}`);
+    } finally {
+      await kubectl("delete", "pod", denied, allowed, "--ignore-not-found", "--wait=false");
+    }
+  });
 } finally {
   for (const child of forwards) child.kill();
   if (!keep) await kubectl("delete", "namespace", namespace, "--wait=false").catch(() => undefined);
@@ -505,4 +532,4 @@ try {
 const failed = results.filter((result) => !result.ok);
 process.stdout.write(`\n${String(results.length - failed.length)} of ${String(results.length)} Kubernetes checks passed.\n`);
 if (jsonAt !== -1) writeFileSync(process.argv[jsonAt + 1] ?? "kubernetes-acceptance.json", JSON.stringify({ at: new Date().toISOString(), results }, undefined, 2));
-process.exitCode = failed.length === 0 && results.length === 11 ? 0 : 1;
+process.exitCode = failed.length === 0 && results.length === 12 ? 0 : 1;
