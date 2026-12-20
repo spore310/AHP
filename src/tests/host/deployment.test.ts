@@ -56,6 +56,8 @@ describe("deployment examples", () => {
     expect(replicated).toContain("subPath: support-app.json");
     // Several active hosts are distinct host names: a StatefulSet whose pod name is the host name.
     expect(distributed).toMatch(/kind: StatefulSet[\s\S]*serviceName: support-tools-internal\n\s+replicas: 3\n/u);
+    expect(distributed).toMatch(/updateStrategy:\s+type: RollingUpdate\s+rollingUpdate: \{ partition: 0 \}/u);
+    expect(distributed).toMatch(/apiVersion: policy\/v1\s+kind: PodDisruptionBudget\s+metadata:\s+name: support-tools\s+spec:\s+maxUnavailable: 1\s+selector:\s+matchLabels: \{ app: support-tools \}/u);
     expect(distributed).toMatch(/name: AHP_HOST_ID\s+valueFrom: \{ fieldRef: \{ fieldPath: metadata\.name \} \}/u);
     expect(distributed).toContain("{ name: AHP_HOST_MODE, value: distributed }");
     // The internal endpoint is the pod's stable DNS name on the headless Service, and is never the public Service.

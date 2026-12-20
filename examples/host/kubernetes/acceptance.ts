@@ -547,6 +547,111 @@ try {
     assert.equal((await kubectl("exec", "support-tools-1", "--", "node", "-e", plain, dns)).trim(), "refused");
   });
 
+  await check("K14", "a distributed rolling restart preserves readiness and complete-or-error client results", async () => {
+    const replicas = (await read<{ spec: { replicas: number } }>("get", "statefulset", "support-tools")).spec.replicas;
+    const initialPods = await pods("support-tools");
+    assert.equal(initialPods.filter((pod) => pod.ready && !pod.terminating).length, replicas);
+    const pdb = await read<{ status: { disruptionsAllowed: number; currentHealthy: number } }>("get", "pdb", "support-tools");
+    assert.equal(pdb.status.currentHealthy, replicas);
+    assert.ok(pdb.status.disruptionsAllowed >= 0 && pdb.status.disruptionsAllowed <= 1);
+
+    // Start one session per host and subscribe to all three; ownership may move during the rollout.
+    const created: string[] = [];
+    for (const pod of initialPods) {
+      const uri = sessionUri(`k8s-rollout-${pod.name}-${run}`);
+      await client(`pod/${pod.name}`, 8080, "senior", `k14-create-${pod.name}`, async (peer) => {
+        await peer.call("createSession", { channel: uri });
+      });
+      assert.deepEqual((await owners("support-tools", uri)).map((owner) => owner.pod), [pod.name]);
+      created.push(uri);
+    }
+    const list = async (peer: ExamplePeer): Promise<string[]> => {
+      const resources: string[] = [];
+      let cursor: string | undefined;
+      do {
+        const page: { items: { resource: string }[]; nextCursor?: string } = await peer.call("listSessions", { channel: "ahp-root://", limit: 50, ...(cursor === undefined ? {} : { cursor }) });
+        resources.push(...page.items.map((item) => item.resource));
+        cursor = page.nextCursor;
+      } while (cursor !== undefined);
+      return resources.sort();
+    };
+    const states = new Map<string, unknown>();
+    const catalogue = await client("service/support-tools", 80, "senior", `k14-before-${run}`, async (peer) => {
+      const resources = await list(peer);
+      assert.equal(new Set(resources).size, resources.length);
+      for (const uri of created) assert.ok(resources.includes(uri));
+      for (const uri of resources) {
+        const result = await peer.call<{ snapshot: { state: unknown } }>("subscribe", { channel: uri });
+        states.set(uri, result.snapshot.state);
+      }
+      return resources;
+    });
+    const attempts: { result: string; detail?: string }[] = [];
+    const samples: number[] = [];
+    let running = true;
+    let samplingError: unknown;
+    const sample = async (): Promise<void> => {
+      try {
+        while (running) {
+          samples.push((await pods("support-tools")).filter((pod) => pod.ready && !pod.terminating).length);
+          await delay(200);
+        }
+      } catch (error) { samplingError = error; }
+    };
+    const exercise = async (): Promise<void> => {
+      while (running) {
+        try {
+          await client("service/support-tools", 80, "senior", `k14-loop-${run}`, async (peer) => {
+            const resources = await list(peer);
+            // Keep assertions outside the error classification: partial success is never an allowed error.
+            assert.deepEqual(resources, catalogue, "partial or duplicate catalogue");
+            for (const uri of created) await peer.call("subscribe", { channel: uri });
+          });
+          attempts.push({ result: "success" });
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          if (error instanceof assert.AssertionError || !/(?:failed: -?\d+ |ECONNREFUSED|ECONNRESET|socket hang up|WebSocket is not open|Port-forward to .* ended|closed)/iu.test(detail)) {
+            attempts.push({ result: "invalid", detail });
+          } else attempts.push({ result: "error", detail });
+        }
+        await delay(200);
+      }
+    };
+    const sampler = sample();
+    const clients = exercise();
+    try {
+      await kubectl("rollout", "restart", "statefulset/support-tools");
+      await kubectl("rollout", "status", "statefulset/support-tools", "--timeout=420s");
+    } finally {
+      running = false;
+      await Promise.all([sampler, clients]);
+    }
+    process.stdout.write(`K14 attempts: ${JSON.stringify(attempts)}; failed attempts: ${String(attempts.filter((attempt) => attempt.result === "error").length)}\n`);
+    if (samplingError !== undefined) throw new Error("K14 readiness sampling failed", { cause: samplingError });
+    assert.ok(samples.length > 0 && attempts.length > 0, "rollout must have readiness samples and client attempts");
+    assert.ok(samples.every((count) => count >= replicas - 1), `ready samples: ${samples.join(",")}`);
+    assert.deepEqual(attempts.filter((attempt) => attempt.result === "invalid"), []);
+
+    const schema = namespaceSchemaName("ahp-namespace:support/shared");
+    assert.match(schema, /^[a-z_][a-z0-9_]*$/u);
+    const query = `SELECT coalesce(json_agg(row_to_json(s)), '[]'::json) FROM (SELECT session_uri, owner_host_id FROM "${schema}".sessions WHERE lifecycle_status <> 'retired') s`;
+    const output = await kubectl("exec", "deployment/postgres", "--", "sh", "-c",
+      "psql -X -v ON_ERROR_STOP=1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -At -c \"$1\"", "--", query);
+    const rows = parseUnknownJson(output) as { session_uri: string; owner_host_id: string }[];
+    await client("service/support-tools", 80, "senior", `k14-after-${run}`, async (peer) => {
+      assert.deepEqual(await list(peer), catalogue);
+      for (const uri of catalogue) {
+        const matching = rows.filter((row) => row.session_uri === uri);
+        assert.equal(matching.length, 1, `database owner of ${uri}`);
+        const serving = await owners("support-tools", uri);
+        assert.equal(serving.length, 1, `serving owner of ${uri}`);
+        assert.equal(serving[0]?.pod, matching[0]?.owner_host_id);
+        const result = await peer.call<{ snapshot: { state: unknown } }>("subscribe", { channel: uri });
+        assert.deepEqual(result.snapshot.state, states.get(uri), `state of ${uri}`);
+      }
+    });
+  });
+
   await check("K12", "network policy blocks unauthorized peers from routing and PostgreSQL while allowing a host-set peer", async () => {
     const host = (await pods("support-tools")).find((pod) => pod.ready && pod.ip !== undefined);
     const database = (await pods("postgres")).find((pod) => pod.ready && pod.ip !== undefined);
@@ -581,4 +686,4 @@ try {
 const failed = results.filter((result) => !result.ok);
 process.stdout.write(`\n${String(results.length - failed.length)} of ${String(results.length)} Kubernetes checks passed.\n`);
 if (jsonAt !== -1) writeFileSync(process.argv[jsonAt + 1] ?? "kubernetes-acceptance.json", JSON.stringify({ at: new Date().toISOString(), results }, undefined, 2));
-process.exitCode = failed.length === 0 && results.length === 13 ? 0 : 1;
+process.exitCode = failed.length === 0 && results.length === 14 ? 0 : 1;

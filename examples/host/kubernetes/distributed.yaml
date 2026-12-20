@@ -32,6 +32,9 @@ spec:
   serviceName: support-tools-internal
   replicas: 3
   podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: { partition: 0 }
   selector:
     matchLabels: { app: support-tools }
   template:
@@ -101,3 +104,12 @@ spec:
           secret: { secretName: support-tools-credentials }
         - name: tls
           secret: { secretName: support-tools-tls }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: support-tools
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app: support-tools }

@@ -13,9 +13,9 @@ Nothing in the SDK calls the Kubernetes API.
 | [`setup.yaml`](setup.yaml) | A Job that applies the migrations to one schema per SDK namespace. |
 | [`single.yaml`](single.yaml) | Scenario A: one host, one derived namespace. |
 | [`replicated.yaml`](replicated.yaml) | Scenario B: two replicas of one host name. One is active, one is a standby. |
-| [`distributed.yaml`](distributed.yaml) | Scenario D: a StatefulSet of three hosts active in one shared namespace. |
+| [`distributed.yaml`](distributed.yaml) | Scenario D: a StatefulSet of three hosts active in one shared namespace and a PodDisruptionBudget. |
 | [`networkpolicy.yaml`](networkpolicy.yaml) | Ingress restrictions for distributed routing and PostgreSQL. |
-| [`acceptance.ts`](acceptance.ts) | Applies everything, creates the membership and routing TLS Secrets, and runs thirteen checks. |
+| [`acceptance.ts`](acceptance.ts) | Applies everything, creates the membership and routing TLS Secrets, and runs fourteen checks. |
 
 Scenario C, independent namespaces, is the single or replicated manifest
 applied once per SDK namespace with a different `AHP_NAMESPACE_ID`.
@@ -69,6 +69,7 @@ are for short-lived runs only. `--json <file>` writes the results.
 | K11 | Five pre-authorized identities scale 1→3→5→3; new sessions route and appear in the merged catalogue, and transfers to pod 0 advance their database ownership epochs before scale-down. |
 | K12 | An unauthorized pod cannot reach routing or PostgreSQL; a pod with the distributed host-set label can reach routing. |
 | K13 | Cross-pod routing works over TLS; plaintext, an untrusted CA and a certificate name mismatch are refused. |
+| K14 | During a distributed rolling restart, sample readiness and exercise complete-or-error catalogues and subscriptions; afterwards compare ownership and state, and report failed client attempts. |
 
 ## What to know before adapting these
 
@@ -92,6 +93,11 @@ are for short-lived runs only. `--json <file>` writes the results.
   `maxInstances` in the policy to at least replicas, plus surge, plus the pods
   that may still be terminating. The example uses five. An instance beyond the
   limit is refused, exits, and is restarted by Kubernetes until one leaves.
+- The distributed StatefulSet uses `RollingUpdate` with partition 0; its
+  PodDisruptionBudget permits at most one voluntary eviction while all three
+  pods are ready. A budget does not constrain StatefulSet rolling updates or
+  involuntary failures. K14 samples readiness during the update rather than
+  claiming uninterrupted connections: in-flight connections may close.
 - `single` mode has no standby. Keep one replica and `strategy: Recreate`.
 - The internal Service sets `publishNotReadyAddresses`. The coordination
   store decides which member may be dialled, not Kubernetes readiness.
