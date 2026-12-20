@@ -28,6 +28,28 @@ const reconciled = async (cluster: Cluster, ...hostIds: string[]): Promise<void>
   for (const hostId of hostIds) await cluster.node(hostId).host.sessions.durability?.recoverOwned().catch(() => undefined);
 };
 describe("namespace events", () => {
+  it("T41 a reset reconciles a missed ownership transfer without another event", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const instrumented = instrumentStorage(cluster.storage, createGates());
+    const a = await cluster.start("review-a");
+    const b = await cluster.start("review-b", { storage: instrumented.storage });
+    const uri = sessionUri("reset-reconciles");
+    const writer = await cluster.peer("review-a", "senior");
+    await writer.call("createSession", { channel: uri });
+    await writer.call("subscribe", { channel: uri });
+    writer.notify("dispatchAction", title(uri, "Before reset"));
+    await sawTitle(writer, uri, "Before reset");
+    instrumented.control.captureEvents = true;
+    await a.host.transferSession(uri, "review-b");
+    expect(b.host.sessions.getSessionSnapshot(uri)).toBeUndefined();
+    const before = instrumented.control.calls.get("listRecoverable") ?? 0;
+    instrumented.control.deliver({ type: "reset" });
+    await eventually(() => b.host.sessions.getSessionSnapshot(uri), "reset restores the missed transfer");
+    expect(instrumented.control.calls.get("listRecoverable")).toBeGreaterThan(before);
+    expect(b.host.sessions.getSessionSnapshot(uri)?.state).toMatchObject({ lifecycle: "ready", title: "Before reset" });
+    expect(a.host.sessions.getSessionSnapshot(uri)).toBeUndefined();
+  });
+
   it("H6-03 duplicate, reordered and stale ownership events converge on the store without restoring a session twice", async () => {
     const cluster = await createCluster(["review-a", "review-b"], {}, false);
     const { gates, armed } = gatesFor();
@@ -104,6 +126,55 @@ describe("namespace events", () => {
 });
 
 describe("reconciliation", () => {
+  it("T45 suspends a transferred session after a failed restore and retries the same incarnation once", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const instrumented = instrumentStorage(cluster.storage, createGates());
+    let restores = 0;
+    const provider: SessionProvider = { ...mockProvider, restoreSession: () => {
+      restores += 1;
+      return restores === 1 ? Promise.reject(new Error("restore unavailable")) : Promise.resolve({ dispose() {} });
+    } };
+    const a = await cluster.start("review-a");
+    const b = await cluster.start("review-b", { storage: instrumented.storage, provider });
+    const added: string[] = [];
+    b.host.sessions.onCatalogueNotification((notification) => {
+      if (notification.method === "root/sessionAdded") added.push(notification.params.summary.resource);
+    });
+    const uri = sessionUri("failed-transfer-restore");
+    const senior = await cluster.peer("review-a", "senior");
+    await senior.call("createSession", { channel: uri });
+    await senior.call("subscribe", { channel: uri });
+    senior.notify("dispatchAction", title(uri, "Before transfer"));
+    await sawTitle(senior, uri, "Before transfer");
+    const ref = a.host.sessions.authorization?.getResource(uri);
+    if (ref === undefined) throw new Error("missing session identity");
+    const lease = instrumented.control.lease;
+    if (lease?.coordination === undefined) throw new Error("missing durable coordination");
+
+    // Withhold ownership hints so the test explicitly starts the recovery passes.
+    instrumented.control.captureEvents = true;
+    await a.host.transferSession(uri, "review-b");
+    await b.host.sessions.durability?.recoverOwned();
+    expect(restores).toBe(1);
+    expect(b.host.sessions.getSessionSnapshot(uri)).toBeUndefined();
+    expect(added).toEqual([]);
+    expect(await lease.coordination.locate({ sessionUri: uri })).toMatchObject({ session: ref, hostId: "review-b", lifecycle: "suspended" });
+    expect(await lease.sessions.get(ref)).toMatchObject({ ref, lifecycle: "suspended" });
+
+    expect(await b.host.sessions.durability?.recoverOwned()).toEqual([uri]);
+    expect(b.host.sessions.getSessionSnapshot(uri)?.state).toMatchObject({ title: "Before transfer", lifecycle: "ready" });
+    expect(b.host.sessions.authorization?.getResource(uri)).toEqual(ref);
+    expect(added).toEqual([uri]);
+    expect(await b.host.sessions.durability?.recoverOwned()).toEqual([]);
+    expect(restores).toBe(2);
+    expect(added).toEqual([uri]);
+    const writer = await cluster.peer("review-b", "senior", "recovered-writer");
+    await writer.call("subscribe", { channel: uri });
+    writer.notify("dispatchAction", title(uri, "After recovery"));
+    await sawTitle(writer, uri, "After recovery");
+    expect(b.host.sessions.getSessionSnapshot(uri)?.state.title).toBe("After recovery");
+  });
+
   it("H7-03 H6-10 a reconciliation pass that fails for one session still restores and announces the others, and the next pass finishes", async () => {
     const cluster = await createCluster(["review-a", "review-b"], {}, false);
     const { gates, armed } = gatesFor();

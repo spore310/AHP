@@ -149,6 +149,59 @@ export async function testHostCoordination(input: string): Promise<void> {
         await Promise.all([sender.end(), writer.end(), host.release()]);
       }
     }
+    // T41: a genuinely pruned gap resets a reader whose poll cursor has not advanced.
+    {
+      const schema = await createSchema();
+      const sql = new Pool({ connectionString: base.href, max: 2, options: `-c search_path=${schema}` });
+      const pruning = await createPostgresDurableStorage({ connectionString: base.href, schema, maxConnections: 2, eventRetentionMs: 1_000 })
+        .acquire("pruner", () => undefined, claim("pruner-1", { leaseMs: 60_000 }));
+      const reader = await createPostgresDurableStorage({ connectionString: base.href, schema, maxConnections: 2, eventPollMs: 600_000 })
+        .acquire("reader", () => undefined, claim("reader-1", { leaseMs: 60_000 }));
+      try {
+        assert.ok(reader.coordination);
+        const deliveries: HostEventDelivery[] = [];
+        const stop = reader.coordination.subscribeEvents((delivery) => {
+          deliveries.push(delivery);
+        });
+        try {
+          const insert = "INSERT INTO host_events (topic, kind, origin_host_id, occurred_at) VALUES ('work', $1, 'probe', clock_timestamp() - interval '10 seconds') RETURNING xact_id::text";
+          const first = await sql.query<{ xact_id: string }>(insert, ["gap-first"]);
+          await sql.query("SELECT pg_notify('ahp_host_events', 'x')");
+          await until(() => deliveries.some((delivery) => delivery.type === "event" && delivery.event.kind === "gap-first"), "reader consumes first event");
+          // No notification or periodic poll is sent while these separate transactions commit.
+          const pending: string[] = [];
+          for (let i = 0; i < 3; i++) {
+            const row = (await sql.query<{ xact_id: string }>(insert, [`gap-missed-${String(i)}`])).rows[0];
+            assert.ok(row);
+            pending.push(row.xact_id);
+          }
+          assert.ok(first.rows[0]);
+          assert.ok(BigInt(pending[0] ?? "0") > BigInt(first.rows[0].xact_id));
+          await until(async () => {
+            const state = (await sql.query<{ remaining: number; pruned: string }>(`SELECT
+              (SELECT count(*)::int FROM host_events WHERE kind LIKE 'gap-missed-%') AS remaining,
+              (SELECT pruned_through::text FROM host_event_retention) AS pruned`)).rows[0];
+            return state !== undefined && state.remaining === 0 && BigInt(state.pruned) >= BigInt(pending[2] ?? "0");
+          }, "real retention prunes the missed events and advances the watermark");
+          assert.equal(deliveries.filter((delivery) => delivery.type === "event" && delivery.event.kind.startsWith("gap-missed-")).length, 0);
+          await sql.query("INSERT INTO host_events (topic, kind, origin_host_id) VALUES ('work', 'gap-survivor', 'probe')");
+          const before = deliveries.length;
+          await sql.query("SELECT pg_notify('ahp_host_events', 'x')");
+          await until(() => deliveries.length > before, "reader detects retention gap");
+          assert.deepEqual(deliveries.slice(before), [{ type: "reset" }]);
+          await sql.query("INSERT INTO host_events (topic, kind, origin_host_id) VALUES ('work', 'gap-after-reset', 'probe')");
+          await sql.query("SELECT pg_notify('ahp_host_events', 'x')");
+          await until(() => deliveries.some((delivery) => delivery.type === "event" && delivery.event.kind === "gap-after-reset"), "reader continues after reset");
+          assert.equal(deliveries.some((delivery) => delivery.type === "event" && delivery.event.kind === "gap-survivor"), false);
+        } finally {
+          stop();
+        }
+      } finally {
+        await reader.release();
+        await pruning.release();
+        await sql.end();
+      }
+    }
     // H2-08: the PostgreSQL adapter implements the same transitions as the in-memory adapter.
     await assertHostCoordinationConformance(async () => {
       const schema = await createSchema();

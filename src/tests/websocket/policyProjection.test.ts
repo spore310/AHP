@@ -6,7 +6,7 @@ import { createReferenceAuthorizer, type ResourceRef } from "@authorization";
 import { createPolicyFactory } from "@authorization/policies";
 import { createResourceViews, projectSessionView, projectSessionViewAction, type ResourceViewRecipient, type ResourceViewOptions } from "@sessions/views";
 
-const fixture = (options: { reveal?: boolean; challenge?: boolean; admitted?: boolean; mandatory?: boolean; permission?: () => Promise<"allow" | "deny">; resolve?: ResourceViewOptions["resolve"] } = {}) => {
+const fixture = (options: { reveal?: boolean; challenge?: boolean; admitted?: boolean; mandatory?: boolean; measure?: boolean; permission?: () => Promise<"allow" | "deny">; resolve?: ResourceViewOptions["resolve"] } = {}) => {
   const policy = { id: "resource-read", revision: 1 };
   const mandatory = { id: "mandatory-read", revision: 1 };
   const sessionType = { key: "view-session", version: 1 };
@@ -45,6 +45,7 @@ const fixture = (options: { reveal?: boolean; challenge?: boolean; admitted?: bo
     },
   };
   const recipient: ResourceViewRecipient = { actor: context, signal: new AbortController().signal, current: () => true, fence: () => true };
+  const evaluate = options.measure === true ? vi.spyOn(registry, "evaluate") : undefined;
   const views = createResourceViews({ registry, policies, admitted: [options.admitted === false ? { id: "other", revision: 1 } : policy],
     resolve: options.resolve ?? (({ resource }) => ({ route: { origin: resource, targets: [resource] } })) }, source);
   const remove = (id: string): void => {
@@ -54,10 +55,30 @@ const fixture = (options: { reveal?: boolean; challenge?: boolean; admitted?: bo
     records.delete(id);
     revision++;
   };
-  return { registry, views, recipient, source, records, add, remove };
+  return { registry, views, recipient, source, records, add, remove, evaluate };
 };
 
 describe("P10 recipient view projections", () => {
+  it.each([300, 1000])("F18 measures root refresh for %i visible sessions", async (count) => {
+    const f = fixture({ measure: true });
+    for (let i = 0; i < count; i++) f.add(`measure-${String(i)}`, true);
+    if (f.evaluate === undefined) throw new Error("Missing authorization spy");
+    const times: number[] = [];
+    const calls: number[] = [];
+    for (let sample = 0; sample < 5; sample++) {
+      f.evaluate.mockClear();
+      const start = performance.now();
+      const snapshot = await f.views.snapshot(f.recipient, "ahp-root://");
+      times.push(performance.now() - start);
+      calls.push(f.evaluate.mock.calls.length);
+      expect(snapshot.value.state).toEqual({ agents: [], activeSessions: count });
+    }
+    times.sort((a, b) => a - b);
+    console.log(`F18 root refresh N=${String(count)}: p50=${(times[2] ?? 0).toFixed(2)}ms p95=${(times[4] ?? 0).toFixed(2)}ms authorize-calls=${String(calls[0])}`);
+    expect(calls).toEqual(Array.from({ length: 5 }, () => count));
+    expect(times[4]).toBeLessThan(30_000);
+  }, 180_000);
+
   it("F15 retries a root snapshot when a captured row is removed before its check", async () => {
     const entered = Promise.withResolvers<undefined>();
     const resume = Promise.withResolvers<undefined>();
