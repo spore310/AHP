@@ -340,15 +340,52 @@ describe("host topology capture", () => {
     expect(captureHostTopology(options({ hostId }, durable()))?.hostId).toBe(hostId);
   });
 
+  it("DH05-03 refuses an instance beyond its policy limit while admitting a pre-authorized unused host", async () => {
+    const storage = createMemoryDurableStorage();
+    const membership = createExampleMembership(defaultNamespaceId, [
+      { hostId, endpoint, maxInstances: 1 },
+      { hostId: "billing-app", endpoint: "ws://127.0.0.1:7555/", maxInstances: 1 },
+    ]);
+    const capture = (id: string, instanceId: string, advertised: string) => {
+      const credential = membership.credentials.get(id);
+      assert.ok(credential);
+      const captured = captureHostTopology(distributed({ hostId: id, instanceId, namespaceId: defaultNamespaceId, admission: { policy: membership.policy, credential },
+        routing: { ...routing, endpoint: advertised } }, { durability: { storage, hostId: id }, creationSecurity }));
+      assert.ok(captured);
+      return captured;
+    };
+    const first = capture(hostId, "first", endpoint);
+    const excess = capture(hostId, "excess", endpoint);
+    const unused = capture("billing-app", "unused", "ws://127.0.0.1:7555/");
+    const active = await storage.acquire(hostId, () => undefined, first.claim(runtime()));
+    try {
+      const refusal: unknown = await storage.acquire(hostId, () => undefined, excess.claim(runtime())).then(() => undefined, (error: unknown) => error);
+      expect(refusal).toBeInstanceOf(Error);
+      expect(refusal).toHaveProperty("message", "Durable operation unavailable.");
+      expect(refusal).not.toHaveProperty("code");
+      const second = await storage.acquire("billing-app", () => undefined, unused.claim(runtime()));
+      try {
+        expect((await active.coordination?.members())?.map((member) => [member.hostId, member.instanceId, member.role]).sort())
+          .toEqual([["billing-app", "unused", "active"], [hostId, "first", "active"]]);
+      } finally {
+        await second.release();
+      }
+    } finally {
+      await active.release();
+    }
+  });
+
   it("H1-10 rejects a membership policy that names another namespace", () => {
-    expect(() => captureHostTopology(replicated({ admission: admissionFor("ahp-namespace:support-app/production") }))).toThrow(/names another namespace/u);
+    expect(() => captureHostTopology(replicated({ admission: admissionFor("ahp-namespace:support-app/production") })))
+      .toThrow(new TypeError("Invalid host topology: the membership policy names another namespace."));
     expect(() => captureHostTopology(replicated({ namespace: "production" }))).toThrow(/names another namespace/u);
     expect(captureHostTopology(replicated({ namespace: "production", admission: admissionFor("ahp-namespace:support-app/production") }))?.namespaceId)
       .toBe("ahp-namespace:support-app/production");
   });
 
   it("H1-10 rejects an advertised routing endpoint the policy does not list for this host", () => {
-    expect(() => captureHostTopology(distributed({ routing: { ...routing, endpoint: "ws://127.0.0.1:7444/" } }))).toThrow(/endpoint is not listed/u);
+    expect(() => captureHostTopology(distributed({ routing: { ...routing, endpoint: "ws://127.0.0.1:7444/" } })))
+      .toThrow(new TypeError("Invalid host topology: the advertised endpoint is not listed for this host in the membership policy."));
     // Exact match only: an equivalent spelling is still another endpoint.
     expect(() => captureHostTopology(distributed({ routing: { ...routing, endpoint: "ws://127.0.0.1:7443" } }))).toThrow(/endpoint is not listed/u);
     // An endpoint listed for another member is not this host's endpoint.

@@ -63,6 +63,8 @@ export async function testHostCoordination(input: string): Promise<void> {
     await assertRemoteDelivery(base.href, await createSchema(), namespaceId);
     await assertDistributedRouting(base.href, await createSchema(), namespaceId);
     await assertHorizontalScaling(base.href, await createSchema(), namespaceId);
+    await assertHorizontalScaling(base.href, await createSchema(), "ahp-namespace:conformance/scenario-c-a", false,
+      { schema: await createSchema(), namespaceId: "ahp-namespace:conformance/scenario-c-b" });
     await assertReplicatedScaling(base.href, await createSchema(), namespaceId);
     await assertScaleSequence(base.href, await createSchema(), namespaceId);
     // Application-owned grants and registrations live beyond any one sender database connection.

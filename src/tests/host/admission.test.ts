@@ -84,7 +84,7 @@ describe("host admission membership", () => {
     const { admit, hostA, a } = createFixture();
     const outsider = generateHostCredential("host-d-key");
     expect(hostA.isMember("host-d")).toBe(false);
-    expect(() => admit("host-d", outsider.credential)).toThrow(/not a member/u);
+    expect(() => admit("host-d", outsider.credential)).toThrow(new TypeError("This host is not a member of the configured namespace."));
     // Holding a listed member's credential does not make another host name a member.
     expect(() => admit("host-d", a.credential)).toThrow(/not a member/u);
   });
@@ -94,7 +94,7 @@ describe("host admission membership", () => {
     // Another member's credential identifier with this host's own secret.
     expect(() => admit("host-a", { id: b.credential.id, secret: a.credential.secret })).toThrow(/not valid for this namespace member/u);
     // Another member's complete credential.
-    expect(() => admit("host-a", b.credential)).toThrow(/not valid for this namespace member/u);
+    expect(() => admit("host-a", b.credential)).toThrow(new TypeError("The host credential is not valid for this namespace member."));
     // This host's own identifier with another member's secret.
     expect(() => admit("host-a", { id: a.credential.id, secret: b.credential.secret })).toThrow(/not valid for this namespace member/u);
     expect(() => admit("host-a", () => b.credential)).toThrow(/not valid for this namespace member/u);

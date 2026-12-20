@@ -13,7 +13,8 @@ import { parseUnknownJson } from "@jsonrpc";
 import { createExampleMembership, ExamplePeer, freePort } from "../../../../../examples/host/support";
 
 /** Independent-process scaling evidence in a fresh PostgreSQL schema. */
-export async function assertHorizontalScaling(connectionString: string, schema: string, namespaceId: string, sequence = false): Promise<void> {
+export async function assertHorizontalScaling(connectionString: string, schema: string, namespaceId: string, sequence = false,
+  other?: { schema: string; namespaceId: string }): Promise<void> {
   const leaseMs = 1_500;
   // The shared-host sweep and membership cache each run for 2,000 ms (server/helpers.ts, routing/router.ts).
   const sweepMs = 2_000;
@@ -21,6 +22,7 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
   const resetBoundMs = leaseMs + joinBoundMs;
   const sql = new Pool({ connectionString, max: 3, options: `-c search_path=${schema}` });
   const directory = await mkdtemp(join(tmpdir(), "ahp-scaling-"));
+  const directories = [directory];
   const files: string[] = [];
   const cleanup: (() => Promise<void>)[] = [];
   const scenario = async (id: string, run: () => Promise<void>): Promise<void> => {
@@ -55,8 +57,8 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
       });
     }), `port ${String(port)} ready`);
   };
-  const save = async (name: string, data: unknown): Promise<string> => {
-    const path = join(directory, name);
+  const save = async (name: string, data: unknown, targetDirectory = directory): Promise<string> => {
+    const path = join(targetDirectory, name);
     await writeFile(path, JSON.stringify(data), { flag: "wx", mode: 0o600 });
     files.push(path);
     return path;
@@ -72,12 +74,14 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
     await save("policy.json", membership.policy);
     const credentials = new Map<string, string>();
     for (const node of nodes) credentials.set(node.hostId, await save(`${node.hostId}.json`, membership.credentials.get(node.hostId)));
-    const start = async (node: (typeof nodes)[number], maxLinks?: number) => {
+    const local = { schema, namespaceId, directory, credentials, nodes, sql };
+    type NamespaceFixture = typeof local;
+    const start = async (node: (typeof nodes)[number], maxLinks?: number, target: NamespaceFixture = local) => {
       const controlPort = await freePort();
       const child = spawn(process.execPath, [createRequire(import.meta.url).resolve("vite-node/cli"), "examples/host/node.ts"], {
         windowsHide: true, stdio: ["ignore", "pipe", "ignore", "ipc"], env: { ...process.env, AHP_HOST_MODE: "distributed",
-          AHP_HOST_ID: node.hostId, AHP_NAMESPACE_ID: namespaceId, AHP_DATABASE_URL: connectionString, AHP_DATABASE_SCHEMA: schema,
-          AHP_MEMBERSHIP_DIR: directory, AHP_CREDENTIAL_FILE: credentials.get(node.hostId), AHP_ROUTING_HOST: "127.0.0.1", AHP_ROUTING_ENDPOINT: node.endpoint,
+          AHP_HOST_ID: node.hostId, AHP_NAMESPACE_ID: target.namespaceId, AHP_DATABASE_URL: connectionString, AHP_DATABASE_SCHEMA: target.schema,
+          AHP_MEMBERSHIP_DIR: target.directory, AHP_CREDENTIAL_FILE: target.credentials.get(node.hostId), AHP_ROUTING_HOST: "127.0.0.1", AHP_ROUTING_ENDPOINT: node.endpoint,
           AHP_ROUTING_PORT: String(node.routingPort), AHP_PUBLIC_HOST: "127.0.0.1", AHP_PUBLIC_PORT: "0", AHP_CONTROL_HOST: "127.0.0.1",
           AHP_CONTROL_PORT: String(controlPort), AHP_ADOPTION: "manual", AHP_DATABASE_POOL: "4", AHP_LEASE_MS: String(leaseMs), AHP_EVENT_POLL_MS: "100",
           ...(maxLinks === undefined ? {} : { AHP_EXAMPLE_MAX_LINKS: String(maxLinks) }) },
@@ -140,18 +144,24 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
         }
       }
     };
-    const refused = async (id: string, hostId: string, credentialId: string, configuredNamespace = namespaceId): Promise<void> => {
+    const refused = async (id: string, hostId: string, credentialId: string, configuredNamespace = namespaceId, wrongEndpoint = false,
+      target: NamespaceFixture = local, credentialFile = target.credentials.get(credentialId)): Promise<void> => {
       const instanceId = `refused-${id}`;
       const publicPort = await freePort();
       const routingPort = await freePort();
       const controlPort = await freePort();
-      const count = (await sql.query<{ count: number }>("SELECT count(*)::int AS count FROM sessions")).rows[0]?.count;
-      const configured = nodes.find((node) => node.hostId === hostId);
+      const counts = async () => (await target.sql.query<{ members: number; events: number; sessions: number; hosts: number; namespaces: number; event_max: string; policy_revision: string | null }>(
+        `SELECT (SELECT count(*)::int FROM host_members) AS members, (SELECT count(*)::int FROM host_events) AS events,
+          (SELECT count(*)::int FROM sessions) AS sessions, (SELECT count(*)::int FROM host_state) AS hosts,
+          (SELECT count(*)::int FROM host_namespaces) AS namespaces, (SELECT coalesce(max(seq),0)::text FROM host_events) AS event_max,
+          (SELECT policy_revision::text FROM host_namespaces) AS policy_revision`)).rows[0];
+      const before = await counts();
+      const configured = target.nodes.find((node) => node.hostId === hostId);
       const child = spawn(process.execPath, [createRequire(import.meta.url).resolve("vite-node/cli"), "examples/host/node.ts"], {
         windowsHide: true, stdio: ["ignore", "ignore", "ignore"], env: { ...process.env, AHP_HOST_MODE: "distributed",
           AHP_HOST_ID: hostId, AHP_INSTANCE_ID: instanceId, AHP_NAMESPACE_ID: configuredNamespace, AHP_DATABASE_URL: connectionString,
-          AHP_DATABASE_SCHEMA: schema, AHP_MEMBERSHIP_DIR: directory, AHP_CREDENTIAL_FILE: credentials.get(credentialId),
-          AHP_ROUTING_HOST: "127.0.0.1", AHP_ROUTING_ENDPOINT: configured?.endpoint ?? `ws://127.0.0.1:${String(routingPort)}/`,
+          AHP_DATABASE_SCHEMA: target.schema, AHP_MEMBERSHIP_DIR: target.directory, AHP_CREDENTIAL_FILE: credentialFile,
+          AHP_ROUTING_HOST: "127.0.0.1", AHP_ROUTING_ENDPOINT: wrongEndpoint ? `ws://127.0.0.1:${String(routingPort)}/` : configured?.endpoint ?? `ws://127.0.0.1:${String(routingPort)}/`,
           AHP_ROUTING_PORT: String(routingPort), AHP_PUBLIC_HOST: "127.0.0.1", AHP_PUBLIC_PORT: String(publicPort),
           AHP_CONTROL_HOST: "127.0.0.1", AHP_CONTROL_PORT: String(controlPort), AHP_ADOPTION: "manual", AHP_DATABASE_POOL: "4",
           AHP_LEASE_MS: String(leaseMs), AHP_EVENT_POLL_MS: "100" },
@@ -165,10 +175,79 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
         throw new Error(`${id} did not exit`);
       })]);
       assert.notEqual(result[0], 0, `${id} refused`);
-      assert.equal((await sql.query("SELECT 1 FROM host_members WHERE host_id=$1 AND instance_id=$2 AND role='active' AND lease_expires_at>clock_timestamp()", [hostId, instanceId])).rowCount, 0);
+      assert.equal((await target.sql.query("SELECT 1 FROM host_members WHERE host_id=$1 AND instance_id=$2 AND role='active' AND lease_expires_at>clock_timestamp()", [hostId, instanceId])).rowCount, 0);
       await assert.rejects(ExamplePeer.connect(`ws://127.0.0.1:${String(publicPort)}`, "senior"));
-      assert.equal((await sql.query<{ count: number }>("SELECT count(*)::int AS count FROM sessions")).rows[0]?.count, count);
+      assert.deepEqual(await counts(), before, `${id} leaves durable row counts unchanged`);
     };
+    if (other !== undefined) {
+      await scenario("DH05-09 scenario C", async () => {
+        const otherDirectory = await mkdtemp(join(tmpdir(), "ahp-scaling-c-"));
+        directories.push(otherDirectory);
+        const otherSql = new Pool({ connectionString, max: 3, options: `-c search_path=${other.schema}` });
+        cleanup.push(() => otherSql.end());
+        await otherSql.query(await readFile(new URL("../../../../../examples/host/application-authority.sql", import.meta.url), "utf8"));
+        const otherNodes = await Promise.all(nodes.slice(0, 2).map(async (node) => {
+          const routingPort = await freePort();
+          return { ...node, routingPort, endpoint: `ws://127.0.0.1:${String(routingPort)}/` };
+        }));
+        const otherMembership = createExampleMembership(other.namespaceId, otherNodes);
+        await save("policy.json", otherMembership.policy, otherDirectory);
+        const otherCredentials = new Map<string, string>();
+        for (const node of otherNodes) otherCredentials.set(node.hostId, await save(`${node.hostId}.json`, otherMembership.credentials.get(node.hostId), otherDirectory));
+        const remote: NamespaceFixture = { ...other, directory: otherDirectory, credentials: otherCredentials, nodes: otherNodes, sql: otherSql };
+        const [a1, a2] = nodes;
+        const [b1, b2] = otherNodes;
+        assert.ok(a1 && a2 && b1 && b2);
+        const hostA1 = await start(a1);
+        await start(a2);
+        const hostB1 = await start(b1, undefined, remote);
+        await start(b2, undefined, remote);
+        const writerA = await connect(hostA1.url, "senior");
+        const writerB = await connect(hostB1.url, "senior");
+        const channel = "ahp-session:/scenario-c-shared";
+        for (const writer of [writerA, writerB]) {
+          await writer.call("createSession", { channel });
+          await writer.call("subscribe", { channel });
+          await writer.call("createSession", { channel: "ahp-session:/scenario-c-page" });
+        }
+        const change = async (writer: ExamplePeer, target: Pool, seq: number, title: string) => {
+          writer.notify("dispatchAction", { channel, clientSeq: seq, action: { type: "session/titleChanged", title } });
+          await until(async () => (await target.query<{ title: string }>("SELECT durable_state->>'title' AS title FROM sessions WHERE session_uri=$1", [channel])).rows[0]?.title === title, `title ${title}`);
+        };
+        await change(writerA, sql, 1, "namespace A title");
+        await change(writerB, otherSql, 1, "namespace B title");
+        const instances = await Promise.all([sql, otherSql].map(async (pool) => (await pool.query<{ id: string }>("SELECT session_instance_id::text AS id FROM sessions WHERE session_uri=$1", [channel])).rows[0]?.id));
+        assert.ok(instances[0] && instances[1]);
+        assert.notEqual(instances[0], instances[1]);
+        await delay(sweepMs + 100);
+        type Page = { items: { resource: string; title: string }[]; nextCursor?: string };
+        for (const [writer, title] of [[writerA, "namespace A title"], [writerB, "namespace B title"]] as const) {
+          const page = await writer.call<Page>("listSessions", { channel: "ahp-root://" });
+          assert.deepEqual(page.items.map((item) => item.resource).sort(), ["ahp-session:/scenario-c-page", channel].sort());
+          assert.equal(page.items.find((item) => item.resource === channel)?.title, title);
+          assert.ok(!JSON.stringify(page).includes(title === "namespace A title" ? "namespace B title" : "namespace A title"));
+        }
+        const watcher = await connect(hostA1.url, "observer");
+        await watcher.call("subscribe", { channel });
+        await change(writerA, sql, 2, "namespace A update");
+        await watcher.wait(() => watcher.actions(channel).find((frame) => frame.action.title === "namespace A update"), 5_000, "namespace A update");
+        const before = watcher.frames.length;
+        await change(writerB, otherSql, 2, "namespace B update");
+        await delay(500);
+        assert.equal(watcher.closed, false);
+        assert.ok(!JSON.stringify(watcher.frames.slice(before)).includes("namespace B update"));
+        const first = await writerA.call<Page>("listSessions", { channel: "ahp-root://", limit: 1 });
+        assert.ok(first.nextCursor);
+        const otherA = await connect(hostA1.url, "senior");
+        for (const peer of [otherA, writerB]) {
+          const reply = await peer.request("listSessions", { channel: "ahp-root://", limit: 1, cursor: first.nextCursor });
+          assert.deepEqual(reply.error, { code: -32602, message: "Cursor expired" }, `foreign cursor reply ${JSON.stringify(reply)}`);
+          assert.equal(reply.result, undefined);
+        }
+        await refused("foreign-credential", b1.hostId, a1.hostId, other.namespaceId, false, remote, credentials.get(a1.hostId));
+      });
+      return;
+    }
     if (sequence) {
       await scenario("DH05-04", async () => {
         const budget = await sql.query<{ available: number }>(
@@ -287,6 +366,7 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
       await refused("max-instances", bConfig.hostId, bConfig.hostId);
       await refused("wrong-key", aConfig.hostId, bConfig.hostId);
       await refused("namespace", aConfig.hostId, aConfig.hostId, "ahp-namespace:conformance/other");
+      await refused("wrong-endpoint", cConfig.hostId, cConfig.hostId, namespaceId, true);
     });
     await scenario("DH05-06", async () => {
       c = await start(cConfig);
@@ -380,7 +460,7 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
     for (const close of cleanup.reverse()) await close().catch(() => undefined);
     await sql.end();
     for (const file of files) await unlink(file);
-    await rmdir(directory);
+    for (const path of directories.reverse()) await rmdir(path);
   }
 }
 
