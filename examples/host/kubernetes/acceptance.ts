@@ -756,7 +756,8 @@ try {
     const previous = Number(await sql(`SELECT policy_revision FROM "${schema}".host_namespaces`));
     const revision = Math.max(Date.now(), previous + 1);
     assert.ok(Number.isSafeInteger(previous) && Number.isSafeInteger(revision) && revision > previous);
-    // One ordinal is replaced at a time; allow an old terminating instance and its replacement.
+    // Replace-one overlap: see "Size maxInstances for a rollout" in docs/guides/multi-host.md.
+    // Membership capacity does not permit two active owners of the same host ID.
     const maxInstances = 2;
     const list = async (peer: ExamplePeer): Promise<string[]> => {
       const resources: string[] = [];

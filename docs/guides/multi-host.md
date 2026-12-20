@@ -90,6 +90,25 @@ const policy = {
 - Set `requireTls: true` to refuse `ws:` endpoints and to require TLS on the
   internal listener.
 
+### Size `maxInstances` for a rollout
+
+`maxInstances` limits live admitted membership rows **per logical host ID**,
+including active, draining and starting or standby instances. To admit a
+replacement before the old membership is released or expires, allow at least
+`existing admitted instances + replacements started before release`. For one
+existing instance and a replace-one rollout, that is `1 + 1 = 2`. For a
+Deployment whose instances all share one host ID, account for all existing
+admitted replicas plus the maximum surge targeting that ID; `1 + N` applies
+only when there is one existing instance and up to `N` replacements overlap.
+The rollout settings and termination timing determine the actual overlap.
+
+This limit does not grant ownership. In distributed mode only one instance of
+an ID can hold its ownership lock; a replacement that joins while that lock is
+held is refused and exits, even with spare membership capacity. A supervisor
+must retry after the old instance drains and releases its membership and lock,
+or after failure recovery releases the lock and the membership expires. Raising
+`maxInstances` never makes two instances of that distributed host active.
+
 ## Active-passive replicas
 
 ```ts

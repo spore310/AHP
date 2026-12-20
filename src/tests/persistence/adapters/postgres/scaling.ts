@@ -89,12 +89,12 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
           ...(maxLinks === undefined ? {} : { AHP_EXAMPLE_MAX_LINKS: String(maxLinks) }) },
       });
       const exited = once(child, "exit");
-      const stop = async () => {
+      const stop = async (graceful = false) => {
         if (child.exitCode !== null || child.signalCode !== null) {
           await exited;
           return;
         }
-        if (!sequence) {
+        if (!sequence && !graceful) {
           child.kill();
           await exited;
           return;
@@ -190,7 +190,7 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
         await otherSql.query(await readFile(new URL("../../../../../examples/host/application-authority.sql", import.meta.url), "utf8"));
         const otherNodes = await Promise.all(nodes.slice(0, 2).map(async (node) => {
           const routingPort = await freePort();
-          return { ...node, routingPort, endpoint: `ws://127.0.0.1:${String(routingPort)}/` };
+          return { ...node, hostId: `namespace-b-${node.hostId}`, routingPort, endpoint: `ws://127.0.0.1:${String(routingPort)}/` };
         }));
         const otherMembership = createExampleMembership(other.namespaceId, otherNodes);
         await save("policy.json", otherMembership.policy, otherDirectory);
@@ -218,20 +218,38 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
         };
         await change(writerA, sql, 1, "namespace A title");
         await change(writerB, otherSql, 1, "namespace B title");
+        // A's existing connection and the shared URI act only on A, not on B's namesake session.
+        const bBefore = (await otherSql.query("SELECT session_instance_id,owner_host_id,ownership_epoch,durable_state FROM sessions WHERE session_uri=$1", [channel])).rows;
+        await change(writerA, sql, 2, "namespace A isolated update");
+        assert.deepEqual((await otherSql.query("SELECT session_instance_id,owner_host_id,ownership_epoch,durable_state FROM sessions WHERE session_uri=$1", [channel])).rows, bBefore);
+        for (const [pool, expectedNamespace, expectedHosts] of [[sql, namespaceId, nodes], [otherSql, other.namespaceId, otherNodes]] as const) {
+          assert.deepEqual((await pool.query<{ namespace_id: string }>("SELECT namespace_id FROM host_namespaces")).rows, [{ namespace_id: expectedNamespace }]);
+          const hostIds = expectedHosts.map((node) => node.hostId).sort();
+          const members = (await pool.query<{ host_id: string }>("SELECT host_id FROM host_members WHERE role='active' AND lease_expires_at>clock_timestamp() ORDER BY host_id")).rows;
+          assert.deepEqual(members.map((row) => row.host_id), hostIds.slice(0, 2).sort());
+          const owners = (await pool.query<{ owner_host_id: string; ownership_epoch: string }>("SELECT owner_host_id,ownership_epoch::text FROM sessions")).rows;
+          assert.equal(owners.length, 2);
+          assert.ok(owners.every((row) => hostIds.includes(row.owner_host_id) && BigInt(row.ownership_epoch) > 0n));
+          const states = (await pool.query<{ host_id: string }>("SELECT host_id FROM host_state")).rows;
+          assert.ok(states.every((row) => hostIds.includes(row.host_id)));
+        }
+        const ownerA = (await sql.query<{ owner_host_id: string }>("SELECT owner_host_id FROM sessions WHERE session_uri=$1", [channel])).rows[0];
+        const ownerB = (await otherSql.query<{ owner_host_id: string }>("SELECT owner_host_id FROM sessions WHERE session_uri=$1", [channel])).rows[0];
+        assert.notEqual(ownerA?.owner_host_id, ownerB?.owner_host_id);
         const instances = await Promise.all([sql, otherSql].map(async (pool) => (await pool.query<{ id: string }>("SELECT session_instance_id::text AS id FROM sessions WHERE session_uri=$1", [channel])).rows[0]?.id));
         assert.ok(instances[0] && instances[1]);
         assert.notEqual(instances[0], instances[1]);
         await delay(sweepMs + 100);
         type Page = { items: { resource: string; title: string }[]; nextCursor?: string };
-        for (const [writer, title] of [[writerA, "namespace A title"], [writerB, "namespace B title"]] as const) {
+        for (const [writer, title] of [[writerA, "namespace A isolated update"], [writerB, "namespace B title"]] as const) {
           const page = await writer.call<Page>("listSessions", { channel: "ahp-root://" });
           assert.deepEqual(page.items.map((item) => item.resource).sort(), ["ahp-session:/scenario-c-page", channel].sort());
           assert.equal(page.items.find((item) => item.resource === channel)?.title, title);
-          assert.ok(!JSON.stringify(page).includes(title === "namespace A title" ? "namespace B title" : "namespace A title"));
+          assert.ok(!JSON.stringify(page).includes(title === "namespace A isolated update" ? "namespace B title" : "namespace A isolated update"));
         }
         const watcher = await connect(hostA1.url, "observer");
         await watcher.call("subscribe", { channel });
-        await change(writerA, sql, 2, "namespace A update");
+        await change(writerA, sql, 3, "namespace A update");
         await watcher.wait(() => watcher.actions(channel).find((frame) => frame.action.title === "namespace A update"), 5_000, "namespace A update");
         const before = watcher.frames.length;
         await change(writerB, otherSql, 2, "namespace B update");
@@ -333,7 +351,7 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
     const aSession = "ahp-session:/scale-a";
     const bSession = "ahp-session:/scale-b";
     await scenario("DH05-01", async () => {
-      a = await start(aConfig);
+      a = await start(aConfig, undefined, local, true);
       b = await start(bConfig, undefined, local, true);
       writerA = await connect(a.url, "senior");
       await writerA.call("createSession", { channel: aSession });
@@ -355,6 +373,34 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
       assert.notEqual(after.instance_id, before.instance_id);
       assert.notEqual(after.generation, before.generation);
       assert.equal((await sql.query<{ owner_host_id: string }>("SELECT owner_host_id FROM sessions WHERE session_uri=$1", [bSession])).rows[0]?.owner_host_id, bConfig.hostId);
+    });
+    await scenario("DH05-08 maxInstances", async () => {
+      const generation = async (): Promise<string> => (await sql.query<{ last_value: string }>("SELECT last_value::text FROM host_member_generation_seq")).rows[0]?.last_value ?? "0";
+      const beforeOne = await generation();
+      const oneStarted = Date.now();
+      await refused("capacity-one", bConfig.hostId, bConfig.hostId);
+      assert.equal(await generation(), beforeOne, "capacity one refused before membership insertion");
+      assert.ok(Date.now() - oneStarted < 30_000, "capacity-one replacement exits without waiting");
+      const beforeTwo = await generation();
+      const twoStarted = Date.now();
+      await refused("capacity-two", aConfig.hostId, aConfig.hostId);
+      assert.ok(BigInt(await generation()) > BigInt(beforeTwo), "capacity two inserted a membership before the ownership lock refused it");
+      assert.ok(Date.now() - twoStarted < 30_000, "capacity-two replacement exits without waiting");
+      const live = async () => (await sql.query<{ instance_id: string; role: string }>("SELECT instance_id,role FROM host_members WHERE host_id=$1 AND lease_expires_at>clock_timestamp() ORDER BY instance_id", [aConfig.hostId])).rows;
+      assert.deepEqual((await live()).map((row) => row.role), ["active"]);
+      const old = (await live())[0];
+      assert.ok(old);
+      const releasedAt = Date.now();
+      await a.stop(true);
+      assert.equal((await live()).length, 0, "drain releases the old membership");
+      a = await start(aConfig);
+      const replacementAt = Date.now();
+      const after = await live();
+      assert.equal(after.length, 1);
+      assert.equal(after[0]?.role, "active");
+      assert.notEqual(after[0].instance_id, old.instance_id);
+      process.stdout.write(`DH05-08 replacement gap: ${String(replacementAt - releasedAt)} ms (stop requested to replacement ready)\n`);
+      writerA = await connect(a.url, "senior");
     });
     await scenario("DH05-02 distributed", async () => {
       await refused("same-id", aConfig.hostId, aConfig.hostId);
