@@ -58,6 +58,38 @@ afterEach(async () => {
 });
 
 describe("SDK host baseline", () => {
+  it("DH06-08 reports unsupported SDK reconnect and permits explicit snapshot resynchronization", async () => {
+    const { host, sessionHeader } = await createToolPolicyHost([], { protectedViews: true, creatorView: true,
+      roles: { creator: ["discover"] } });
+    hosts.push(host);
+    const address = await host.start();
+    const url = `ws://127.0.0.1:${String(address.port)}/capacity`;
+    const initial = await openClient(url, "reconcile-client");
+    const channel = `${SESSION_URI_PREFIX}sdk-reconcile`;
+    await initial.request("createSession", { channel, config: { "x-ahp-session-type": sessionHeader } });
+    const { subscription } = await initial.subscribe(channel);
+    await host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: ACTION_TYPE_SESSION_TITLE_CHANGED, title: "Before disconnect" } });
+    const observed = await subscription.next();
+    if (observed.done || observed.value.type !== "action") throw new Error("Expected the initial action");
+    const cursor = observed.value.params.serverSeq;
+    await initial.shutdown();
+    for (const [index, title] of ["Missed one", "Missed two"].entries()) {
+      await host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: index + 2, action: { type: ACTION_TYPE_SESSION_TITLE_CHANGED, title } });
+    }
+    const fresh = new AhpClient(await connectPolicyTransport(url, "creator"));
+    clients.push(fresh);
+    fresh.connect();
+    await expect(fresh.reconnect({ clientId: "reconcile-client", lastSeenServerSeq: cursor, subscriptions: [channel] }))
+      .rejects.toMatchObject({ code: -32600, message: "RPC error -32600: Connection not initialized" });
+    // AhpClient.reconnect only reports the error; the caller must explicitly initialize and resubscribe.
+    await fresh.initialize({ clientId: "reconcile-client", protocolVersions: ["1.0.0"] });
+    const resync = await fresh.subscribe(channel);
+    const snapshot = resync.result.snapshot;
+    if (snapshot === undefined) throw new Error("Expected a resynchronization snapshot");
+    expect(snapshot.state).toMatchObject({ title: "Missed two" });
+    expect(snapshot.fromSeq).toBeGreaterThan(cursor);
+  });
+
   it("lets two SDK clients observe the same created session and one rename", async () => {
     const { host, sessionHeader } = await createToolPolicyHost([], { protectedViews: true, creatorView: true,
       roles: { creator: ["discover"] } });

@@ -589,6 +589,49 @@ describe("delivery races", () => {
     expect(staleCatalogue.attempts).toBe(3);
   }, 15_000);
 
+  it("DH06-08 holds later sessions behind an earlier remote action on one connection", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const { gates, armed } = gatesFor();
+    const ingress = await cluster.start("review-a", { routing: routingFor(cluster, "review-a", { connect: gatedLinks(gates) }) });
+    await cluster.start("review-b");
+    armed();
+    const alpha = sessionUri("ordering-owner-a");
+    const beta = sessionUri("ordering-owner-b");
+    const writerA = await cluster.peer("review-a", "senior", "writer-a");
+    const writerB = await cluster.peer("review-b", "senior", "writer-b");
+    await writerA.call("createSession", { channel: alpha });
+    await writerB.call("createSession", { channel: beta });
+    await writerA.call("subscribe", { channel: alpha });
+    await writerB.call("subscribe", { channel: beta });
+    const watcher = await cluster.peer("review-a", "observer", "ordering-watcher");
+    await watcher.call("subscribe", { channel: alpha });
+    await watcher.call("subscribe", { channel: beta });
+    const hold = gates.hold("reply:x-ahp-host/delivery/admit");
+    for (let i = 1; i <= 3; i++) {
+      writerB.notify("dispatchAction", title(beta, `B${String(i)}`, i));
+      await sawTitle(writerB, beta, `B${String(i)}`);
+      if (i === 1) await hold.reached;
+      writerA.notify("dispatchAction", title(alpha, `A${String(i)}`, i));
+      await sawTitle(writerA, alpha, `A${String(i)}`);
+    }
+    // The ingress has accepted all six actions into its gate while B1's admission reply is held.
+    await eventually(() => ingress.host.routingStats().held >= 6 ? true : undefined, "both sessions retained in the gate");
+    expect(watcher.actions()).toEqual([]);
+    hold.release();
+    await sawTitle(watcher, alpha, "A3");
+    await sawTitle(watcher, beta, "B3");
+    const all = watcher.actions().map((action) => action.serverSeq);
+    expect(all).toHaveLength(6);
+    expect(all.every((seq, index) => index === 0 || seq > (all[index - 1] ?? 0))).toBe(true);
+    expect(watcher.actions().slice(0, 2).map((action) => action.channel)).toEqual([beta, alpha]);
+    for (const [uri, writer] of [[alpha, writerA], [beta, writerB]] as const) {
+      const received = watcher.actions(uri).map((action) => action.serverSeq);
+      expect(received).toEqual(writer.actions(uri).map((action) => action.serverSeq));
+      expect(received).toHaveLength(3);
+      expect(received.every((seq, index) => index === 0 || seq > (received[index - 1] ?? 0))).toBe(true);
+    }
+  }, 15_000);
+
   it("DH02-09 advances after refusing an old subscription generation", async () => {
     const cluster = await phase("create cluster", createCluster(["review-a", "review-b"], {}, false));
     const { gates, armed } = gatesFor();
@@ -609,6 +652,8 @@ describe("delivery races", () => {
     await phase("subscribe watcher alpha", watcher.call("subscribe", { channel: alpha }));
     await phase("subscribe watcher beta", watcher.call("subscribe", { channel: beta }));
     await phase("subscribe watcher remote", watcher.call("subscribe", { channel: remoteUri }));
+    await eventually(() => owner.host.status().retainedBytes === 0 ? true : undefined, "retained bytes baseline");
+    const baseline = owner.host.status().retainedBytes;
     const hold = gates.hold("forward:x-ahp-host/sync");
     writer.notify("dispatchAction", title(alpha, "Old generation"));
     await phase("sync held", hold.reached);
@@ -618,6 +663,7 @@ describe("delivery races", () => {
     writer.notify("dispatchAction", title(beta, "Authorized queued", 2));
     const queued = await phase("queued action committed", sawTitle(writer, beta, "Authorized queued"));
     await phase("both actions held", eventually(() => owner.host.routingStats().held > 1 ? true : undefined, "both actions held"));
+    expect(owner.host.status().retainedBytes).toBeGreaterThan(baseline);
     hold.release();
     const delivered = await phase("queued action delivered", sawTitle(watcher, beta, "Authorized queued"));
     expect(titled(watcher, alpha, "Old generation")).toBeUndefined();
@@ -629,6 +675,7 @@ describe("delivery races", () => {
     expect(later.serverSeq).toBeGreaterThan(delivered.serverSeq);
     expect(watcher.closed).toBe(false);
     expect(owner.host.routingStats().held).toBe(0);
+    await eventually(() => owner.host.status().retainedBytes === baseline ? true : undefined, "retained bytes released");
   }, 15_000);
   /** Lets a test withdraw one subject's connection authority on one host, or withhold its sequence consent. */
   const authority = (settings: { readonly withoutSequence?: ReadonlySet<string> } = {}) => {

@@ -80,6 +80,25 @@ describe("order gate", () => {
     expect(stalled).not.toHaveBeenCalled();
   });
 
+  it("DH06-08 preserves native sequence values across interleaved owners under delayed confirmation", async () => {
+    const gate = createOrderGate({ timeoutMs: 1_000, onStalled: () => {
+      throw new Error("unexpected stall");
+    } });
+    const confirmation = deferred();
+    const delivered: number[] = [];
+    gate.push("owner-a", 101, () => delivered.push(101), [confirmation.promise], undefined, 10);
+    gate.push("owner-b", 102, () => delivered.push(102), [], undefined, 20);
+    gate.push("owner-a", 103, () => delivered.push(103), [], undefined, 30);
+    gate.push("owner-b", 104, () => delivered.push(104), [], undefined, 40);
+    expect(delivered).toEqual([]);
+    expect(gate.bytes()).toBe(100);
+    confirmation.resolve();
+    await settle();
+    expect(delivered).toEqual([101, 102, 103, 104]);
+    expect(gate.size()).toBe(0);
+    expect(gate.bytes()).toBe(0);
+  });
+
   it("keeps other sources behind a sequenced item that waits behind an unsequenced async release", async () => {
     const decision = Promise.withResolvers<boolean>();
     const sent: (number | string)[] = [];

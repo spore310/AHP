@@ -311,7 +311,9 @@ no such capability is currently supported.
 A connection that has a link to another owner passes actions through an
 order gate. An action is released only after every other source confirms it
 has already sent everything it committed, and no other source holds a lower
-value. No action is renumbered. A source that cannot confirm within
+value. No action is renumbered. This ordering is connection-wide, not per session:
+an earlier held action from one owner delays later actions for other sessions on
+the same connection. A source that cannot confirm within
 `orderTimeoutMs` (10 seconds by default) ends the connection. Each gate holds at most
 1,024 notifications and 2 MiB of serialized notification bytes; exceeding either
 limit closes the connection and discards held notifications. In addition,
