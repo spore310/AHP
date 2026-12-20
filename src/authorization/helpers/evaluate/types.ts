@@ -166,6 +166,8 @@ export interface ReferenceInputLimits {
 }
 
 export interface ReferenceAuthorizer {
+  /** Registry-local change marker; not a time-validity or authorization proof. */
+  resourceGeneration(resource: ResourceRef): bigint;
   onInvalidate(listener: (notice: import("../grants/types").LocalInvalidation) => void): () => void;
   drainInvalidations(): void;
   createGrantService(options: import("../grants/types").GrantServiceOptions): import("../grants/types").GrantService;

@@ -172,6 +172,9 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
   const invalidated = new Set<string>();
   let epoch = 0;
   let grantRevision = 0;
+  let generationSequence = 0n;
+  let globalGeneration = 0n;
+  const resourceGenerations = new Map<string, bigint>();
   let externalUnavailable = false;
   const issued = new WeakSet<object>();
   const now = options.now;
@@ -238,7 +241,32 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
       delivering = false;
     }
   };
-  const bump = (): void => {
+  // A route can use another resource's mandatory bindings, and a resource
+  // ancestry can invalidate bindings even when the descendant has no grant.
+  const isolatedResource = (resource: ResourceRef): boolean => {
+    const key = resourceKey(resource);
+    for (const [otherKey, other] of resources) {
+      if (otherKey === key) continue;
+      if (other.grantParent !== undefined && resourceKey(other.grantParent) === key) return false;
+      for (const route of [other.route, ...(other.allowedRoutes ?? [])]) {
+        if (routeResources(route).some((ref) => resourceKey(ref) === key)) return false;
+      }
+    }
+    for (const id of resourceDependents.get(key) ?? []) {
+      const entry = bindings.get(id);
+      if (entry !== undefined && resourceKey(entry.binding.scope) !== key) return false;
+    }
+    return true;
+  };
+  const bump = (resource?: ResourceRef): void => {
+    generationSequence += 1n;
+    const key = resource === undefined ? undefined : resourceKey(resource);
+    if (key === undefined || (!resourceGenerations.has(key) && resourceGenerations.size >= caps.maxResources + caps.maxBindings)) {
+      globalGeneration = generationSequence;
+      resourceGenerations.clear();
+    } else {
+      resourceGenerations.set(key, generationSequence);
+    }
     epoch += 1;
     grantRevision += 1;
     notice = Object.freeze({ epoch, grantRevision, cause: "authority" });
@@ -892,6 +920,16 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
       frontier = next;
     }
     let changed = false;
+    let scope: ResourceRef | undefined;
+    let local = true;
+    for (const id of removed) {
+      const entry = bindings.get(id);
+      if (entry !== undefined) {
+        if (scope !== undefined && !sameResource(scope, entry.binding.scope)) local = false;
+        scope = entry.binding.scope;
+        if (entry.parent !== undefined || (bindingChildren.get(entry.installation)?.size ?? 0) > 0) local = false;
+      }
+    }
     for (const id of removed) {
       const entry = bindings.get(id);
       if (entry === undefined) continue;
@@ -911,7 +949,7 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
     for (const registry of [assignments, executorAssignments]) {
       for (const [key, assignment] of registry) if (removed.has(assignment.bindingId)) registry.delete(key);
     }
-    if (changed && publish) bump();
+    if (changed && publish) bump(local && scope !== undefined && isolatedResource(scope) ? scope : undefined);
     return changed;
   };
   const pruneBindings = (time: number): void => {
@@ -1208,6 +1246,10 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
       receipt.state = "retired";
       return false;
     },
+    resourceGeneration(resource) {
+      const local = resourceGenerations.get(resourceKey(resource)) ?? 0n;
+      return local > globalGeneration ? local : globalGeneration;
+    },
     usesPolicyFactory: (factory) => factory === policyRegistry,
     removeBinding(expected) {
       const id = identifierSchema.parse(expected.bindingId);
@@ -1274,11 +1316,12 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
       if (existing !== undefined && JSON.stringify(existing) === JSON.stringify(stored)) {
         return;
       }
+      const localInstall = existing === undefined && isolatedResource(captured.resource);
       markResourceDependents(key);
       resources.set(key, freeze({ ...stored, relationshipRevision: (existing?.relationshipRevision ?? 0) + 1 }));
       const installedReceipt = resourceInstallations.get(identity);
       if (installedReceipt !== undefined) installedReceipt.state = "installed";
-      bump();
+      bump(localInstall ? captured.resource : undefined);
     },
     installBinding(binding, installation) {
       const receipt = installation === undefined ? undefined : bindingInstallations.get(installation);
@@ -1328,7 +1371,7 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
       });
       bindingInstallations.set(identity, { binding: stored, ...(resourceInstallation === undefined ? {} : { resource: resourceInstallation }), state: "installed", entry });
       indexBinding(entry);
-      bump();
+      bump(entry.parent === undefined && isolatedResource(stored.scope) ? stored.scope : undefined);
     },
     installTool(contract) {
       const defined = defineToolContract(contract);

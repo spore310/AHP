@@ -97,6 +97,20 @@ once, invalidating old stamps/provenance while preserving resource/owner/admissi
 Removal also deletes the complete dependent grant closure. This nominal API is a
 privileged administration port; SDK cleanup instead carries installation tokens.
 
+## Resource authorization generation
+
+`registry.resourceGeneration(resource)` returns a registry-local `bigint` change
+marker for the full resource reference, including resources without a grant. It
+combines resource-specific changes with a global fallback. Changes with possible
+route, ancestry or delegation reach and unattributed authority changes invalidate
+conservatively. The bounded generation history also falls back globally when full.
+It is not an authorization decision or a distributed revision.
+
+The generation does **not** cover time validity: consumers must also honour each
+proof's `validUntil` and binding expiries. External authority and caller currentness
+must still be checked independently; an unchanged generation alone is never proof
+of access.
+
 ## Installation ownership and scoped reads
 
 `prepareResourceInstallation` and `prepareBindingInstallation` issue single-use
