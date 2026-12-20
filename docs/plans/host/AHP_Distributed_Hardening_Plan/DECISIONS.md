@@ -71,6 +71,10 @@ The independent P00 reviewer requested explicit initial/promotion acknowledgemen
 - **P05 readiness and count scope (user decision).** "Readiness + counts now, mid-move race to P06". Readiness waits for the first membership read per generation; list, root snapshot and count use the completeness refusal. P06 carries the durable-scan/runtime-list race under concurrent ownership change and the unthrottled cost of listing every remote owner on each count refresh.
 - **P05 routing mutual TLS (user decision).** "yes but later and allow it to be opt in". Plan opt-in mutual TLS in P08, binding the client certificate to the membership host id and testing rotation. P05 provides server-authenticated TLS only.
 
+- **P05 rollout decisions (user).** "go with 2" then, after the design risks were shown, "Option 1 now; option 2 as a designed item in P08". "flip the behavior so that the "hand over drain" is on by default". For option 2's P08 design: "let the grace period have a default fallback". P08 will design revision overlap with an approved-members list and fixed deadline, immediate revocation, explicit grace overriding the fallback and 0 disabling it; prototype cross-version routing proofs and obtain independent security review.
+- **P05 sample authorization (user).** "for the sake of testing you may construct a sample project to test code in a temp folder". The sample was built in `.temp/dh05-sample` and ported to committed fixtures.
+- **P05 carry (user).** "Close 03, 05, 08, 09 now; 07 goes to P06". DH05-07 remains open for fresh grant and stale-writer refusal (T40).
+
 ## Rejected shortcuts
 
 - One namespace secret shared as every host identity, wildcard admission or client-selected owner addresses.

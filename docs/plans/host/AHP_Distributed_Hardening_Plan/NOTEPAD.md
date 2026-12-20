@@ -10,4 +10,4 @@
 - One PostgreSQL pass is not evidence: run the suite several times and use the debug entry via the runner's -Operation to see a failure. Preserve the P00 baseline and the archive inventory.
 - OneDrive breaks pnpm junctions here; install with `--config.node-linker=hoisted` (not committed).
 
-- P05 is PARTIAL on 502bded: DH05-01, 02, 04, 06 pass; DH05-03, 05, 07, 08, 09 open. F19 fixed; P06 carries the scan/list race and count-refresh cost, P08 opt-in mutual TLS. See [P05 handoff](handoffs/P05.md).
+- P05 is PARTIAL on 291313e only because DH05-07 remains open and is carried to P06; DH05-01 through 06, 08 and 09 pass. P06 is next and also carries the scan/list race and count-refresh cost; P08 carries opt-in mutual TLS and revision-overlap design. See [P05 handoff](handoffs/P05.md).
