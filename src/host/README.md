@@ -137,8 +137,15 @@ role or session authority.
 - In `replicated` mode `start()` binds the listener first and resolves while
   the instance may still be a standby. Activation continues in the background.
 - Concurrent and repeated `start()` calls share one startup result. Once shutdown
-  begins, `start()` rejects; `stop()` waits for an in-flight activation to release
-  a late-acquired lease and reports lease cleanup failures.
+  begins, `start()` rejects; `stop()` waits up to 5,000 ms for an in-flight
+  activation and reports a timeout or lease cleanup failure. A lease acquired
+  after the timeout is still released, but a later release failure cannot be
+  included in the already-settled stop result. Shutdown reports unresolved
+  tool executions (provider and remote combined) after the tool drain budget,
+  and unresolved remote delivery-admission requests at the end of cleanup.
+  A delivery request's local lifetime is not proof that remote settlement has
+  completed; these counts do not cover every kind of pending work.
+  `toolExecutionStats()` retains the separate execution counts.
 - With a topology, the public listener answers `GET /livez`, `/startupz` and
   `/readyz`. A standby and a recovering host are alive and unready. Only a
   stopped host fails liveness.
@@ -158,8 +165,10 @@ role or session authority.
   hand sessions sequentially to active, capable peers by default, spreading
   them round-robin. `drain({ handOver: false })` opts out;
   `drain({ transferTo: "host-id" })` overrides the opt-out and selects one
-  target using the local snapshots without a start deadline. Single and
-  replicated hosts keep their existing behavior.
+  target using the local snapshots without a start deadline. If drain starts
+  before acquisition returns, the host has no installed coordination handle:
+  it skips hand-over and stops, releasing any lease that arrives later. Single
+  and replicated hosts keep their existing behavior.
 - The optional `handOverDeadlineMs` automatic hand-over start deadline defaults
   to 20,000 ms and accepts integer values from 1 through 300,000 ms. Once
   reached, no more transfers start; an in-flight transfer is awaited, so the

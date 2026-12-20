@@ -124,6 +124,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
       })
     : createActionSequence());
   let phase: HostPhase = "idle";
+  let drainStarted = false;
   const activation = new AbortController();
   const connections = new Set<WebSocketConnectionContext>();
   const refresh = async (lease: DurableHost, revision: number): Promise<boolean> => {
@@ -187,7 +188,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
       const claim = topology?.claim({ signal: activation.signal, onAuthorityRevoked: (revision) => {
         if (owner.lease) authorityRevoked(owner.lease, revision);
       }, onStandby: () => {
-        if (isStopped()) return;
+        if (isStopped() || drainStarted) return;
         phase = "standby";
         diagnostic("hostStandby");
       } });
@@ -212,7 +213,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
         await lease.release();
         throw error;
       }
-      if (!isStopped()) phase = "recovering";
+      if (!isStopped() && !drainStarted) phase = "recovering";
       return lease;
     } } };
   }
@@ -662,13 +663,28 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     await attempt(() => {
       binding.dispose();
     });
-    await attempt(() => binding.drainTools());
+    await attempt(async () => {
+      const { draining } = await binding.drainTools();
+      if (draining > 0) throw new Error(`${String(draining)} unresolved provider or remote tool execution(s).`);
+    });
     await (earlyDisposal ?? attempt(() => sessions.dispose()));
-    // Activation may still hold an acquisition whose result must be released before shutdown completes.
-    await activating?.catch(() => undefined);
+    // A late acquisition still releases itself, even if shutdown has already timed out.
+    if (activating) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          failures.push(new Error("Host activation cleanup timed out after 5000 ms."));
+          resolve();
+        }, 5_000);
+      });
+      await Promise.race([activating.catch(() => undefined), timeout]);
+      clearTimeout(timer);
+    }
     if (lateReleaseFailure !== undefined) failures.push(lateReleaseFailure);
     await attempt(disposeAgentWork);
     await Promise.all([retireAdmissions, retireOwners]);
+    const pendingDeliveries = router?.pendingDeliveries() ?? 0;
+    if (pendingDeliveries > 0) failures.push(new Error(`${String(pendingDeliveries)} unresolved remote delivery settlement(s).`));
     if (failures.length > 0) {
       throw new AggregateError(failures, "AHP host shutdown failed");
     }
@@ -728,13 +744,13 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
           clearTimeout(credentialTimer);
           watchCredential();
           if (isStopped()) throw new Error(HOST_STOPPED);
-          phase = "active";
+          if (!drainStarted) phase = "active";
           void router?.prime().catch(() => undefined);
-          if (topology !== undefined) diagnostic("hostActive");
+          if (topology !== undefined && phase === "active") diagnostic("hostActive");
           if (topology?.adoption === "automatic") void sweep();
         };
         try {
-          phase = "starting";
+          if (!drainStarted) phase = "starting";
           if (topology?.standby === true) {
             // A replica is observable before it owns anything: the listener answers
             // probes and refuses protocol traffic until activation finishes.
@@ -753,7 +769,15 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
           return await transport.start();
         } catch (error) {
           diagnostic("lifecycleFailed");
-          await stop();
+          try {
+            await stop();
+          } catch (cleanupError) {
+            if (error instanceof Error && error.cause === undefined) {
+              try {
+                Object.defineProperty(error, "cause", { value: cleanupError, configurable: true });
+              } catch { /* The original failure may be immutable. */ }
+            }
+          }
           throw error;
         }
       });
@@ -771,6 +795,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
       if (stopped) return stop();
       const deadlineMs = input?.handOverDeadlineMs ?? 20_000;
       if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > 300_000) return Promise.reject(new TypeError("Invalid hand-over deadline."));
+      drainStarted = true;
       draining = (async () => {
         const deadline = performance.now() + deadlineMs;
         // Unready first: new connections are refused while admitted work settles.

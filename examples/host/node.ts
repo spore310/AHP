@@ -145,10 +145,10 @@ const watch = setInterval(() => {
   if (summary === previous) return;
   previous = summary;
   log("status", { ...status });
-  if (status.phase === "stopped") {
+  if (status.phase === "stopped" && !stopping) {
     // Ownership was lost or the host stopped itself: exit so the supervisor starts a fresh instance.
     clearInterval(watch);
-    setTimeout(() => process.exit(stopping ? 0 : 1), 100).unref();
+    setTimeout(() => process.exit(1), 100).unref();
   }
 }, 50);
 
@@ -159,10 +159,15 @@ const shutdown = (signal: string): void => {
   log("signal", { signal });
   // A rolling replacement drains: unready first, handover, then release. Nothing durable is retired.
   const transferTo = env("AHP_DRAIN_TRANSFER_TO");
-  void host.drain({ ...(transferTo === undefined ? {} : { transferTo }), ...(env("AHP_DRAIN_HAND_OVER") === "0" ? { handOver: false } : {}) }).catch(() => undefined).finally(() => {
+  void host.drain({ ...(transferTo === undefined ? {} : { transferTo }), ...(env("AHP_DRAIN_HAND_OVER") === "0" ? { handOver: false } : {}) }).then(() => {
+    process.exitCode = 0;
+  }, () => {
+    log("shutdown-failed");
+    process.exitCode = 1;
+  }).finally(() => {
+    clearInterval(watch);
     void authorityPool?.end().catch(() => undefined);
     control?.close();
-    process.exitCode = 0;
   });
 };
 process.on("SIGTERM", () => {

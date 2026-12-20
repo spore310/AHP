@@ -152,6 +152,7 @@ export function createHostedWork(options: AHPServerOptions, sessions: SessionsFa
   const chatProjection = settings.chatProjection && createWorkChatProjection(settings.chatProjection);
   const projections = { views, events, chatProjection, streamEpoch: () => epoch ?? unavailable() };
   let timer: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
   const prepareToolWork: NonNullable<AHPBindingOptions["prepareToolWork"]> = async (connection, context, execution, route, input, signal) => {
     const agent = await worker(connection);
     if (!isDeepStrictEqual(agent.context, context)) return unavailable();
@@ -181,17 +182,19 @@ export function createHostedWork(options: AHPServerOptions, sessions: SessionsFa
         epoch = randomUUID();
       }
       for (const session of (await durable.sessions.listRecoverable()).slice(0, 32)) {
-        if (stopped()) return;
+        if (closed) return;
+        if (stopped()) break;
         if (session.lifecycle === "active") await durable.work.expireExhausted(session.ref, 32);
       }
-      if (stopped()) return;
+      if (closed) return;
       if (settings.hooks?.onLeaseAuthorityLost && !timer) {
-        service.authorityChanged();
+        if (!stopped()) service.authorityChanged();
         timer = setInterval(service.authorityChanged.bind(service), Math.max(30000, 2 * (settings.hookDeadlineMs ?? 5000)));
         timer.unref();
       }
     },
     close() {
+      closed = true;
       epoch = undefined;
       stopEvents?.();
       events.dispose();

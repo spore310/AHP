@@ -9,7 +9,13 @@ import { createPolicyIntegrationFixture, createCodingHarness, channel } from "./
 
 const fixtures: Array<Awaited<ReturnType<typeof createPolicyIntegrationFixture>>> = [];
 afterEach(async () => {
-  await Promise.all(fixtures.splice(0).map((f) => f.stop()));
+  await Promise.all(fixtures.splice(0).map(async (f) => {
+    const failure = await f.stop().then(() => undefined, (error: unknown) => error);
+    if (failure === undefined) return;
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect((failure as AggregateError).errors.map(String)).toEqual([`Error: ${String(f.host.toolExecutionStats().active)} unresolved provider or remote tool execution(s).`]);
+    expect(f.host.status().phase).toBe("stopped");
+  }));
 });
 function adapter() {
   return { begin: vi.fn<ChallengeAdapter["begin"]>(() => ({ continuationId: "PRIVATE-ADAPTER-CANARY", expiresAt: new Date(Date.now() + 20000).toISOString(), presentation: { kind: "wait" } })),

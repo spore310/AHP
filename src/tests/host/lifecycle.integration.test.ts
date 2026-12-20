@@ -1,3 +1,4 @@
+import { createServer } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import * as hostedWorkModule from "@host/helpers/work";
 import * as routingModule from "@host/helpers/routing";
@@ -30,6 +31,211 @@ function replicas() {
 }
 
 describe("single and replicated host lifecycle", () => {
+  it("DH06-02 refuses routing and leaves orphan ownership unchanged when drained during acquisition", async () => {
+    const cluster = await createCluster(["review-a", "review-b", "review-c"], {}, false);
+    const first = await cluster.start("review-a");
+    const orphan = await cluster.start("review-c");
+    const targetUri = sessionUri("draining-acquire-target");
+    const orphanUri = sessionUri("draining-acquire-orphan");
+    const writer = await cluster.peer("review-a", "senior");
+    const orphanWriter = await cluster.peer("review-c", "senior");
+    await writer.call("createSession", { channel: targetUri });
+    await orphanWriter.call("createSession", { channel: orphanUri });
+    await first.stop();
+    await orphan.stop();
+    const observerStorage = instrumentStorage(cluster.storage, createGates());
+    const observer = await cluster.start("review-b", { storage: observerStorage.storage });
+    await eventually(() => observer.host.status().ready, "observer ready");
+    const caller = await cluster.peer("review-b", "senior");
+    const coordination = observerStorage.control.lease?.coordination;
+    if (!coordination) throw new Error("fixture");
+    const before = await coordination.locate({ sessionUri: orphanUri });
+    expect(before).toMatchObject({ hostId: "review-c" });
+    const gates = createGates();
+    const hold = gates.hold("acquire:after");
+    const instrumented = instrumentStorage(cluster.storage, gates);
+    const endpoint = cluster.endpoints.get("review-a");
+    if (!endpoint) throw new Error("fixture");
+    const node = createExampleNode({ hostId: "review-a", mode: "distributed", namespaceId: cluster.membership.policy.namespaceId,
+      membership: cluster.membership, storage: instrumented.storage, persistence: sharePersistence(cluster.persistence), adoption: "automatic",
+      routing: { host: "127.0.0.1", port: Number(new URL(endpoint).port), endpoint } });
+    const phases: string[] = [];
+    const sample = () => {
+      const status = node.host.status();
+      phases.push(status.phase);
+      expect(status.ready).toBe(false);
+    };
+    const start = node.host.start().then(() => "started", () => "rejected");
+    try {
+      await hold.reached;
+      const drain = node.host.drain();
+      sample();
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      sample();
+      hold.release();
+      for (let turn = 0; turn < 20; turn++) {
+        await Promise.resolve();
+        sample();
+      }
+      await drain;
+      expect(await start).toBe("rejected");
+      sample();
+      expect(phases).not.toContain("recovering");
+      expect(phases).not.toContain("active");
+      expect(phases.at(-1)).toBe("stopped");
+      expect((await caller.request("subscribe", { channel: targetUri })).error).toEqual({ code: -32603, message: "Routed request unavailable" });
+      expect(await coordination.locate({ sessionUri: orphanUri })).toEqual(before);
+      expect(instrumented.control.calls.get("adopt") ?? 0).toBe(0);
+      expect(instrumented.control.releases).toBe(1);
+    } finally {
+      gates.releaseAll();
+      await node.stop().catch(() => undefined);
+    }
+  });
+
+  it("DH06-02 keeps draining when standby is reported during held acquisition", async () => {
+    const { provider } = createExamplePersistence();
+    const storage = provider.durability;
+    if (!storage) throw new Error("fixture");
+    const gates = createGates();
+    const hold = gates.hold("acquire:after");
+    const instrumented = instrumentStorage(storage, gates);
+    let standby: (() => void) | undefined;
+    const wrapped = { async acquire(...args: Parameters<typeof storage.acquire>) {
+      const waiting = args[2]?.standby;
+      if (waiting?.onStandby !== undefined) standby = () => {
+        waiting.onStandby?.();
+      };
+      return instrumented.storage.acquire(...args);
+    } };
+    const membership = createExampleMembership(namespaceId, [{ hostId: "review-app", maxInstances: 2 }]);
+    const node = createExampleNode({ hostId: "review-app", mode: "replicated", namespaceId, membership, storage: wrapped,
+      persistence: sharePersistence(provider), instanceId: "drain-standby" });
+    try {
+      await node.host.start();
+      await hold.reached;
+      const drain = node.host.drain();
+      standby?.();
+      expect(standby).toBeDefined();
+      expect(node.host.status()).toMatchObject({ phase: "draining", ready: false });
+      hold.release();
+      await drain;
+      expect(node.host.status()).toMatchObject({ phase: "stopped", ready: false });
+      expect(instrumented.control.releases).toBe(1);
+    } finally {
+      gates.releaseAll();
+      await node.stop().catch(() => undefined);
+    }
+  });
+
+  it("DH06-02 preserves listener startup failure when lease cleanup fails", async () => {
+    const occupied = createServer();
+    await new Promise<void>((resolve) => {
+      occupied.listen(0, "127.0.0.1", resolve);
+    });
+    const address = occupied.address();
+    if (!address || typeof address === "string") throw new Error("fixture");
+    const { provider } = createExamplePersistence();
+    const storage = provider.durability;
+    if (!storage) throw new Error("fixture");
+    const failing = { async acquire(...args: Parameters<typeof storage.acquire>) {
+      const lease = await storage.acquire(...args);
+      return { ...lease, async release() {
+        await lease.release();
+        throw new Error("lease release failed");
+      } };
+    } };
+    const membership = createExampleMembership(namespaceId, [{ hostId: "review-app" }]);
+    const node = createExampleNode({ hostId: "review-app", mode: "partitioned", namespaceId, membership, storage: failing,
+      persistence: sharePersistence(provider), instanceId: "start-error", publicPort: address.port });
+    try {
+      const failure = await node.host.start().then(() => undefined, (error: unknown) => error);
+      expect(failure).toMatchObject({ code: "EADDRINUSE" });
+      expect((failure as Error).cause).toBeInstanceOf(AggregateError);
+      expect(((failure as Error).cause as Error).message).toBe("AHP host shutdown failed");
+      await expect(node.host.stop()).rejects.toThrow("AHP host shutdown failed");
+      expect(node.host.status().phase).toBe("stopped");
+    } finally {
+      await node.stop().catch(() => undefined);
+      await new Promise<void>((resolve, reject) => {
+        occupied.close((error) => {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+    }
+  });
+
+  it("DH06-02 keeps draining while activation completes", async () => {
+    const { provider } = createExamplePersistence();
+    const storage = provider.durability;
+    if (!storage) throw new Error("fixture");
+    const gates = createGates();
+    const recovery = gates.hold("work:recovery");
+    const role = gates.hold("role:draining");
+    const instrumented = instrumentStorage(storage, gates);
+    const heldStorage = { async acquire(...args: Parameters<typeof storage.acquire>) {
+      const lease = await instrumented.storage.acquire(...args);
+      const coordination = lease.coordination;
+      if (!coordination) throw new Error("fixture");
+      return { ...lease, coordination: { ...coordination, async setRole(value: Parameters<typeof coordination.setRole>[0]) {
+        if (value === "draining") await gates.pass("role:draining");
+        await coordination.setRole(value);
+      } } };
+    } };
+    const membership = createExampleMembership(namespaceId, [{ hostId: "review-app" }]);
+    const node = createExampleNode({ hostId: "review-app", mode: "partitioned", namespaceId, membership, storage: heldStorage,
+      persistence: sharePersistence(provider), instanceId: "drain-activation" });
+    try {
+      const start = node.host.start();
+      await recovery.reached;
+      const drain = node.host.drain();
+      await role.reached;
+      expect(node.host.status().phase).toBe("draining");
+      recovery.release();
+      await start;
+      expect(node.host.status()).toMatchObject({ phase: "draining", ready: false });
+      role.release();
+      await drain;
+      expect(node.host.status().phase).toBe("stopped");
+    } finally {
+      gates.releaseAll();
+      await node.stop().catch(() => undefined);
+    }
+  });
+
+  it("DH06-04 reports a timed-out activation and releases its late lease", async () => {
+    const { provider } = createExamplePersistence();
+    const storage = provider.durability;
+    if (!storage) throw new Error("fixture");
+    const gates = createGates();
+    const hold = gates.hold("acquire:after");
+    const instrumented = instrumentStorage(storage, gates);
+    const membership = createExampleMembership(namespaceId, [{ hostId: "review-app" }]);
+    const node = createExampleNode({ hostId: "review-app", mode: "partitioned", namespaceId, membership, storage: instrumented.storage,
+      persistence: sharePersistence(provider), instanceId: "activation-timeout" });
+    const start = node.host.start().then(() => "started", () => "rejected");
+    await hold.reached;
+    const stop = node.host.stop().then(() => "clean", (error: unknown) => error);
+    try {
+      const result = await Promise.race([stop, new Promise<"still pending">((resolve) => {
+        setTimeout(() => {
+          resolve("still pending");
+        }, 6_000);
+      })]);
+      expect(result).toBeInstanceOf(AggregateError);
+      expect(String((result as AggregateError).errors)).toContain("activation");
+      expect(node.host.status()).toMatchObject({ phase: "stopped", ready: false });
+    } finally {
+      hold.release();
+      await start;
+      await node.stop().catch(() => undefined);
+    }
+    expect(instrumented.control.releases).toBe(1);
+  }, 10_000);
+
   it("DH06-02 releases a lease acquired after shutdown begins", async () => {
     const { provider } = createExamplePersistence();
     const storage = provider.durability;
@@ -168,6 +374,45 @@ describe("single and replicated host lifecycle", () => {
     expect(instrumented.control.workUnsubscriptions).toBe(1);
     expect(instrumented.control.coordinationSubscriptions).toBe(0);
     expect(node.host.status()).toMatchObject({ phase: "stopped", ready: false });
+  });
+
+  it("DH06-02 installs the authority timer after transient host unavailability", async () => {
+    const original = hostedWorkModule.createHostedWork;
+    const factory = vi.spyOn(hostedWorkModule, "createHostedWork").mockImplementation((options, ...args) => original({ ...options,
+      agentWork: options.agentWork && { ...options.agentWork, hooks: { onLeaseAuthorityLost: () => ({ action: "requeue" }) } },
+    }, ...args));
+    const timers = vi.spyOn(globalThis, "setInterval");
+    const { provider } = createExamplePersistence();
+    const storage = provider.durability;
+    if (!storage) throw new Error("fixture");
+    const gates = createGates();
+    const hold = gates.hold("work:recovery");
+    const instrumented = instrumentStorage(storage, gates);
+    let current = true;
+    const transient = { async acquire(...args: Parameters<typeof storage.acquire>) {
+      const lease = await instrumented.storage.acquire(...args);
+      return { ...lease, isOpen: () => current && lease.isOpen() };
+    } };
+    const membership = createExampleMembership(namespaceId, [{ hostId: "review-app" }]);
+    const node = createExampleNode({ hostId: "review-app", mode: "partitioned", namespaceId, membership, storage: transient,
+      persistence: sharePersistence(provider), instanceId: "transient-work-timer" });
+    try {
+      const start = node.host.start();
+      await hold.reached;
+      current = false;
+      hold.release();
+      await start;
+      current = true;
+      expect(timers.mock.calls.filter(([callback, delay]) => delay === 30_000 && typeof callback === "function"
+        && callback.name.includes("authorityChanged"))).toHaveLength(1);
+      expect(node.host.status().ready).toBe(true);
+    } finally {
+      current = true;
+      gates.releaseAll();
+      await node.stop().catch(() => undefined);
+      timers.mockRestore();
+      factory.mockRestore();
+    }
   });
 
   it("DH06-02 does not install the work authority timer after close", async () => {

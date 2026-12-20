@@ -34,7 +34,8 @@ bound. If a selected peer leaves before accepting a session, that session
 remains owned by the draining host. A process killed mid-transfer leaves an
 atomic commit or rollback; a rolled-back session remains owned by the departing
 host. A fenced or stopped host starts no further drain transfers, though an
-already-started transfer can settle. Clients may need to reconnect.
+already-started transfer can settle. Clients may need to reconnect. A failed
+shutdown logs `shutdown-failed` and exits with status 1; a clean drain exits 0.
 
 This is server-authenticated TLS: the routing link carries no client
 certificate, so client-certificate checks are not tested. Hosts authenticate

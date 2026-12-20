@@ -79,6 +79,7 @@ export const createHostRouter = (options: HostRouterOptions & {
   let readCoordination: ReturnType<HostRouterOptions["coordination"]>;
   let priming: Promise<void> | undefined;
   let closed = false;
+  let pendingDeliveries = 0;
   const isClosed = (): boolean => closed;
   const purgeListCursors = (route: Route, now: number): void => {
     for (const [id, state] of route.listCursors) if (state.expires <= now) route.listCursors.delete(id);
@@ -288,8 +289,14 @@ export const createHostRouter = (options: HostRouterOptions & {
       try {
         // Well inside the gate's own stall deadline, so a silent owner refuses this item instead of ending the connection.
         const timeoutMs = Math.max(1, Math.floor(options.orderTimeoutMs / 2));
+        const request = link.request("x-ahp-host/delivery/admit", { version: 1, ...identity }, undefined, false, timeoutMs);
+        pendingDeliveries++;
+        const finished = (): void => {
+          pendingDeliveries--;
+        };
+        void request.then(finished, finished);
         const reply = await Promise.race([
-          link.request("x-ahp-host/delivery/admit", { version: 1, ...identity }, undefined, false, timeoutMs),
+          request,
           new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
         ]);
         return isRecord(reply) && Object.keys(reply).length === 2 && reply.version === 1 && reply.admitted === true && release();
@@ -804,6 +811,7 @@ export const createHostRouter = (options: HostRouterOptions & {
       }
       return { connections: routes.size, links, pending, held };
     },
+    pendingDeliveries: () => pendingDeliveries,
     ready() {
       return !closed && readCoordination !== undefined && readCoordination === options.coordination();
     },

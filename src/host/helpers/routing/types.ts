@@ -70,6 +70,7 @@ export interface HostRouter {
   wrapSetup(adapter: ConnectionSetupAdapter): ConnectionSetupAdapter;
   attach(context: WebSocketConnectionContext): void;
   stats(): { readonly connections: number; readonly links: number; readonly pending: number; readonly held: number };
+  pendingDeliveries(): number;
   /** Whether this coordination generation has completed a membership read. */
   ready(): boolean;
   /** Read initial membership without populating a long-lived route cache. */

@@ -241,6 +241,39 @@ it.each(["execute", "cleanup", "output"])("E03/E05 %s failure is sanitized after
   expect(JSON.stringify(observer.received)).not.toMatch(/P15-|P12-SCHEMA|P12-DESCRIPTOR/);
 });
 
+it("DH06-04 reports an unresolved provider tool during shutdown", async () => {
+  const entered = Promise.withResolvers<undefined>(), release = Promise.withResolvers<{ value: string }>();
+  const cleaned = Promise.withResolvers<undefined>();
+  const f = await fixture({ host: { dispatcher: { limits: { shutdownWaitMs: 20 } } } });
+  f.read.execute.mockImplementation(() => {
+    entered.resolve(undefined);
+    return release.promise;
+  });
+  f.read.cleanup.mockImplementation(() => {
+    cleaned.resolve(undefined);
+  });
+  try {
+    const caller = await f.connect(f.caller);
+    const receipt = await caller.client.dispatchTool(channel, f.selector, { path: "held-provider" });
+    expect(receipt.status).toBe("accepted");
+    await entered.promise;
+    const failure = await f.host.stop().then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect(String((failure as AggregateError).errors)).toContain("1 unresolved provider or remote tool");
+    expect(f.host.status()).toMatchObject({ phase: "stopped", ready: false });
+    expect(f.host.toolExecutionStats()).toMatchObject({ active: 1, draining: 1 });
+    await expect(f.host.stop()).rejects.toBe(failure);
+    expect(f.read.cleanup).not.toHaveBeenCalled();
+  } finally {
+    release.resolve({ value: "late-provider-result" });
+    await cleaned.promise;
+    const index = fixtures.findIndex((entry) => entry.host === f.host);
+    if (index >= 0) fixtures.splice(index, 1);
+    await f.stop().catch(() => undefined);
+  }
+  expect(f.read.cleanup).toHaveBeenCalledOnce();
+});
+
 it("E03/E05 cancellation retains capacity until noncooperative host work and cleanup settle", async () => {
   const reached = Promise.withResolvers<undefined>(), release = Promise.withResolvers<{ value: string }>(), cleaned = Promise.withResolvers<undefined>();
   const f = await fixture({ host: { dispatcher: { limits: { maxInFlight: 1, shutdownWaitMs: 5 } } } });

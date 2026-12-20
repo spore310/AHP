@@ -81,7 +81,13 @@ function textInput(input: unknown): string {
 
 afterEach(async () => {
   await Promise.all(clients.splice(0).map((client) => client.shutdown()));
-  await Promise.all(hosts.splice(0).map((host) => host.stop()));
+  await Promise.all(hosts.splice(0).map(async (host) => {
+    const failure = await host.stop().then(() => undefined, (error: unknown) => error);
+    if (failure === undefined) return;
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect((failure as AggregateError).errors.map(String)).toEqual([`Error: ${String(host.toolExecutionStats().active)} unresolved provider or remote tool execution(s).`]);
+    expect(host.status().phase).toBe("stopped");
+  }));
 });
 
 describe("end-to-end client tool capacity", () => {
@@ -209,7 +215,7 @@ describe("end-to-end client tool capacity", () => {
     const pending = caller.callTool(channel, ref, { text: "stop" });
     const rejected = expect(pending).rejects.toThrow();
     await started.promise;
-    await host.stop();
+    await expect(host.stop()).rejects.toMatchObject({ errors: [expect.objectContaining({ message: "1 unresolved provider or remote tool execution(s)." })] });
     await rejected;
   });
 

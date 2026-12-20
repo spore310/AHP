@@ -890,6 +890,42 @@ describe("delivery races", () => {
     expect(JSON.stringify(observer.frames)).not.toContain("fromSeq");
   });
 
+  it("DH06-04 reports an unresolved remote delivery settlement on stop", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const { gates, armed } = gatesFor();
+    const owner = await cluster.start("review-a");
+    const ingress = await cluster.start("review-b", { routing: routingFor(cluster, "review-b", { connect: gatedLinks(gates) }) });
+    armed();
+    await owner.provision();
+    const beta = sessionUri("shutdown-remote-settlement");
+    const writer = await cluster.peer("review-a", "senior");
+    const local = await cluster.peer("review-b", "senior");
+    await local.call("createSession", { channel: beta });
+    await writer.call("subscribe", { channel });
+    await local.call("subscribe", { channel: beta });
+    const watcher = await cluster.peer("review-b", "observer");
+    await watcher.call("subscribe", { channel });
+    await watcher.call("subscribe", { channel: beta });
+    const sync = gates.hold("reply:x-ahp-host/sync");
+    const settlement = gates.hold("reply:x-ahp-host/delivery/admit");
+    try {
+      local.notify("dispatchAction", title(beta, "Hold ordering"));
+      await sync.reached;
+      writer.notify("dispatchAction", title(channel, "Held remote settlement"));
+      await sawTitle(writer, channel, "Held remote settlement");
+      await eventually(() => ingress.host.routingStats().held > 1 ? true : undefined, "remote action queued");
+      sync.release();
+      await settlement.reached;
+      const failure = await ingress.host.stop().then(() => undefined, (error: unknown) => error);
+      expect(failure).toBeInstanceOf(AggregateError);
+      expect(String((failure as AggregateError).errors)).toContain("1 unresolved remote delivery");
+      expect(ingress.host.status()).toMatchObject({ phase: "stopped", ready: false });
+      expect(titled(watcher, channel, "Held remote settlement")).toBeUndefined();
+    } finally {
+      gates.releaseAll();
+    }
+  }, 15_000);
+
   const remoteHeldSummary = async (scenario: "control" | "withdrawn") => {
     const cluster = await phase("create cluster", createCluster(["review-a", "review-b"], {}, false));
     const { gates, armed } = gatesFor();

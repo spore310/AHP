@@ -271,7 +271,10 @@ describe("P09 guarded client wire admission", () => {
     } }]);
     const result = expect(client.callTool(channel, contract, { path: "parked" })).rejects.toThrow();
     await entered.promise;
-    await f.host.stop();
+    const failure = await f.host.stop().then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect(String((failure as AggregateError).errors)).toContain("1 unresolved provider or remote tool");
+    hosts.splice(hosts.indexOf(f.host), 1);
     await result;
     expect(f.host.toolExecutionStats()).toMatchObject({ active: 1, draining: 1 });
     never.resolve({ value: "settled-only-on-disconnected-client" });
