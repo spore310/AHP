@@ -12,4 +12,6 @@ session, only when called. It is likewise test-only and unauthenticated.
 For test fixtures, `AHP_EXAMPLE_AUTHZ_CAPS` sets both the example reference
 authorizer's resource and binding caps to one integer from 1 through 1,024.
 When unset, both retain the authorizer's default of 128. This setting does not
-change any production configuration.
+change any production configuration. `AHP_EXAMPLE_MAX_LINKS` optionally sets the
+per-connection routing link limit to an integer from 1 through 64; when unset,
+the routing default is 8.

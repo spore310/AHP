@@ -18,7 +18,7 @@ import { createExampleGrantAuthority } from "../../../../../examples/host/applic
 import { assertPublicAuthority } from "./publicAuthority";
 import { assertRemoteDelivery } from "./remoteDelivery";
 import { assertDistributedRouting } from "./routing";
-import { assertHorizontalScaling, assertReplicatedScaling } from "./scaling";
+import { assertHorizontalScaling, assertReplicatedScaling, assertScaleSequence } from "./scaling";
 
 const migrations = ["0001_session_tool_baseline", "0002_agent_work", "0003_durable_session_resources", "0004_work_policy_scheduling", "0005_host_coordination"];
 const namespaceId = "ahp-namespace:conformance/sql";
@@ -64,6 +64,7 @@ export async function testHostCoordination(input: string): Promise<void> {
     await assertDistributedRouting(base.href, await createSchema(), namespaceId);
     await assertHorizontalScaling(base.href, await createSchema(), namespaceId);
     await assertReplicatedScaling(base.href, await createSchema(), namespaceId);
+    await assertScaleSequence(base.href, await createSchema(), namespaceId);
     // Application-owned grants and registrations live beyond any one sender database connection.
     {
       const schema = await createSchema();

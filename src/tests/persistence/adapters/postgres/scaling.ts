@@ -13,7 +13,7 @@ import { parseUnknownJson } from "@jsonrpc";
 import { createExampleMembership, ExamplePeer, freePort } from "../../../../../examples/host/support";
 
 /** Independent-process scaling evidence in a fresh PostgreSQL schema. */
-export async function assertHorizontalScaling(connectionString: string, schema: string, namespaceId: string): Promise<void> {
+export async function assertHorizontalScaling(connectionString: string, schema: string, namespaceId: string, sequence = false): Promise<void> {
   const leaseMs = 1_500;
   // The shared-host sweep and membership cache each run for 2,000 ms (server/helpers.ts, routing/router.ts).
   const sweepMs = 2_000;
@@ -63,7 +63,8 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
   };
   try {
     await sql.query(await readFile(new URL("../../../../../examples/host/application-authority.sql", import.meta.url), "utf8"));
-    const nodes = await Promise.all(["scale-a", "scale-b", "scale-c"].map(async (hostId) => {
+    const ids = sequence ? Array.from({ length: 10 }, (_, index) => `sequence-${String(index)}`) : ["scale-a", "scale-b", "scale-c"];
+    const nodes = await Promise.all(ids.map(async (hostId) => {
       const routingPort = await freePort();
       return { hostId, routingPort, endpoint: `ws://127.0.0.1:${String(routingPort)}/`, maxInstances: hostId === "scale-b" ? 1 : 2 };
     }));
@@ -71,19 +72,35 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
     await save("policy.json", membership.policy);
     const credentials = new Map<string, string>();
     for (const node of nodes) credentials.set(node.hostId, await save(`${node.hostId}.json`, membership.credentials.get(node.hostId)));
-    const start = async (node: (typeof nodes)[number]) => {
+    const start = async (node: (typeof nodes)[number], maxLinks?: number) => {
       const controlPort = await freePort();
       const child = spawn(process.execPath, [createRequire(import.meta.url).resolve("vite-node/cli"), "examples/host/node.ts"], {
         windowsHide: true, stdio: ["ignore", "pipe", "ignore", "ipc"], env: { ...process.env, AHP_HOST_MODE: "distributed",
           AHP_HOST_ID: node.hostId, AHP_NAMESPACE_ID: namespaceId, AHP_DATABASE_URL: connectionString, AHP_DATABASE_SCHEMA: schema,
           AHP_MEMBERSHIP_DIR: directory, AHP_CREDENTIAL_FILE: credentials.get(node.hostId), AHP_ROUTING_HOST: "127.0.0.1", AHP_ROUTING_ENDPOINT: node.endpoint,
           AHP_ROUTING_PORT: String(node.routingPort), AHP_PUBLIC_HOST: "127.0.0.1", AHP_PUBLIC_PORT: "0", AHP_CONTROL_HOST: "127.0.0.1",
-          AHP_CONTROL_PORT: String(controlPort), AHP_ADOPTION: "manual", AHP_DATABASE_POOL: "4", AHP_LEASE_MS: String(leaseMs), AHP_EVENT_POLL_MS: "100" },
+          AHP_CONTROL_PORT: String(controlPort), AHP_ADOPTION: "manual", AHP_DATABASE_POOL: "4", AHP_LEASE_MS: String(leaseMs), AHP_EVENT_POLL_MS: "100",
+          ...(maxLinks === undefined ? {} : { AHP_EXAMPLE_MAX_LINKS: String(maxLinks) }) },
       });
       const exited = once(child, "exit");
       const stop = async () => {
-        if (child.exitCode === null && child.signalCode === null) child.kill();
-        await exited;
+        if (child.exitCode !== null || child.signalCode !== null) {
+          await exited;
+          return;
+        }
+        if (!sequence) {
+          child.kill();
+          await exited;
+          return;
+        }
+        const fallback = setTimeout(() => child.kill(), 10_000);
+        try {
+          if (child.connected) child.send("drain");
+          await exited;
+          assert.equal(child.exitCode, 0, `host ${node.hostId} drain exited with signal ${String(child.signalCode)}`);
+        } finally {
+          clearTimeout(fallback);
+        }
       };
       cleanup.push(stop);
       assert.ok(child.stdout);
@@ -131,7 +148,7 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
       const count = (await sql.query<{ count: number }>("SELECT count(*)::int AS count FROM sessions")).rows[0]?.count;
       const configured = nodes.find((node) => node.hostId === hostId);
       const child = spawn(process.execPath, [createRequire(import.meta.url).resolve("vite-node/cli"), "examples/host/node.ts"], {
-        windowsHide: true, stdio: ["ignore", "ignore", "ignore", "ipc"], env: { ...process.env, AHP_HOST_MODE: "distributed",
+        windowsHide: true, stdio: ["ignore", "ignore", "ignore"], env: { ...process.env, AHP_HOST_MODE: "distributed",
           AHP_HOST_ID: hostId, AHP_INSTANCE_ID: instanceId, AHP_NAMESPACE_ID: configuredNamespace, AHP_DATABASE_URL: connectionString,
           AHP_DATABASE_SCHEMA: schema, AHP_MEMBERSHIP_DIR: directory, AHP_CREDENTIAL_FILE: credentials.get(credentialId),
           AHP_ROUTING_HOST: "127.0.0.1", AHP_ROUTING_ENDPOINT: configured?.endpoint ?? `ws://127.0.0.1:${String(routingPort)}/`,
@@ -152,6 +169,80 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
       await assert.rejects(ExamplePeer.connect(`ws://127.0.0.1:${String(publicPort)}`, "senior"));
       assert.equal((await sql.query<{ count: number }>("SELECT count(*)::int AS count FROM sessions")).rows[0]?.count, count);
     };
+    if (sequence) {
+      await scenario("DH05-04", async () => {
+        const budget = await sql.query<{ available: number }>(
+          "SELECT current_setting('max_connections')::int - current_setting('superuser_reserved_connections')::int AS available");
+        assert.ok((budget.rows[0]?.available ?? 0) >= 93, "database must reserve at least 93 connections");
+        const running: { config: (typeof nodes)[number]; host: Awaited<ReturnType<typeof start>> }[] = [];
+        const add = async (config: (typeof nodes)[number]): Promise<void> => {
+          const host = await start(config, 9);
+          running.push({ config, host });
+          const writer = await connect(host.url, "senior");
+          const channel = `ahp-session:/${config.hostId}`;
+          await writer.call("createSession", { channel });
+          assert.equal((await sql.query<{ owner_host_id: string }>("SELECT owner_host_id FROM sessions WHERE session_uri=$1", [channel])).rows[0]?.owner_host_id, config.hostId);
+        };
+        const catalogue = async (): Promise<void> => {
+          const first = running[0];
+          assert.ok(first);
+          // Allow the existing two-second membership cache to observe the new topology.
+          await delay(sweepMs + 100);
+          const peer = await connect(first.host.url, "senior");
+          const members = (await sql.query<{ host_id: string }>("SELECT host_id FROM host_members WHERE role='active' AND lease_expires_at>clock_timestamp() ORDER BY host_id")).rows.map((row) => row.host_id);
+          assert.deepEqual(members, running.map(({ config }) => config.hostId).sort());
+          const expected = (await sql.query<{ session_uri: string }>("SELECT session_uri FROM sessions WHERE lifecycle_status <> 'retired' ORDER BY session_uri")).rows.map((row) => row.session_uri);
+          const root = await peer.call<{ snapshot: { state: { activeSessions: number } } }>("subscribe", { channel: "ahp-root://" });
+          assert.equal(root.snapshot.state.activeSessions, expected.length);
+          const resources: string[] = [];
+          let cursor: string | undefined;
+          do {
+            const page: { items: { resource: string }[]; nextCursor?: string } = await peer.call("listSessions", { channel: "ahp-root://", limit: 50, ...(cursor === undefined ? {} : { cursor }) });
+            resources.push(...page.items.map((item) => item.resource));
+            cursor = page.nextCursor;
+          } while (cursor !== undefined);
+          assert.equal(new Set(resources).size, resources.length);
+          assert.deepEqual(resources.sort(), expected.sort());
+        };
+        for (const size of [1, 3, 10]) {
+          while (running.length < size) {
+            const config = nodes[running.length];
+            assert.ok(config);
+            await add(config);
+          }
+          await catalogue();
+        }
+        const first = running[0];
+        assert.ok(first);
+        const restart = async (maxLinks: number): Promise<void> => {
+          await first.host.stop();
+          await until(async () => (await sql.query("SELECT 1 FROM host_members WHERE host_id=$1 AND role='active' AND lease_expires_at>clock_timestamp()", [first.config.hostId])).rowCount === 0, "ingress lease released");
+          first.host = await start(first.config, maxLinks);
+          await delay(sweepMs + 100);
+        };
+        await restart(2);
+        const limited = await connect(first.host.url, "senior");
+        const reply = await limited.request("listSessions", { channel: "ahp-root://", limit: 50 }, 30_000);
+        assert.deepEqual(reply.error, { code: -32603, message: "Routed request unavailable" });
+        assert.equal(reply.result, undefined);
+        await restart(9);
+        await catalogue();
+        for (const removed of running.slice(3)) {
+          const sessions = (await sql.query<{ session_uri: string }>("SELECT session_uri FROM sessions WHERE owner_host_id=$1 AND lifecycle_status <> 'retired'", [removed.config.hostId])).rows;
+          for (const { session_uri: session } of sessions) {
+            const response = await fetch(`${removed.host.control}/transfer?session=${encodeURIComponent(session)}&to=${encodeURIComponent(first.config.hostId)}`, { method: "POST" });
+            assert.ok(response.ok, `transfer ${session}`);
+          }
+          await removed.host.stop();
+        }
+        const removedIds = running.splice(3).map(({ config }) => config.hostId);
+        await until(async () => (await sql.query("SELECT 1 FROM host_members WHERE host_id=ANY($1::text[]) AND role='active' AND lease_expires_at>clock_timestamp()", [removedIds])).rowCount === 0, "removed hosts inactive");
+        const owners = (await sql.query<{ owner_host_id: string }>("SELECT owner_host_id FROM sessions WHERE lifecycle_status <> 'retired'")).rows;
+        assert.ok(owners.every((row) => running.some(({ config }) => config.hostId === row.owner_host_id)));
+        await catalogue();
+      });
+      return;
+    }
     const [aConfig, bConfig, cConfig] = nodes;
     assert.ok(aConfig && bConfig && cConfig);
     let a!: Awaited<ReturnType<typeof start>>;
@@ -274,6 +365,16 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
     await sql.end();
     for (const file of files) await unlink(file);
     await rmdir(directory);
+  }
+}
+
+/** The ten-owner sequence runs in its own migrated schema. */
+export async function assertScaleSequence(connectionString: string, schema: string, namespaceId: string): Promise<void> {
+  try {
+    await assertHorizontalScaling(connectionString, schema, namespaceId, true);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("DH05-04:")) throw error;
+    throw new Error(`DH05-04: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }
 }
 
