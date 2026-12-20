@@ -181,8 +181,10 @@ export function createHostedWork(options: AHPServerOptions, sessions: SessionsFa
         epoch = randomUUID();
       }
       for (const session of (await durable.sessions.listRecoverable()).slice(0, 32)) {
+        if (stopped()) return;
         if (session.lifecycle === "active") await durable.work.expireExhausted(session.ref, 32);
       }
+      if (stopped()) return;
       if (settings.hooks?.onLeaseAuthorityLost && !timer) {
         service.authorityChanged();
         timer = setInterval(service.authorityChanged.bind(service), Math.max(30000, 2 * (settings.hookDeadlineMs ?? 5000)));

@@ -63,6 +63,12 @@ export interface StorageControl {
   /** Hands one event to the host exactly as the store would. */
   deliver(delivery: HostEventDelivery): void;
   readonly calls: Map<StorageStep, number>;
+  coordinationSubscriptions: number;
+  coordinationUnsubscriptions: number;
+  workSubscriptions: number;
+  workUnsubscriptions: number;
+  acquisitions: number;
+  releases: number;
 }
 
 /**
@@ -73,6 +79,7 @@ export interface StorageControl {
 export const instrumentStorage = (storage: DurableStorage, gates: Gates): { readonly storage: DurableStorage; readonly control: StorageControl } => {
   let listener: ((delivery: HostEventDelivery) => void) | undefined;
   const control: StorageControl = { faults: new Map(), outages: new Map(), dropAuthorityHints: false, captureEvents: false, buffered: [], calls: new Map(),
+    coordinationSubscriptions: 0, coordinationUnsubscriptions: 0, workSubscriptions: 0, workUnsubscriptions: 0, acquisitions: 0, releases: 0,
     deliver: (delivery) => {
       listener?.(delivery);
     } };
@@ -98,6 +105,7 @@ export const instrumentStorage = (storage: DurableStorage, gates: Gates): { read
     return value;
   };
   return { control, storage: { async acquire(hostId, onLost, claim) {
+    control.acquisitions += 1;
     const real = await storage.acquire(hostId, onLost, claim === undefined
       ? undefined
       : { ...claim, onAuthorityRevoked: (revision) => {
@@ -105,6 +113,7 @@ export const instrumentStorage = (storage: DurableStorage, gates: Gates): { read
         } });
     control.lease = real;
     control.lost = onLost;
+    await gates.pass("acquire:after");
     const coordination = real.coordination;
     const coordinated = coordination === undefined
       ? {}
@@ -117,22 +126,43 @@ export const instrumentStorage = (storage: DurableStorage, gates: Gates): { read
           listOwned: (after: string | undefined) => step("listOwned", () => coordination.listOwned(after)),
           subscribeEvents(next: (delivery: HostEventDelivery) => void) {
             listener = next;
-            return coordination.subscribeEvents((delivery) => {
+            control.coordinationSubscriptions += 1;
+            const unsubscribe = coordination.subscribeEvents((delivery) => {
               if (control.captureEvents) control.buffered.push(delivery);
               else next(delivery);
             });
+            return () => {
+              control.coordinationUnsubscriptions += 1;
+              unsubscribe();
+            };
           },
         } };
     return {
       ...real,
+      async release() {
+        control.releases += 1;
+        await real.release();
+      },
       ...coordinated,
+      ...(real.workEvents && { workEvents: { subscribe(next) {
+        control.workSubscriptions += 1;
+        const unsubscribe = real.workEvents?.subscribe(next);
+        return () => {
+          control.workUnsubscriptions += 1;
+          unsubscribe?.();
+        };
+      } } }),
       resources: {
         ...real.resources,
         listSession: (session) => step("listSession", () => real.resources.listSession(session)),
       },
       sessions: {
         ...real.sessions,
-        listRecoverable: (after) => step("listRecoverable", () => real.sessions.listRecoverable(after)),
+        listRecoverable: async (after) => {
+          const result = await step("listRecoverable", () => real.sessions.listRecoverable(after));
+          if (control.workSubscriptions > 0) await gates.pass("work:recovery");
+          return result;
+        },
         commitState: (input, admission) => step("commitState", () => real.sessions.commitState(input, admission)),
         transition: (input, admission) => step("transition", () => real.sessions.transition(input, admission)),
         beginRetirement: (session, admission, onCancelled) => step("beginRetirement", () => real.sessions.beginRetirement(session, admission, onCancelled)),

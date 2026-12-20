@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as hostedWorkModule from "@host/helpers/work";
+import * as routingModule from "@host/helpers/routing";
 import { HOST_HEALTH_LIVE_PATH, HOST_HEALTH_READY_PATH, HOST_HEALTH_STARTUP_PATH, createAHPServer } from "@host";
 import { createAHPServer as legacyCreateAHPServer } from "@websocket";
 import { mockProvider } from "@sessions/mock";
@@ -28,6 +30,294 @@ function replicas() {
 }
 
 describe("single and replicated host lifecycle", () => {
+  it("DH06-02 releases a lease acquired after shutdown begins", async () => {
+    const { provider } = createExamplePersistence();
+    const storage = provider.durability;
+    if (!storage) throw new Error("fixture");
+    const gates = createGates();
+    const hold = gates.hold("acquire:after");
+    const instrumented = instrumentStorage(storage, gates);
+    const timeouts = vi.spyOn(globalThis, "setTimeout");
+    const intervals = vi.spyOn(globalThis, "setInterval");
+    onCleanup(() => {
+      timeouts.mockRestore();
+      intervals.mockRestore();
+      return Promise.resolve();
+    });
+    let releases = 0;
+    const counted = { async acquire(...args: Parameters<typeof storage.acquire>) {
+      const lease = await instrumented.storage.acquire(...args);
+      return { ...lease, async release() {
+        releases += 1;
+        await lease.release();
+      } };
+    } };
+    const membership = createExampleMembership(namespaceId, [{ hostId: "review-app" }]);
+    const node = createExampleNode({ hostId: "review-app", mode: "partitioned", namespaceId, membership, storage: counted,
+      persistence: sharePersistence(provider), instanceId: "late-acquisition" });
+    onCleanup(async () => {
+      gates.releaseAll();
+      await node.stop();
+    });
+    const start = node.host.start().then(() => "started", () => "rejected");
+    await hold.reached;
+    let stopped = false;
+    const stop = node.host.stop().then(() => {
+      stopped = true;
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(node.host.status()).toMatchObject({ phase: "stopped", ready: false });
+    expect(stopped).toBe(false);
+    hold.release();
+    await stop;
+    expect(await start).toBe("rejected");
+    expect(releases).toBe(1);
+    expect(instrumented.control.lease?.isOpen()).toBe(false);
+    expect(instrumented.control.coordinationSubscriptions).toBe(0);
+    expect(instrumented.control.workSubscriptions).toBe(0);
+    expect(timeouts.mock.calls.filter(([callback]) => typeof callback === "function" && callback.name === "watchCredential")).toHaveLength(0);
+    expect(intervals.mock.calls.filter(([callback]) => typeof callback === "function" && String(callback).includes("reconcile"))).toHaveLength(0);
+    expect(node.host.status()).toMatchObject({ phase: "stopped", ready: false });
+    await expect(node.host.start()).rejects.toThrow("AHP host cannot be started after shutdown has begun.");
+  });
+
+  it("DH06-02 reports failure releasing a late-acquired lease", async () => {
+    const { provider } = createExamplePersistence();
+    const storage = provider.durability;
+    if (!storage) throw new Error("fixture");
+    const gates = createGates();
+    const hold = gates.hold("acquire:after");
+    const instrumented = instrumentStorage(storage, gates);
+    let releases = 0;
+    const failing = { async acquire(...args: Parameters<typeof storage.acquire>) {
+      const lease = await instrumented.storage.acquire(...args);
+      return { ...lease, async release() {
+        releases += 1;
+        await lease.release();
+        throw new Error("late lease cleanup failed");
+      } };
+    } };
+    const membership = createExampleMembership(namespaceId, [{ hostId: "review-app" }]);
+    const node = createExampleNode({ hostId: "review-app", mode: "partitioned", namespaceId, membership, storage: failing,
+      persistence: sharePersistence(provider), instanceId: "late-cleanup-failure" });
+    onCleanup(async () => {
+      gates.releaseAll();
+      await node.stop();
+    });
+    const start = node.host.start().then(() => "started", () => "rejected");
+    await hold.reached;
+    const stop = node.host.stop();
+    hold.release();
+    await expect(stop).rejects.toThrow("AHP host shutdown failed");
+    expect(await start).toBe("rejected");
+    expect(releases).toBe(1);
+    expect(instrumented.control.lease?.isOpen()).toBe(false);
+    expect(instrumented.control.coordinationSubscriptions).toBe(0);
+    expect(instrumented.control.workSubscriptions).toBe(0);
+    expect(node.host.status()).toMatchObject({ phase: "stopped", ready: false });
+    await expect(node.host.start()).rejects.toThrow("AHP host cannot be started after shutdown has begun.");
+  });
+
+  it("DH06-02 reports a lease cleanup failure and remains stopped", async () => {
+    const { provider } = createExamplePersistence();
+    const storage = provider.durability;
+    if (!storage) throw new Error("fixture");
+    let releases = 0;
+    const failing = { async acquire(...args: Parameters<typeof storage.acquire>) {
+      const lease = await storage.acquire(...args);
+      return { ...lease, async release() {
+        releases += 1;
+        await lease.release();
+        throw new Error("lease cleanup failed");
+      } };
+    } };
+    const membership = createExampleMembership(namespaceId, [{ hostId: "review-app" }]);
+    const node = createExampleNode({ hostId: "review-app", mode: "partitioned", namespaceId, membership, storage: failing,
+      persistence: sharePersistence(provider), instanceId: "failed-cleanup" });
+    onCleanup(() => node.stop());
+    await node.host.start();
+    await expect(node.host.stop()).rejects.toThrow("AHP host shutdown failed");
+    expect(releases).toBe(1);
+    expect(node.host.status()).toMatchObject({ phase: "stopped", ready: false });
+    await expect(node.host.start()).rejects.toThrow("AHP host cannot be started after shutdown has begun.");
+  });
+
+  it("DH06-02 stops while hosted work is starting without retaining its subscription", async () => {
+    const { provider } = createExamplePersistence();
+    const storage = provider.durability;
+    if (!storage) throw new Error("fixture");
+    const gates = createGates();
+    const hold = gates.hold("work:recovery");
+    const instrumented = instrumentStorage(storage, gates);
+    const membership = createExampleMembership(namespaceId, [{ hostId: "review-app" }]);
+    const node = createExampleNode({ hostId: "review-app", mode: "partitioned", namespaceId, membership, storage: instrumented.storage,
+      persistence: sharePersistence(provider), instanceId: "work-start-race" });
+    onCleanup(async () => {
+      gates.releaseAll();
+      await node.stop();
+    });
+    const start = node.host.start().then(() => "started", () => "rejected");
+    await hold.reached;
+    expect(instrumented.control.workSubscriptions).toBe(1);
+    const stop = node.host.stop();
+    expect(instrumented.control.workUnsubscriptions).toBe(1);
+    hold.release();
+    await stop;
+    expect(await start).toBe("rejected");
+    expect(instrumented.control.workSubscriptions).toBe(1);
+    expect(instrumented.control.workUnsubscriptions).toBe(1);
+    expect(instrumented.control.coordinationSubscriptions).toBe(0);
+    expect(node.host.status()).toMatchObject({ phase: "stopped", ready: false });
+  });
+
+  it("DH06-02 does not install the work authority timer after close", async () => {
+    const original = hostedWorkModule.createHostedWork;
+    const factory = vi.spyOn(hostedWorkModule, "createHostedWork").mockImplementation((options, ...args) => original({ ...options,
+      agentWork: options.agentWork && { ...options.agentWork, hooks: { onLeaseAuthorityLost: () => ({ action: "requeue" }) } },
+    }, ...args));
+    const timers = vi.spyOn(globalThis, "setInterval");
+    const { provider } = createExamplePersistence();
+    const storage = provider.durability;
+    if (!storage) throw new Error("fixture");
+    const gates = createGates();
+    const hold = gates.hold("work:recovery");
+    const instrumented = instrumentStorage(storage, gates);
+    const membership = createExampleMembership(namespaceId, [{ hostId: "review-app" }]);
+    const node = createExampleNode({ hostId: "review-app", mode: "partitioned", namespaceId, membership, storage: instrumented.storage,
+      persistence: sharePersistence(provider), instanceId: "work-timer-race" });
+    try {
+      const start = node.host.start().then(() => "started", () => "rejected");
+      await hold.reached;
+      const stop = node.host.stop();
+      hold.release();
+      await stop;
+      expect(await start).toBe("rejected");
+      expect(timers.mock.calls.filter(([callback, delay]) => delay === 30_000 && typeof callback === "function"
+        && callback.name.includes("authorityChanged"))).toHaveLength(0);
+      expect(node.host.status().phase).toBe("stopped");
+      const control = createExampleNode({ hostId: "review-app", mode: "partitioned", namespaceId, membership, storage,
+        persistence: sharePersistence(provider), instanceId: "work-timer-control" });
+      onCleanup(() => control.stop());
+      await control.host.start();
+      expect(timers.mock.calls.filter(([callback, delay]) => delay === 30_000 && typeof callback === "function"
+        && callback.name.includes("authorityChanged"))).toHaveLength(1);
+      await control.host.stop();
+    } finally {
+      gates.releaseAll();
+      for (const [index, call] of timers.mock.calls.entries()) {
+        if (call[1] === 30_000 && typeof call[0] === "function" && call[0].name.includes("authorityChanged")) {
+          clearInterval(timers.mock.results[index]?.value as ReturnType<typeof setInterval> | undefined);
+        }
+      }
+      timers.mockRestore();
+      factory.mockRestore();
+      await node.stop().catch(() => undefined);
+    }
+  });
+
+  it("DH06-01 installs and releases active distributed resources once", async () => {
+    const cluster = await createCluster(["review-a"], {}, false);
+    const instrumented = instrumentStorage(cluster.storage, createGates());
+    const endpoint = cluster.endpoints.get("review-a");
+    if (!endpoint) throw new Error("fixture");
+    let relayStarts = 0;
+    let relayStops = 0;
+    const original = routingModule.createRelayListener;
+    const relay = vi.spyOn(routingModule, "createRelayListener").mockImplementation((options) => {
+      const listener = original(options);
+      return { ...listener, start() {
+        relayStarts += 1;
+        return listener.start();
+      }, stop() {
+        relayStops += 1;
+        return listener.stop();
+      } };
+    });
+    const timeouts = vi.spyOn(globalThis, "setTimeout");
+    const intervals = vi.spyOn(globalThis, "setInterval");
+    const clearTimeouts = vi.spyOn(globalThis, "clearTimeout");
+    const clearIntervals = vi.spyOn(globalThis, "clearInterval");
+    const node = createExampleNode({ hostId: "review-a", mode: "distributed", namespaceId: cluster.membership.policy.namespaceId,
+      membership: cluster.membership, storage: instrumented.storage, persistence: sharePersistence(cluster.persistence),
+      routing: { host: "127.0.0.1", port: Number(new URL(endpoint).port), endpoint } });
+    try {
+      const [first, second] = await Promise.all([node.host.start(), node.host.start()]);
+      expect(second).toEqual(first);
+      expect(await node.host.start()).toEqual(first);
+      const credential = timeouts.mock.calls.findIndex(([callback]) => typeof callback === "function" && callback.name === "watchCredential");
+      const sweep = intervals.mock.calls.findIndex(([callback]) => typeof callback === "function" && String(callback).includes("reconcile"));
+      expect(credential).toBeGreaterThanOrEqual(0);
+      expect(sweep).toBeGreaterThanOrEqual(0);
+      expect(timeouts.mock.calls.filter(([callback]) => typeof callback === "function" && callback.name === "watchCredential")).toHaveLength(1);
+      expect(intervals.mock.calls.filter(([callback]) => typeof callback === "function" && String(callback).includes("reconcile"))).toHaveLength(1);
+      expect(instrumented.control.acquisitions).toBe(1);
+      expect(instrumented.control.coordinationSubscriptions).toBe(1);
+      expect(instrumented.control.workSubscriptions).toBe(1);
+      expect(relayStarts).toBe(1);
+      await node.host.stop();
+      expect(instrumented.control.releases).toBe(1);
+      expect(instrumented.control.coordinationUnsubscriptions).toBe(1);
+      expect(instrumented.control.workUnsubscriptions).toBe(1);
+      expect(relayStops).toBe(1);
+      expect(clearTimeouts.mock.calls.filter(([handle]) => handle === timeouts.mock.results[credential]?.value)).toHaveLength(1);
+      expect(clearIntervals.mock.calls.filter(([handle]) => handle === intervals.mock.results[sweep]?.value)).toHaveLength(1);
+    } finally {
+      await node.stop().catch(() => undefined);
+      relay.mockRestore();
+      timeouts.mockRestore();
+      intervals.mockRestore();
+      clearTimeouts.mockRestore();
+      clearIntervals.mockRestore();
+    }
+  });
+
+  it("DH06-01 shares concurrent starts while a replica waits in standby", async () => {
+    const { storage, provider, membership } = replicas();
+    const first = createExampleNode({ hostId: "review-app", mode: "replicated", namespaceId, membership, storage,
+      persistence: sharePersistence(provider), instanceId: "active", standbyRetryMs: 20 });
+    const instrumented = instrumentStorage(storage, createGates());
+    onCleanup(() => first.stop());
+    await first.host.start();
+    await eventually(() => first.host.status().ready, "active replica");
+    const relay = vi.spyOn(routingModule, "createRelayListener");
+    const timeouts = vi.spyOn(globalThis, "setTimeout");
+    const intervals = vi.spyOn(globalThis, "setInterval");
+    const clears = vi.spyOn(globalThis, "clearTimeout");
+    onCleanup(() => {
+      relay.mockRestore();
+      timeouts.mockRestore();
+      intervals.mockRestore();
+      clears.mockRestore();
+      return Promise.resolve();
+    });
+    const standby = createExampleNode({ hostId: "review-app", mode: "replicated", namespaceId, membership, storage: instrumented.storage,
+      persistence: sharePersistence(provider), instanceId: "standby", standbyRetryMs: 20 });
+    onCleanup(() => standby.stop());
+    const [address, concurrent] = await Promise.all([standby.host.start(), standby.host.start()]);
+    expect(concurrent).toEqual(address);
+    await eventually(() => standby.host.status().phase === "standby", "standby replica");
+    expect(await standby.host.start()).toEqual(address);
+    expect(instrumented.control.coordinationSubscriptions).toBe(0);
+    await first.host.stop();
+    await eventually(() => standby.host.status().ready, "standby promotion");
+    const promoted = await Promise.all([standby.host.start(), standby.host.start()]);
+    expect(promoted).toEqual([address, address]);
+    expect(await standby.host.start()).toEqual(address);
+    expect(instrumented.control.coordinationSubscriptions).toBe(1);
+    expect(instrumented.control.workSubscriptions).toBe(1);
+    expect(instrumented.control.acquisitions).toBe(1);
+    expect(relay).not.toHaveBeenCalled();
+    expect(intervals.mock.calls.filter(([callback]) => typeof callback === "function" && String(callback).includes("reconcile"))).toHaveLength(0);
+    const credentials = timeouts.mock.calls.flatMap(([callback], index) => typeof callback === "function" && callback.name === "watchCredential" ? [index] : []);
+    expect(credentials).toHaveLength(1);
+    await standby.host.stop();
+    expect(instrumented.control.releases).toBe(1);
+    expect(instrumented.control.coordinationUnsubscriptions).toBe(1);
+    expect(instrumented.control.workUnsubscriptions).toBe(1);
+    expect(clears.mock.calls.filter(([handle]) => handle === timeouts.mock.results[credentials[0] ?? -1]?.value)).toHaveLength(1);
+    expect(standby.host.status().phase).toBe("stopped");
+  });
+
   it("keeps a distributed host unready until its first membership read completes", async () => {
     const cluster = await createCluster(["review-a"], {}, false);
     const gates = createGates();

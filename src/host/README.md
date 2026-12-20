@@ -136,6 +136,9 @@ role or session authority.
   owned sessions, then binds the listener.
 - In `replicated` mode `start()` binds the listener first and resolves while
   the instance may still be a standby. Activation continues in the background.
+- Concurrent and repeated `start()` calls share one startup result. Once shutdown
+  begins, `start()` rejects; `stop()` waits for an in-flight activation to release
+  a late-acquired lease and reports lease cleanup failures.
 - With a topology, the public listener answers `GET /livez`, `/startupz` and
   `/readyz`. A standby and a recovering host are alive and unready. Only a
   stopped host fails liveness.

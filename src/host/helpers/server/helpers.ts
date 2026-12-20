@@ -85,6 +85,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
   const maxInitialSubscriptions = setupCount(security?.maxInitialSubscriptions);
   let durability = options.sessions.durability;
   let currentLease: DurableHost | undefined;
+  let lateReleaseFailure: unknown;
   const hostCurrent = (): boolean => admission === undefined || (admission.isCurrent()
     && (currentLease?.isOpen() ?? topology?.mode === "single") && (!prepareNamespace || (installed !== undefined
       && installed.activation.namespaceRevision === currentLease?.coordination?.authorityRevision())));
@@ -186,10 +187,20 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
       const claim = topology?.claim({ signal: activation.signal, onAuthorityRevoked: (revision) => {
         if (owner.lease) authorityRevoked(owner.lease, revision);
       }, onStandby: () => {
+        if (isStopped()) return;
         phase = "standby";
         diagnostic("hostStandby");
       } });
       const lease = await acquire(id, onLost, claim && { ...claim, requireAuthorityRefresh: !!prepareNamespace });
+      if (isStopped()) {
+        try {
+          await lease.release();
+        } catch (error) {
+          lateReleaseFailure = error;
+          throw error;
+        }
+        throw new Error(HOST_STOPPED);
+      }
       owner.lease = lease;
       currentLease = lease;
       try {
@@ -630,6 +641,8 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     await options.agentWork.dispose();
   };
 
+  let startup: Promise<AddressInfo> | undefined;
+  let activating: Promise<void> | undefined;
   const performStop = async (): Promise<void> => {
     const failures: unknown[] = [];
     const attempt = async (cleanup: () => unknown): Promise<void> => {
@@ -650,6 +663,9 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     });
     await attempt(() => binding.drainTools());
     await (earlyDisposal ?? attempt(() => sessions.dispose()));
+    // Activation may still hold an acquisition whose result must be released before shutdown completes.
+    await activating?.catch(() => undefined);
+    if (lateReleaseFailure !== undefined) failures.push(lateReleaseFailure);
     await attempt(disposeAgentWork);
     await Promise.all([retireAdmissions, retireOwners]);
     if (failures.length > 0) {
@@ -691,49 +707,56 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     }),
     toolExecutionStats: binding.toolStats.bind(binding),
     sessions: hostedSessions,
-    start: async (): Promise<AddressInfo> => {
-      if (stopped) {
-        throw new Error(HOST_STOPPED);
-      }
-      // Ownership, recovery and work services complete before this instance reports ready.
-      const activate = async (): Promise<void> => {
-        if (sessions.durability) await sessions.durability.start(() => {
-          if (admission && !admission.isCurrent()) diagnostic("hostCredentialExpired");
-          void stop().catch(() => undefined);
-        });
+    start: (): Promise<AddressInfo> => {
+      if (stopped) return Promise.reject(new Error(HOST_STOPPED));
+      if (startup) return startup;
+      startup = Promise.resolve().then(async () => {
         if (isStopped()) throw new Error(HOST_STOPPED);
-        await hostedWork?.start();
-        await relay?.start();
-        if (isStopped()) throw new Error(HOST_STOPPED);
-        watchCoordination();
-        clearTimeout(credentialTimer);
-        watchCredential();
-        if (isStopped()) throw new Error(HOST_STOPPED);
-        phase = "active";
-        void router?.prime().catch(() => undefined);
-        if (topology !== undefined) diagnostic("hostActive");
-        if (topology?.adoption === "automatic") void sweep();
-      };
-      try {
-        phase = "starting";
-        if (topology?.standby === true) {
-          // A replica is observable before it owns anything: the listener answers
-          // probes and refuses protocol traffic until activation finishes.
-          const address = await transport.start();
-          void activate().catch(() => {
-            if (isStopped()) return;
-            diagnostic("lifecycleFailed");
+        // Ownership, recovery and work services complete before this instance reports ready.
+        const activate = async (): Promise<void> => {
+          if (sessions.durability) await sessions.durability.start(() => {
+            if (admission && !admission.isCurrent()) diagnostic("hostCredentialExpired");
             void stop().catch(() => undefined);
           });
-          return address;
+          if (isStopped()) throw new Error(HOST_STOPPED);
+          await hostedWork?.start();
+          if (isStopped()) throw new Error(HOST_STOPPED);
+          await relay?.start();
+          if (isStopped()) throw new Error(HOST_STOPPED);
+          watchCoordination();
+          clearTimeout(credentialTimer);
+          watchCredential();
+          if (isStopped()) throw new Error(HOST_STOPPED);
+          phase = "active";
+          void router?.prime().catch(() => undefined);
+          if (topology !== undefined) diagnostic("hostActive");
+          if (topology?.adoption === "automatic") void sweep();
+        };
+        try {
+          phase = "starting";
+          if (topology?.standby === true) {
+            // A replica is observable before it owns anything: the listener answers
+            // probes and refuses protocol traffic until activation finishes.
+            const address = await transport.start();
+            if (isStopped()) throw new Error(HOST_STOPPED);
+            activating = activate();
+            void activating.catch(() => {
+              if (isStopped()) return;
+              diagnostic("lifecycleFailed");
+              void stop().catch(() => undefined);
+            });
+            return address;
+          }
+          activating = activate();
+          await activating;
+          return await transport.start();
+        } catch (error) {
+          diagnostic("lifecycleFailed");
+          await stop();
+          throw error;
         }
-        await activate();
-        return await transport.start();
-      } catch (error) {
-        diagnostic("lifecycleFailed");
-        await stop();
-        throw error;
-      }
+      });
+      return startup;
     },
     stop,
     status: () => Object.freeze({
