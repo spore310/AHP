@@ -16,13 +16,14 @@ change any production configuration. `AHP_EXAMPLE_MAX_LINKS` optionally sets the
 per-connection routing link limit to an integer from 1 through 64; when unset,
 the routing default is 8.
 
-For an opt-in TLS routing listener, set `AHP_ROUTING_TLS_CERT` and
-`AHP_ROUTING_TLS_KEY` to PEM file paths; both must be set together. Set
-`AHP_ROUTING_TLS_CA` to the PEM CA file trusted when dialing `wss:` routing
-endpoints. The link verifies the certificate and endpoint hostname. With these
+For opt-in TLS routing, set `AHP_ROUTING_TLS_CERT`, `AHP_ROUTING_TLS_KEY`, and
+`AHP_ROUTING_TLS_CA` together to PEM file paths. Partial configuration fails at
+startup. The CA is trusted when dialing routing endpoints; the link verifies the
+certificate and endpoint hostname. TLS configuration also enables the SDK's
+`requireTls` policy, which rejects plaintext routing endpoints. With all three
 variables unset, routing retains its existing behavior.
 
 This is server-authenticated TLS: the routing link carries no client
 certificate, so client-certificate checks are not tested. Hosts authenticate
 one another using membership credentials inside the encrypted link. Protect
-private keys and use the SDK's `requireTls` policy when TLS must be mandatory.
+private keys.

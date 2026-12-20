@@ -90,7 +90,10 @@ const routingPort = integer("AHP_ROUTING_PORT");
 const routingCert = env("AHP_ROUTING_TLS_CERT");
 const routingKey = env("AHP_ROUTING_TLS_KEY");
 const routingCa = env("AHP_ROUTING_TLS_CA");
-if ((routingCert === undefined) !== (routingKey === undefined)) throw new Error("AHP_ROUTING_TLS_CERT and AHP_ROUTING_TLS_KEY must be set together.");
+if ([routingCert, routingKey, routingCa].some((value) => value !== undefined)
+  && [routingCert, routingKey, routingCa].some((value) => value === undefined)) {
+  throw new Error("AHP_ROUTING_TLS_CERT, AHP_ROUTING_TLS_KEY and AHP_ROUTING_TLS_CA must all be set together.");
+}
 const maxLinks = integer("AHP_EXAMPLE_MAX_LINKS");
 if (maxLinks !== undefined && (maxLinks < 1 || maxLinks > 64)) throw new Error("AHP_EXAMPLE_MAX_LINKS must be between 1 and 64.");
 const connect = exampleRoutingConnect();
@@ -115,6 +118,7 @@ const node = createExampleNode({
     prepare: ({ signal }) => Promise.resolve({ signal, scopes: [], allowGlobalSequence: true, validUntil: Date.now() + 60_000,
       isCurrent: () => !signal.aborted, release() {} }) } }),
   ...(membership === undefined ? {} : { membership, credentialSource }),
+  ...(routingCert === undefined ? {} : { requireTls: true }),
   publicHost: env("AHP_PUBLIC_HOST") ?? "127.0.0.1", publicPort: integer("AHP_PUBLIC_PORT") ?? 0,
   ...(routingPort === undefined
     ? {}
