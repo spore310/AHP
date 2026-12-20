@@ -110,12 +110,15 @@ const createFixture = async (options: FixtureOptions = {}) => {
   const rows = [...(options.members ?? ((defaults) => defaults))([member("host-a"), member("host-b"), member("host-c"), ...(options.extraOwners ? [member("host-d"), member("host-e")] : [])])];
   let memberReads = 0;
   let failMembers = false;
-  const coordination: Pick<HostCoordination, "hostId" | "instanceId" | "generation" | "members" | "locate" | "locateResource"> = {
+  let heldMembers: Promise<void> | undefined;
+  const coordination: Pick<HostCoordination, "hostId" | "instanceId" | "generation" | "members" | "locate" | "locateResource" | "sessionOwnerHosts"> = {
     hostId: "host-a", instanceId: "host-a-instance", generation: "7",
     members: () => {
       memberReads++;
-      return failMembers ? Promise.reject(new Error("membership unavailable")) : Promise.resolve([...rows]);
+      if (failMembers) return Promise.reject(new Error("membership unavailable"));
+      return heldMembers === undefined ? Promise.resolve([...rows]) : heldMembers.then(() => [...rows]);
     },
+    sessionOwnerHosts: () => Promise.resolve([...new Set(store.values())]),
     locateResource: (domainId, resource) => {
       resourceLookups.push(resource.id);
       const hostId = domainId === "support" ? store.get(resource.id) : undefined;
@@ -182,10 +185,13 @@ const createFixture = async (options: FixtureOptions = {}) => {
 
   // What this host committed for the connection. A paused confirmation is resolved by the test.
   const settles: string[] = [];
+  const discarded: string[] = [];
   const pausedSettles: Promise<void>[] = [];
   const local = new Set(options.local ?? []);
   const router = createHostRouter({
     admission: admissions.a, coordination: () => options.noCoordination ? undefined : coordination as HostCoordination,
+    checkLocalCatalogue: () => Promise.resolve(),
+    discardLocalCursor: (_connectionId: string, cursor: string) => { discarded.push(cursor); },
     isLocal: (uri) => local.has(uri),
     settleLocal: (connectionId) => {
       settles.push(connectionId);
@@ -276,7 +282,7 @@ const createFixture = async (options: FixtureOptions = {}) => {
   await expect(request("initialize", INITIALIZE)).resolves.toEqual({ protocolVersion: "1.0.0", serverSeq: 0, snapshots: [] });
 
   return {
-    admissions, router, context, store, lookups, resourceLookups, connects, frames, settles, localCalls, invoke, request, rows,
+    admissions, router, context, store, lookups, resourceLookups, connects, frames, settles, discarded, localCalls, invoke, request, rows,
     connection: async (connectionId: string) => {
       const callbacks: (() => void)[] = [];
       const nextContext: WebSocketConnectionContext = { ...context, connectionId, send: () => true, onClose: (handler) => {
@@ -299,6 +305,7 @@ const createFixture = async (options: FixtureOptions = {}) => {
     },
     memberReads: () => memberReads,
     failMembers: (fail: boolean) => { failMembers = fail; },
+    holdMembers: (hold: Promise<void>) => { heldMembers = hold; },
     link: (hostId: string): FakeLink => {
       const link = links.get(hostId);
       assert.ok(link !== undefined, `no link to ${hostId}`);
@@ -701,6 +708,108 @@ describe("host router", () => {
     expect(error.message).toBe(REFUSAL_MESSAGE);
     expect(fixture.contextCloses()).toBe(1);
     expect(fixture.link("host-b").closes()).toBe(1);
+  });
+
+  it("deduplicates concurrent initial membership reads", async () => {
+    const fixture = await createFixture();
+    const hold = deferred();
+    fixture.holdMembers(hold.promise);
+    const before = fixture.memberReads();
+    const first = fixture.router.prime();
+    const second = fixture.router.prime();
+    expect(fixture.memberReads() - before).toBe(1);
+    hold.resolve();
+    await Promise.all([first, second]);
+    expect(fixture.router.ready()).toBe(true);
+  });
+
+  it.each(["listSessions", "subscribe", "initialize"])("refuses %s instead of serving locally without a route", async (method) => {
+    const fixture = await createFixture();
+    const params = method === "initialize" ? { ...INITIALIZE, initialSubscriptions: ["ahp-root://"] } : { channel: "ahp-root://" };
+    const unattached = { ...fixture.context, connectionId: "unattached" };
+    const absent = rejection(await settled(fixture.invoke(method, params, "request", unattached).reply));
+    expect([absent.code, absent.message]).toEqual([-32603, "Routed request unavailable"]);
+    fixture.router.close();
+    const closed = rejection(await settled(fixture.request(method, params)));
+    expect([closed.code, closed.message]).toEqual([-32603, "Routed request unavailable"]);
+  });
+
+  it("does not return a local page when its route closes while the handler is pending", async () => {
+    const fixture = await createFixture({ members: (rows) => rows.filter((row) => row.hostId === "host-a") });
+    const pending = Promise.withResolvers<unknown>();
+    fixture.scriptLocal("listSessions", () => pending.promise);
+    const reply = settled(fixture.request("listSessions", { channel: "ahp-root://", limit: 1 }));
+    await turn();
+    fixture.router.close();
+    pending.resolve({ items: [], nextCursor: "closed-cursor" });
+    const error = rejection(await reply);
+    expect([error.code, error.message]).toEqual([-32603, "Routed request unavailable"]);
+    expect(fixture.discarded).toEqual(["closed-cursor"]);
+  });
+
+  it("refuses a catalogue with a durable owner absent from active membership, then succeeds after transfer", async () => {
+    const fixture = await createFixture({ members: (rows) => rows.filter((row) => row.hostId === "host-a") });
+    const uri = sessionUri("departed");
+    fixture.store.set(uri, "host-b");
+    const error = rejection(await settled(fixture.request("listSessions", { channel: "ahp-root://" })));
+    expect([error.code, error.message]).toEqual([-32603, "Routed request unavailable"]);
+    fixture.store.set(uri, "host-a");
+    fixture.scriptLocal("listSessions", () => ({ items: [{ resource: uri, modifiedAt: "1" }] }));
+    expect(await fixture.request("listSessions", { channel: "ahp-root://" })).toEqual({ items: [{ resource: uri, modifiedAt: "1" }] });
+  });
+
+  it("discards a locally issued cursor if the owner completeness check fails", async () => {
+    const fixture = await createFixture({ members: (rows) => rows.filter((row) => row.hostId === "host-a") });
+    fixture.store.set(sessionUri("departed"), "host-b");
+    fixture.scriptLocal("listSessions", () => ({ items: [], nextCursor: "local-cursor" }));
+    const error = rejection(await settled(fixture.request("listSessions", { channel: "ahp-root://", limit: 1 })));
+    expect([error.code, error.message]).toEqual([-32603, "Routed request unavailable"]);
+    expect(fixture.discarded).toEqual(["local-cursor"]);
+  });
+
+  it("rejects a root snapshot when a durable owner is absent", async () => {
+    const fixture = await createFixture({ members: (rows) => rows.filter((row) => row.hostId === "host-a") });
+    fixture.store.set(sessionUri("departed-root"), "host-b");
+    const error = rejection(await settled(fixture.request("subscribe", { channel: "ahp-root://" })));
+    expect([error.code, error.message]).toEqual([-32603, "Routed request unavailable"]);
+  });
+
+  it("resets a failed initial root snapshot when a durable owner is absent", async () => {
+    const fixture = await createFixture({ members: (rows) => rows.filter((row) => row.hostId === "host-a") });
+    fixture.store.set(sessionUri("departed-root"), "host-b");
+    const error = rejection(await settled(fixture.request("initialize", { ...INITIALIZE, initialSubscriptions: ["ahp-root://"] })));
+    expect([error.code, error.message]).toEqual([-32603, "Routed request unavailable"]);
+    expect(fixture.contextCloses()).toBe(1);
+  });
+
+  it("resets an existing root instead of sending a count after an owner disappears", async () => {
+    const fixture = await createFixture({ members: (rows) => rows.filter((row) => row.hostId === "host-a") });
+    await fixture.request("subscribe", { channel: "ahp-root://" });
+    fixture.store.set(sessionUri("departed-root"), "host-b");
+    fixture.context.send({ jsonrpc: "2.0", method: "action", params: { channel: "ahp-root://", serverSeq: 1,
+      action: { type: "root/activeSessionsChanged", activeSessions: 0 } } });
+    await turn();
+    expect(fixture.contextCloses()).toBe(1);
+    expect(fixture.frames).toEqual([]);
+  });
+
+  it("uses active owner pages as authoritative even when ownership records exist", async () => {
+    const fixture = await createFixture();
+    fixture.store.set(sessionUri("hidden"), "host-b");
+    expect(await fixture.request("listSessions", { channel: "ahp-root://" })).toEqual({ items: [] });
+  });
+
+  it("refuses the owner-set overflow rather than accepting an incomplete owner set", async () => {
+    const fixture = await createFixture({ members: (rows) => rows.filter((row) => row.hostId === "host-a") });
+    for (let index = 0; index < 1_025; index++) fixture.store.set(sessionUri(String(index)), `owner-${String(index)}`);
+    const error = rejection(await settled(fixture.request("listSessions", { channel: "ahp-root://" })));
+    expect([error.code, error.message]).toEqual([-32603, "Routed request unavailable"]);
+  });
+
+  it("keeps standalone listing local even if an owner is recorded", async () => {
+    const fixture = await createFixture({ noCoordination: true });
+    fixture.store.set(sessionUri("local"), "host-b");
+    expect(await fixture.request("listSessions", { channel: "ahp-root://" })).toEqual({ items: [] });
   });
 
   it("DH04 walks a large snapshot in order even when one owner sorts entirely first", async () => {

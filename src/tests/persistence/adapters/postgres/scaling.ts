@@ -247,6 +247,7 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
     assert.ok(aConfig && bConfig && cConfig);
     let a!: Awaited<ReturnType<typeof start>>;
     let b!: Awaited<ReturnType<typeof start>>;
+    let c!: Awaited<ReturnType<typeof start>>;
     let writerA!: ExamplePeer;
     const aSession = "ahp-session:/scale-a";
     const bSession = "ahp-session:/scale-b";
@@ -288,7 +289,7 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
       await refused("namespace", aConfig.hostId, aConfig.hostId, "ahp-namespace:conformance/other");
     });
     await scenario("DH05-06", async () => {
-      const c = await start(cConfig);
+      c = await start(cConfig);
       const writerC = await connect(c.url, "senior");
       const cSession = "ahp-session:/scale-c";
       await writerC.call("createSession", { channel: cSession });
@@ -311,18 +312,15 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
       await until(async () => (await sql.query("SELECT 1 FROM host_members WHERE host_id=$1 AND lease_expires_at>clock_timestamp()", [bConfig.hostId])).rowCount === 0, "old lease expired");
       // Let the membership cache expire before building the replacement watcher.
       await delay(sweepMs);
-      const joiningWatcher = await connect(a.url, "observer");
-      await joiningWatcher.call("subscribe", { channel: "ahp-root://" });
-      const joinReset = once(joiningWatcher.socket, "close").then(() => Date.now());
+      const absentWatcher = await connect(a.url, "observer");
+      const unavailable = await absentWatcher.request("subscribe", { channel: "ahp-root://" });
+      assert.deepEqual(unavailable.error, { code: -32603, message: "Routed request unavailable" });
+      assert.equal(unavailable.result, undefined);
       const starting = start(bConfig);
       starting.catch(() => undefined);
       await until(async () => (await sql.query("SELECT 1 FROM host_members WHERE host_id=$1 AND instance_id<>$2 AND role='active' AND lease_expires_at>clock_timestamp()", [bConfig.hostId, before.instance_id])).rowCount === 1, "replacement membership");
-      const joinObserved = Date.now();
       b = await starting;
-      const joinedAt = await Promise.race([joinReset, delay(joinBoundMs, undefined, { ref: false }).then(() => {
-        throw new Error("join reset deadline exceeded");
-      })]);
-      assert.ok(joinedAt - joinObserved <= joinBoundMs, "join reset within cache and sweep bound");
+      await delay(sweepMs + 100);
       const replacement = (await sql.query<{ instance_id: string }>("SELECT instance_id FROM host_members WHERE host_id=$1 AND role='active'", [bConfig.hostId])).rows[0];
       assert.ok(replacement);
       assert.notEqual(replacement.instance_id, before.instance_id);
@@ -332,6 +330,24 @@ export async function assertHorizontalScaling(connectionString: string, schema: 
       assert.equal(root.snapshot.state.activeSessions, count);
       assert.deepEqual((await sql.query<{ count: number; max: string }>("SELECT count(*)::int AS count,coalesce(max(seq),0)::text AS max FROM host_events")).rows[0], events,
         "no host events throughout removal and rejoin");
+      // A joining-watcher reset requires all durable owners to be present. Move C's session before stopping it.
+      const transfer = await fetch(`${c.control}/transfer?session=${encodeURIComponent("ahp-session:/scale-c")}&to=${encodeURIComponent(aConfig.hostId)}`, { method: "POST" });
+      assert.ok(transfer.ok);
+      await c.stop();
+      await until(async () => (await sql.query("SELECT 1 FROM host_members WHERE host_id=$1 AND lease_expires_at>clock_timestamp()", [cConfig.hostId])).rowCount === 0, "C lease expired");
+      await delay(sweepMs);
+      const joiningWatcher = await connect(a.url, "observer");
+      await joiningWatcher.call("subscribe", { channel: "ahp-root://" });
+      const joinReset = once(joiningWatcher.socket, "close").then(() => Date.now());
+      const joining = start(cConfig);
+      joining.catch(() => undefined);
+      await until(async () => (await sql.query("SELECT 1 FROM host_members WHERE host_id=$1 AND role='active' AND lease_expires_at>clock_timestamp()", [cConfig.hostId])).rowCount === 1, "C replacement membership");
+      const joinObserved = Date.now();
+      c = await joining;
+      const joinedAt = await Promise.race([joinReset, delay(joinBoundMs, undefined, { ref: false }).then(() => {
+        throw new Error("join reset deadline exceeded");
+      })]);
+      assert.ok(joinedAt - joinObserved <= joinBoundMs, "join reset within cache and sweep bound");
     });
     await scenario("DH05-07", async () => {
       const writerB = await connect(b.url, "senior");

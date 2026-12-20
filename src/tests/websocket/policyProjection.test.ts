@@ -81,6 +81,22 @@ describe("P10 recipient view projections", () => {
     expect(limited.value.items).toHaveLength(100);
     expect(limited.value.nextCursor).toBeDefined();
   });
+  it("discards only the named recipient's cursor", async () => {
+    const f = fixture();
+    f.add("one", true);
+    f.add("two", true);
+    const params = { channel: "ahp-root://", limit: 1 };
+    const page = await f.views.list(f.recipient, params);
+    const cursor = page.value.nextCursor;
+    expect(cursor).toBeDefined();
+    if (cursor === undefined) throw new Error("missing cursor");
+    f.views.discardCursor({ ...f.recipient }, cursor);
+    expect(f.views.stats().cursors).toBe(1);
+    f.views.discardCursor(f.recipient, cursor);
+    expect(f.views.stats().cursors).toBe(0);
+    await expect(f.views.list(f.recipient, { ...params, cursor })).rejects.toMatchObject({ code: -32602, message: "Cursor expired" });
+  });
+
   it("DH04-04 refuses unknown, foreign, replayed, stale and expired cursors identically", async () => {
     const f = fixture();
     f.add("one", true);

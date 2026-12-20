@@ -45,7 +45,7 @@ export const createGates = (): Gates => {
 /** The error shape a storage adapter reports when a commit was sent and its acknowledgement never arrived. */
 export const commitUncertain = (): Error => Object.assign(new Error("Durable commit outcome unknown."), { name: "DurableCommitUncertain" });
 
-export type StorageStep = "commitState" | "beginRetirement" | "finishRetirement" | "transition" | "transfer" | "adopt" | "locate" | "listRecoverable" | "listSession";
+export type StorageStep = "commitState" | "beginRetirement" | "finishRetirement" | "transition" | "transfer" | "adopt" | "locate" | "members" | "listRecoverable" | "listSession";
 export interface StorageControl {
   /** The real lease this host holds. Releasing it is what a lost database session does to the store. */
   lease?: DurableHost;
@@ -113,6 +113,7 @@ export const instrumentStorage = (storage: DurableStorage, gates: Gates): { read
           transfer: (session: Parameters<typeof coordination.transfer>[0], toHostId: string) => step("transfer", () => coordination.transfer(session, toHostId)),
           adopt: (fromHostId: string, limit?: number) => step("adopt", () => coordination.adopt(fromHostId, limit)),
           locate: (target: Parameters<typeof coordination.locate>[0]) => step("locate", () => coordination.locate(target)),
+          members: () => step("members", () => coordination.members()),
           subscribeEvents(next: (delivery: HostEventDelivery) => void) {
             listener = next;
             return coordination.subscribeEvents((delivery) => {

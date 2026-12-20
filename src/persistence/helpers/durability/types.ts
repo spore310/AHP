@@ -167,6 +167,8 @@ export interface HostCoordination {
   locate(target: { readonly sessionUri: string } | { readonly workId: string }): Promise<SessionLocation | undefined>;
   /** Resolve a non-retired resource in this namespace and domain to its current session location. */
   locateResource(domainId: string, resource: ResourceLocator): Promise<SessionLocation | undefined>;
+  /** Distinct non-retired session owners, sorted and capped at 1,025 (the last signals overflow). */
+  sessionOwnerHosts(): Promise<readonly string[]>;
   /** Sessions this logical host owns, in exact-instance order. */
   listOwned(after?: string): Promise<readonly StoredSession[]>;
   /** Moves one owned session to another live member. The old owner is fenced by the same commit. */

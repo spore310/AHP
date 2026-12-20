@@ -4,7 +4,8 @@ import { createAHPServer as legacyCreateAHPServer } from "@websocket";
 import { mockProvider } from "@sessions/mock";
 import { createExamplePersistence } from "../../../examples/advanced/persistence";
 import { createExampleMembership, createExampleNode, ExamplePeer, sessionUri, sharePersistence } from "../../../examples/host/support";
-import { eventually, onCleanup } from "./cluster";
+import { createCluster, eventually, onCleanup } from "./cluster";
+import { createGates, instrumentStorage } from "./instrument";
 
 const probe = async (port: number, path: string): Promise<{ status: number; body: unknown }> => {
   const response = await fetch(`http://127.0.0.1:${String(port)}${path}`);
@@ -27,6 +28,34 @@ function replicas() {
 }
 
 describe("single and replicated host lifecycle", () => {
+  it("keeps a distributed host unready until its first membership read completes", async () => {
+    const cluster = await createCluster(["review-a"], {}, false);
+    const gates = createGates();
+    const hold = gates.hold("members:before");
+    onCleanup(() => {
+      gates.releaseAll();
+      return Promise.resolve();
+    });
+    const instrumented = instrumentStorage(cluster.storage, gates);
+    const node = await cluster.start("review-a", { storage: instrumented.storage });
+    const port = Number(new URL(cluster.url("review-a")).port);
+    expect(node.host.status().ready).toBe(false);
+    expect((await probe(port, HOST_HEALTH_READY_PATH)).status).toBe(503);
+    await hold.reached;
+    hold.release();
+    await eventually(() => node.host.status().ready, "first membership read");
+    expect((await probe(port, HOST_HEALTH_READY_PATH)).status).toBe(200);
+  });
+  it("retries a failed initial distributed membership read before becoming ready", async () => {
+    const cluster = await createCluster(["review-a"], {}, false);
+    const instrumented = instrumentStorage(cluster.storage, createGates());
+    instrumented.control.outages.set("members", 1);
+    const node = await cluster.start("review-a", { storage: instrumented.storage });
+    expect(node.host.status().ready).toBe(false);
+    await eventually(() => node.host.status().ready, "membership retry", 10_000);
+    expect(instrumented.control.calls.get("members")).toBeGreaterThanOrEqual(2);
+  });
+
   it("H0-01 H1-01 H3-01 keeps the default single host unchanged through old and new imports", async () => {
     expect(legacyCreateAHPServer).toBe(createAHPServer);
     const host = createAHPServer({ host: "127.0.0.1", port: 0, sessions: { providers: [mockProvider] } });

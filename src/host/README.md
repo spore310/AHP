@@ -207,8 +207,9 @@ caller's original connection.
   2,000 ms; if the owner set changed, it closes the connection so the client can reconnect and
   rebuild its view. Detection takes at most one sweep period plus a membership read when the read
   succeeds and root operations are not in flight. In-flight root operations finish first; a failed
-  read leaves connections unchanged and is retried on the next sweep. No membership read is made
-  for reconciliation when there are no root subscriptions.
+  read leaves connections unchanged and is retried on the next sweep. A distributed host stays
+  unready until its first membership read for the current generation succeeds; a failed initial read
+  is retried by the sweep. No root reconciliation read is made when there are no root subscriptions.
 
 Distributed `listSessions` with more than one eligible owner re-lists each owner
 completely on every page and compares the caller-visible results and member
@@ -228,7 +229,19 @@ hidden catalogue rows do not consume it. Owner scans stop authorizing further ro
 after their five-second deadline; unsettled work retains an admission slot. The merged snapshot is
 limited to 4,096 rows. Exceeding a budget returns an explicit error, never a
 truncated list. If there are no eligible remote owners, the router delegates
-pagination unchanged to the local owner. Single-host listings may use membership up
+pagination unchanged to the local owner. Every routed page also reads the distinct
+owners of non-retired durable sessions and fails with `Routed request unavailable`
+when any owner did not contribute, or the owner set reaches 1,025 entries. Active
+owners' authorized pages remain authoritative even when they are empty. This costs
+one additional coordination-store query per page; the PostgreSQL query can use the
+partial `sessions_owner_host_idx` but may scan non-retired session index entries.
+Each contributing host also checks its durable owned sessions against its local
+runtime catalogue and refuses the list while an owned session is missing. This
+uses pages of 64 durable rows, up to 4,096 rows per host. Root snapshots and
+count updates apply these checks too; each count refresh also requests an authorized
+complete page from each remote owner and resets the connection on failure. The durable
+scan and runtime projection are not atomic with concurrent ownership changes; that
+race remains unresolved. Listings may use membership up
 to two seconds old; a joining owner is picked up within that window, and the existing
 reconciliation sweep resets root watchers when membership changes.
 

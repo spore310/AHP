@@ -245,6 +245,9 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
       if (nextCursor !== undefined && limit !== undefined) cursors.set(nextCursor, { recipient, proof, offset: end, limit, expires: Date.now() + 30000 });
       return reply;
     }),
+    discardCursor: (recipient: ResourceViewRecipient, id: string): void => {
+      if (cursors.get(id)?.recipient === recipient) cursors.delete(id);
+    },
     forget: (recipient: ResourceViewRecipient): void => {
       for (const [id, cursor] of cursors) if (cursor.recipient === recipient) cursors.delete(id);
     },

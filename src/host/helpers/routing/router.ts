@@ -75,7 +75,9 @@ export const createHostRouter = (options: HostRouterOptions & {
   const handshakes = new Map<string, TrustedHandshakeContext>();
   const routes = new Map<string, Route>();
   const locations = new Map<string, { readonly hostId: string | undefined; readonly at: number }>();
-  let members: { readonly rows: readonly HostMember[]; readonly at: number } | undefined;
+  let members: { readonly rows: readonly HostMember[]; readonly at: number; readonly coordination: NonNullable<ReturnType<HostRouterOptions["coordination"]>> } | undefined;
+  let readCoordination: ReturnType<HostRouterOptions["coordination"]>;
+  let priming: Promise<void> | undefined;
   let closed = false;
   const isClosed = (): boolean => closed;
   const purgeListCursors = (route: Route, now: number): void => {
@@ -85,14 +87,26 @@ export const createHostRouter = (options: HostRouterOptions & {
   const activeMembers = async (fresh = false): Promise<readonly HostMember[]> => {
     const coordination = options.coordination();
     if (coordination === undefined) return [];
-    const snapshot = fresh || members === undefined || performance.now() - members.at > LOCATION_TTL_MS
-      ? { rows: await coordination.members(), at: performance.now() }
+    const snapshot = fresh || members === undefined || members.coordination !== coordination || performance.now() - members.at > LOCATION_TTL_MS
+      ? { rows: await coordination.members(), at: performance.now(), coordination }
       : members;
     members = snapshot;
+    if (options.coordination() === coordination && !closed) readCoordination = coordination;
     // Destinations come only from membership that trusted policy also lists, at this policy revision.
     return snapshot.rows.filter((member) => member.hostId !== coordination.hostId && member.role === "active" && member.endpoint !== undefined
       && member.policyRevision === options.admission.policy.revision && options.admission.isMember(member.hostId)
       && options.admission.endpointAllowed(member.hostId, member.endpoint));
+  };
+  const checkOwners = async (remotes: readonly HostMember[]): Promise<void> => {
+    const coordination = options.coordination();
+    if (coordination === undefined) return;
+    try {
+      const owners = await coordination.sessionOwnerHosts();
+      const contributors = new Set([coordination.hostId, ...remotes.map((member) => member.hostId)]);
+      if (owners.length >= 1_025 || owners.some((hostId) => !contributors.has(hostId))) throw routeUnavailable();
+    } catch {
+      throw routeUnavailable();
+    }
   };
   const owner = async (key: Key, fresh = false, includeLocal = false): Promise<string | undefined> => {
     if ("hostId" in key) return key.hostId;
@@ -243,7 +257,7 @@ export const createHostRouter = (options: HostRouterOptions & {
       if (sent && seq !== undefined) route.lastSeq = seq;
       return sent;
     };
-    if ((seq === undefined || route.open.size === 0) && route.gate.idle()) {
+    if (count === undefined && (seq === undefined || route.open.size === 0) && route.gate.idle()) {
       let sent = false;
       try {
         sent = deliver(admission);
@@ -284,7 +298,27 @@ export const createHostRouter = (options: HostRouterOptions & {
       }
     };
     let waited = false;
-    const releaseHeld = (): boolean | Promise<boolean> => waited && identity !== undefined ? releaseRemote() : release();
+    const releaseCount = async (): Promise<boolean> => {
+      if (options.coordination() !== undefined) {
+        try {
+          const eligible = await activeMembers(true);
+          await Promise.all([checkOwners(eligible), options.checkLocalCatalogue(), ...eligible.map(async (member) => {
+            const page = await call(route, member.hostId, "listSessions", { channel: ROOT });
+            if (!isRecord(page) || !Array.isArray(page.items) || page.nextCursor !== undefined) throw routeUnavailable();
+          })]);
+          const hosts = new Set(eligible.map((member) => member.hostId));
+          const subscribed = [...route.counts.keys()].filter((hostId) => hostId !== LOCAL);
+          if (subscribed.length !== hosts.size || subscribed.some((hostId) => !hosts.has(hostId))) throw routeUnavailable();
+        } catch {
+          fail(route);
+          return false;
+        }
+      }
+      return waited && identity !== undefined ? releaseRemote() : release();
+    };
+    const releaseHeld = (): boolean | Promise<boolean> => count === undefined
+      ? waited && identity !== undefined ? releaseRemote() : release()
+      : releaseCount();
     if (seq === undefined || route.open.size === 0) route.gate.push(source, undefined, releaseHeld, [], finish);
     else route.gate.push(source, seq, releaseHeld, sources(route, source).map((other) => confirm(route, other)), finish);
     waited = true;
@@ -433,8 +467,10 @@ export const createHostRouter = (options: HostRouterOptions & {
   const subscribeRoot = async (route: Route, invocation: JsonRpcInvocation, unsubscribeLocal: () => unknown, cleanup = true, markAttempt?: () => void): Promise<number> => {
     let total = 0;
     let attempted: string | undefined;
+    const coordination = options.coordination();
     try {
-      for (const member of await activeMembers()) {
+      const eligible = await activeMembers();
+      for (const member of eligible) {
         if (route.counts.has(member.hostId)) continue;
         attempted = member.hostId;
         markAttempt?.();
@@ -445,6 +481,8 @@ export const createHostRouter = (options: HostRouterOptions & {
         total += state.activeSessions;
         attempted = undefined;
       }
+      await checkOwners(eligible);
+      if (route.closed || closed || options.coordination() !== coordination) throw routeUnavailable();
       return total;
     } catch {
       const owners = [...route.counts.keys()].filter((hostId) => hostId !== LOCAL);
@@ -498,6 +536,7 @@ export const createHostRouter = (options: HostRouterOptions & {
       snapshots.push(reply.snapshot);
     }
     if (local.includes(ROOT)) {
+      markAttempt();
       route.rootSubscribed = true;
       const others = await subscribeRoot(route, invocation, unsubscribeLocal, false, markAttempt);
       return { ...result, snapshots: snapshots.map((snapshot) => withRootCount(route, snapshot, others)) };
@@ -518,11 +557,21 @@ export const createHostRouter = (options: HostRouterOptions & {
       if (params.cursor !== undefined) throw new ResourceViewListError("cursor");
       throw error;
     }
-    if (remotes.length === 0 && prior === undefined) return handler(params, context, invocation);
+    const coordination = options.coordination();
+    if (remotes.length === 0 && prior === undefined) {
+      const result = await handler(params, context, invocation);
+      try {
+        await checkOwners(remotes);
+        if (route.closed || closed || options.coordination() !== coordination) throw routeUnavailable();
+      } catch (error) {
+        if (isRecord(result) && typeof result.nextCursor === "string") options.discardLocalCursor(context.connectionId, result.nextCursor);
+        throw error;
+      }
+      return result;
+    }
     const limit = typeof params.limit === "number" && Number.isInteger(params.limit) && params.limit > 0 ? Math.min(params.limit, 100) : undefined;
     if (params.cursor !== undefined && (prior === undefined || limit !== prior.limit)) throw new ResourceViewListError("cursor");
     if (params.limit !== undefined && limit === undefined) throw new RpcError(JsonRpcErrorCodes.InvalidParams, "Invalid listSessions limit");
-    const coordination = options.coordination();
     const members = JSON.stringify([coordination?.hostId, coordination?.instanceId, coordination?.generation,
       ...remotes.map((member) => [member.hostId, member.instanceId, member.generation]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))]);
     if (prior !== undefined && prior.members !== members) throw new ResourceViewListError("cursor");
@@ -544,6 +593,8 @@ export const createHostRouter = (options: HostRouterOptions & {
       if (prior !== undefined) throw new ResourceViewListError("cursor");
       throw error;
     }
+    await checkOwners(remotes);
+    if (isRouteClosed(route) || closed || options.coordination() !== coordination) throw routeUnavailable();
     const digests = groups.map((rows) => bindDigest(JSON.stringify(rows)));
     if (prior !== undefined && (digests.length !== prior.digests.length || digests.some((digest, index) => digest !== prior.digests[index]))) throw new ResourceViewListError("cursor");
     const owners = [coordination?.hostId, ...remotes.map((member) => member.hostId)];
@@ -647,7 +698,12 @@ export const createHostRouter = (options: HostRouterOptions & {
       for (const [method, handler] of Object.entries(handlers)) {
         wrapped[method] = (params, context, invocation) => {
           const route = routes.get(context.connectionId);
-          if (route === undefined || route.closed) return handler(params, context, invocation);
+          if (route === undefined || route.closed) {
+            const root = isRecord(params) && params.channel === ROOT;
+            const initialRoot = isRecord(params) && Array.isArray(params.initialSubscriptions) && params.initialSubscriptions.includes(ROOT);
+            if (method === "listSessions" || (method === "subscribe" && root) || (method === "initialize" && initialRoot)) throw routeUnavailable();
+            return handler(params, context, invocation);
+          }
           const unsubscribeLocal = (): unknown => {
             const unsubscribe = handlers.unsubscribe;
             if (unsubscribe === undefined) throw routeUnavailable();
@@ -748,6 +804,23 @@ export const createHostRouter = (options: HostRouterOptions & {
       }
       return { connections: routes.size, links, pending, held };
     },
+    ready() {
+      return !closed && readCoordination !== undefined && readCoordination === options.coordination();
+    },
+    prime() {
+      if (priming !== undefined) return priming;
+      const coordination = options.coordination();
+      if (coordination === undefined) return Promise.reject(routeUnavailable());
+      const pending = coordination.members().then(() => {
+        if (options.coordination() === coordination && !closed) readCoordination = coordination;
+      });
+      priming = pending;
+      const clear = (): void => {
+        if (priming === pending) priming = undefined;
+      };
+      void pending.then(clear, clear);
+      return pending;
+    },
     async reconcile() {
       const now = Date.now();
       for (const route of routes.values()) purgeListCursors(route, now);
@@ -755,7 +828,17 @@ export const createHostRouter = (options: HostRouterOptions & {
         try {
           await rootOperation(route, async () => {
             if (!route.rootSubscribed || options.coordination() === undefined) return;
-            const eligible = new Set((await activeMembers(true)).map((member) => member.hostId));
+            const members = await activeMembers(true);
+            try {
+              await Promise.all([checkOwners(members), options.checkLocalCatalogue(), ...members.map(async (member) => {
+                const page = await call(route, member.hostId, "listSessions", { channel: ROOT });
+                if (!isRecord(page) || !Array.isArray(page.items) || page.nextCursor !== undefined) throw routeUnavailable();
+              })]);
+            } catch {
+              fail(route);
+              return;
+            }
+            const eligible = new Set(members.map((member) => member.hostId));
             if (route.closed) return;
             const subscribed = [...route.counts.keys()].filter((hostId) => hostId !== LOCAL);
             if (subscribed.length !== eligible.size || subscribed.some((hostId) => !eligible.has(hostId))) fail(route);

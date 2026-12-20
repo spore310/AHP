@@ -149,6 +149,7 @@ export const createAHPBinding = (
     drainTools: kernel.drainTools.bind(kernel),
     toolStats: kernel.toolStats.bind(kernel),
     settle: kernel.settle.bind(kernel),
+    discardListCursor: kernel.discardListCursor.bind(kernel),
     onConnection: (context) => {
       const lifetime = new AbortController();
       lifetimes.set(context, lifetime);

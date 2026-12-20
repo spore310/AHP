@@ -305,6 +305,10 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
     },
     snapshot: (peer: AHPPeer, uri: string) => views.snapshot(stateFor(peer).recipient, uri),
     list: (peer: AHPPeer, params: unknown) => views.list(stateFor(peer).recipient, params),
+    discardCursor: (peer: AHPPeer, cursor: string): void => {
+      const state = states.get(peer);
+      if (state !== undefined) views.discardCursor(state.recipient, cursor);
+    },
     current: (peer: AHPPeer, proofs: readonly ResourceViewProof<unknown>[]) => views.current(stateFor(peer).recipient, proofs),
     committed: (peer: AHPPeer, proofs: readonly ResourceViewProof<Snapshot>[]): void => {
       const state = stateFor(peer);

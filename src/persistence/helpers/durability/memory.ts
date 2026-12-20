@@ -306,6 +306,11 @@ export function createMemoryDurableStorage(work = new Map<string, StoredWork>(),
             && (resource.instanceId === undefined || row.ref.instanceId === resource.instanceId));
           return found && locate(key(found.session));
         }),
+        sessionOwnerHosts: () => atomic(() => {
+          reading();
+          return [...new Set([...allSessions.entries()].filter(([, session]) => session.lifecycle !== "retired")
+            .map(([k]) => owners.get(k)?.hostId).filter((host): host is string => host !== undefined))].sort().slice(0, 1025);
+        }),
         listOwned: (after) => atomic(() => {
           reading();
           return structuredClone(sessions.values().filter((s) => s.lifecycle !== "retired" && (!after || s.ref.instanceId > after))

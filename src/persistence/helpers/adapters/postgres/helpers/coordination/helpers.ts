@@ -71,6 +71,8 @@ export function createPostgresCoordination(
       WHERE r.kind=$1 AND r.resource_id=$2 AND r.lifecycle_status<>'retired' AND r.domain_id=$3
         AND ($4::text IS NULL OR r.instance_id=$4) AND s.lifecycle_status<>'retired'`,
     [resource.kind, resource.id, domainId, resource.instanceId ?? null])).rows[0]),
+    sessionOwnerHosts: () => read(async (db) => (await db.query<{ hostId: string }>(`SELECT DISTINCT owner_host_id AS "hostId"
+      FROM sessions WHERE lifecycle_status<>'retired' ORDER BY 1 LIMIT 1025`)).rows.map((row) => row.hostId)),
     listOwned: (after) => read(async (db) => (await db.query<StoredSession>(`${sessionColumns} WHERE s.lifecycle_status<>'retired' AND s.owner_host_id=$2
       AND ($1::uuid IS NULL OR s.session_instance_id>$1) ORDER BY s.session_instance_id LIMIT 64`, [after ?? null, me])).rows),
     async transfer(session, toHostId) {

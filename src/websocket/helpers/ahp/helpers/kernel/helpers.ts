@@ -93,6 +93,7 @@ export interface AHPBinding {
   toolStats(): { readonly active: number; readonly draining: number; readonly retainedOutputBytes: number };
   /** Resolves once every notification already queued for that connection has been sent or dropped. */
   settle(connectionId: string): Promise<void>;
+  discardListCursor(connectionId: string, cursor: string): void;
 }
 
 /** Internal canonical compatibility kernel; never exported by supported barrels. */
@@ -580,6 +581,10 @@ export const createAHPKernel = (
 
   return {
     handlers,
+    discardListCursor(connectionId, cursor) {
+      const peer = peers.get(connectionId);
+      if (peer !== undefined) protectedDelivery?.discardCursor(peer, cursor);
+    },
     settle(connectionId) {
       const peer = peers.get(connectionId);
       return peer === undefined || protectedDelivery === undefined ? Promise.resolve() : protectedDelivery.settle(peer);

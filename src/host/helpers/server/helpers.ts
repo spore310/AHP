@@ -15,6 +15,7 @@ import type { WebSocketConnectionContext, WebSocketDispatchContext } from "@webs
 import type { PreparedNamespaceAuthority } from "@websocket/helpers/security/types";
 import { HOST_HEALTH_LIVE_PATH, HOST_HEALTH_READY_PATH, HOST_HEALTH_STARTUP_PATH } from "../../constants";
 import { createHostRouter, createRelayListener } from "../routing";
+import { routeUnavailable } from "../routing/link";
 import { captureHostTopology } from "../topology";
 import { createHostedWork } from "../work";
 import { createSessionOwnerRegistry, createWorkReadPort } from "@work";
@@ -288,6 +289,10 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     ? undefined
     : createHostRouter({
         admission, coordination: () => currentLease?.isOpen() === true && !stopped ? currentLease.coordination : undefined,
+        checkLocalCatalogue: () => checkOwnedCatalogue(),
+        discardLocalCursor: (connectionId, cursor) => {
+          binding.discardListCursor(connectionId, cursor);
+        },
         isLocal: (uri) => capturedGetResource?.(uri) !== undefined || sessions.getSessionSnapshot(uri) !== undefined,
         settleLocal: settle, requestTimeoutMs: routing.requestTimeoutMs, maxPending: routing.maxPending,
         maxLinksPerConnection: routing.maxLinksPerConnection, orderTimeoutMs: routing.orderTimeoutMs,
@@ -295,26 +300,58 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
         presenceEpoch: (connectionId) => agents?.getByConnection(connectionId)?.executionEpoch,
       });
   const connectionSetup = hostSetup === undefined || router === undefined ? hostSetup : router.wrapSetup(hostSetup);
-  const isReady = (): boolean => phase === "active" && !stopped && (currentLease === undefined || currentLease.isOpen()) && hostCurrent();
-  const beforeDispatch = (dispatch: WebSocketDispatchContext): void | Promise<void> => {
-    const check = () => {
-      if (!hostCurrent() || (prepareNamespace && dispatch.context.isSecurityCurrent?.() !== true)) {
-        dispatch.context.close();
-        throw new Error("Host admission unavailable.");
+  const isReady = (): boolean => phase === "active" && !stopped && (currentLease === undefined || currentLease.isOpen()) && hostCurrent()
+    && (topology?.shared !== true || router?.ready() === true);
+  const checkOwnedCatalogue = async (): Promise<void> => {
+    const lease = currentLease;
+    const coordination = lease?.coordination;
+    if (coordination === undefined) throw routeUnavailable();
+    try {
+      let after: string | undefined;
+      let scanned = 0;
+      for (;;) {
+        const page = await coordination.listOwned(after);
+        if (lease !== currentLease || !lease?.isOpen()) throw routeUnavailable();
+        if (page.length === 0) return;
+        for (const session of page) {
+          if (++scanned > 4_096 || (after !== undefined && session.ref.instanceId <= after)) throw routeUnavailable();
+          const local = capturedGetResource?.(session.ref.id);
+          if (local === undefined || !sameResource(local, session.ref)) throw routeUnavailable();
+          after = session.ref.instanceId;
+        }
       }
-    };
-    check();
-    const basis = installed;
-    const actor = dispatch.context.security?.context;
-    if (basis && actor) {
-      return basis.confirm(actor, dispatch.method, dispatch.params).then((permitted: unknown) => {
-        if (permitted !== true || basis !== installed) throw new Error("Application authority unavailable.");
-        check();
-        if (!dispatch.method.startsWith("x-ahp-host/")) binding.beforeDispatch(dispatch);
-      });
+    } catch {
+      throw routeUnavailable();
     }
-    if (prepareNamespace) throw new Error("Application authority unavailable.");
-    binding.beforeDispatch(dispatch);
+  };
+  const beforeDispatch = (dispatch: WebSocketDispatchContext): void | Promise<void> => {
+    const next = (): void | Promise<void> => {
+      const check = () => {
+        if (!hostCurrent() || (prepareNamespace && dispatch.context.isSecurityCurrent?.() !== true)) {
+          dispatch.context.close();
+          throw new Error("Host admission unavailable.");
+        }
+      };
+      check();
+      const basis = installed;
+      const actor = dispatch.context.security?.context;
+      if (basis && actor) {
+        return basis.confirm(actor, dispatch.method, dispatch.params).then((permitted: unknown) => {
+          if (permitted !== true || basis !== installed) throw new Error("Application authority unavailable.");
+          check();
+          if (!dispatch.method.startsWith("x-ahp-host/")) binding.beforeDispatch(dispatch);
+        });
+      }
+      if (prepareNamespace) throw new Error("Application authority unavailable.");
+      binding.beforeDispatch(dispatch);
+    };
+    const params = dispatch.params;
+    const root = params !== undefined && "channel" in params && params.channel === "ahp-root://";
+    const initialRoot = params !== undefined && "initialSubscriptions" in params
+      && Array.isArray(params.initialSubscriptions) && params.initialSubscriptions.includes("ahp-root://");
+    if (topology?.shared && (dispatch.method === "listSessions" || (dispatch.method === "subscribe" && root)
+      || (dispatch.method === "initialize" && initialRoot))) return Promise.resolve(next()).then(checkOwnedCatalogue);
+    return next();
   };
   // Standby, recovery and a dependency outage are alive and unready. Only a stopped host is not alive.
   const health = (request: IncomingMessage, response: ServerResponse): boolean => {
@@ -455,6 +492,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     if (topology.shared) {
       // Reconciles what this host owns with what it serves, and takes over orphaned owners when configured.
       sweepTimer = setInterval(() => {
+        if (router?.ready() === false) void router.prime().catch(() => undefined);
         void router?.reconcile().catch(() => undefined);
         if (installed && currentLease && installed.activation.namespaceRevision !== coordination.authorityRevision()) {
           authorityRevoked(currentLease, coordination.authorityRevision());
@@ -671,6 +709,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
         watchCredential();
         if (isStopped()) throw new Error(HOST_STOPPED);
         phase = "active";
+        void router?.prime().catch(() => undefined);
         if (topology !== undefined) diagnostic("hostActive");
         if (topology?.adoption === "automatic") void sweep();
       };

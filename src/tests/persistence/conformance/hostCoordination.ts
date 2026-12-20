@@ -134,9 +134,11 @@ export async function assertHostCoordinationConformance(fresh: () => Promise<() 
     const cb = b.coordination;
     const cc = c.coordination;
     assert.ok(ca && cb && cc);
+    assert.deepEqual(await ca.sessionOwnerHosts(), []);
     const first = await createWorkSessionFixture(a);
     const second = await createWorkSessionFixture(a);
     const third = await createWorkSessionFixture(b);
+    assert.deepEqual(await ca.sessionOwnerHosts(), ["host-a", "host-b"]);
     const owned = async (host: DurableHost) => (await host.sessions.listRecoverable()).map((session) => session.ref.instanceId).sort();
     assert.deepEqual(await owned(a), [first.ref.instanceId, second.ref.instanceId].sort());
     assert.deepEqual(await owned(b), [third.ref.instanceId]);
@@ -188,6 +190,7 @@ export async function assertHostCoordinationConformance(fresh: () => Promise<() 
     assert.deepEqual(adopted.map((location) => [location.session.instanceId, location.hostId, location.ownershipEpoch]), [[second.ref.instanceId, "host-b", "2"]]);
     assert.deepEqual(await owned(b), [first.ref.instanceId, second.ref.instanceId, third.ref.instanceId].sort());
     assert.deepEqual(await cb.orphanedOwners(), []);
+    assert.deepEqual(await cb.sessionOwnerHosts(), ["host-b"]);
     // The former owner restarts into a store where it owns nothing, with an epoch beyond the fence.
     const restarted = await acquire(open(), "host-a", claim(namespaceId, "a-2"));
     assert.ok(BigInt(restarted.epoch) >= BigInt(a.epoch) + 2n);
@@ -204,6 +207,8 @@ export async function assertHostCoordinationConformance(fresh: () => Promise<() 
     const foreign = await acquire(foreignOpen(), "host-foreign", claim("ahp-namespace:conformance/other", "foreign-1"));
     assert.ok(a.coordination && b.coordination && foreign.coordination);
     const session = await createWorkSessionFixture(a);
+    assert.deepEqual(await b.coordination.sessionOwnerHosts(), ["host-a"]);
+    assert.deepEqual(await foreign.coordination.sessionOwnerHosts(), []);
     const ref = { domainId: session.ref.domainId, kind: "chat", id: `chat:/${randomUUID()}`, instanceId: randomUUID() };
     const operationId = randomUUID();
     await a.resources.reserve({ ...session.root, ref, parent: session.ref, operationId }, () => true);
@@ -222,6 +227,7 @@ export async function assertHostCoordinationConformance(fresh: () => Promise<() 
     await b.sessions.beginRetirement(session.ref, () => true);
     await b.resources.finishRetirement(session.ref, ref);
     await b.sessions.finishRetirement(session.ref);
+    assert.deepEqual(await lookup.sessionOwnerHosts(), []);
     assert.equal(await lookup.locateResource(ref.domainId, resource), undefined);
     await release();
   }

@@ -203,6 +203,35 @@ describe("reconciliation", () => {
 });
 
 describe("provisioning and recovery", () => {
+  it("does not return a partial list when an adopted session cannot be restored", async () => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    let failRestore = true;
+    const provider: SessionProvider = { ...mockProvider, restoreSession: () => failRestore
+      ? Promise.reject(new Error("restoration unavailable"))
+      : Promise.resolve({ dispose: () => undefined }) };
+    const instrumented = instrumentStorage(cluster.storage, createGates());
+    const a = await cluster.start("review-a");
+    const b = await cluster.start("review-b", { storage: instrumented.storage, provider });
+    const uri = sessionUri("adopted-unavailable");
+    const writer = await cluster.peer("review-a", "senior");
+    await writer.call("createSession", { channel: uri });
+    await a.stop();
+    instrumented.control.captureEvents = true;
+    expect(await b.host.adoptSessions("review-a")).toEqual([uri]);
+    expect(b.host.sessions.getSessionSnapshot(uri)).toBeUndefined();
+    const reader = await cluster.peer("review-b", "senior");
+    const unavailable = await reader.request("listSessions", { channel: "ahp-root://" });
+    expect(unavailable.error).toEqual({ code: -32603, message: "Routed request unavailable" });
+    expect(unavailable.result).toBeUndefined();
+    const root = await reader.request("subscribe", { channel: "ahp-root://" });
+    expect(root.error).toEqual({ code: -32603, message: "Routed request unavailable" });
+    expect(root.result).toBeUndefined();
+    failRestore = false;
+    await b.host.sessions.durability?.recoverOwned();
+    const complete = await reader.call<{ items: { resource: string }[] }>("listSessions", { channel: "ahp-root://" });
+    expect(complete.items.map((item) => item.resource)).toContain(uri);
+  });
+
   it("H7-05 a host that stops between external provisioning and its durable acknowledgement leaves exactly one backing resource after adoption", async () => {
     // The provider's external system: one backing resource per operation key, created at most once per key.
     const backing = new Set<string>();

@@ -212,6 +212,10 @@ export async function assertDistributedRouting(connectionString: string, schema:
       await waitControl(joining.url);
       const list = await reconnected.call<{ items: { resource: string }[] }>("listSessions", { channel: "ahp-root://" });
       assert.ok(list.items.some((item) => item.resource === joinedSession));
+      const transfer = await fetch(`${joining.control}/transfer?session=${encodeURIComponent(joinedSession)}&to=${ingressConfig.hostId}`, { method: "POST" });
+      assert.ok(transfer.ok, "transfer joining host's session before stopping it");
+      assert.deepEqual((await sql.query<{ owner_host_id: string }>("SELECT owner_host_id FROM sessions WHERE session_uri=$1", [joinedSession])).rows,
+        [{ owner_host_id: ingressConfig.hostId }]);
       await joining.stop();
       await waitUntil(async () => (await sql.query("SELECT FROM host_members WHERE host_id=$1 AND lease_expires_at>clock_timestamp()", [joiningConfig.hostId])).rowCount === 0,
         "joining host lease expired");
@@ -404,7 +408,16 @@ export async function assertDistributedRouting(connectionString: string, schema:
       const items: Page["items"] = [];
       let cursor: string | undefined;
       do {
-        const page: Page = await pageReader.call("listSessions", { ...pageParams, limit: 100, ...(cursor === undefined ? {} : { cursor }) });
+        const reply = await pageReader.request("listSessions", { ...pageParams, limit: 100, ...(cursor === undefined ? {} : { cursor }) });
+        let diagnostic = "";
+        if (reply.error?.code === -32603) {
+          const owners = (await sql.query("SELECT DISTINCT owner_host_id FROM sessions WHERE lifecycle_status <> 'retired' ORDER BY owner_host_id")).rows;
+          const members = (await sql.query(`SELECT host_id, role, endpoint, policy_revision FROM host_members
+            WHERE role='active' AND lease_expires_at>clock_timestamp() ORDER BY host_id`)).rows;
+          diagnostic = `; durable owners=${JSON.stringify(owners)}; active members=${JSON.stringify(members)}`;
+        }
+        assert.equal(reply.error, undefined, `listSessions failed: ${JSON.stringify(reply.error)}${diagnostic}`);
+        const page = reply.result as Page;
         items.push(...page.items);
         cursor = page.nextCursor;
       } while (cursor !== undefined);
@@ -494,6 +507,25 @@ export async function assertDistributedRouting(connectionString: string, schema:
       assert.deepEqual(items.map((item) => item.resource), expected.filter((resource) => resource !== withdrawn));
       assert.equal(new Set(items.map((item) => item.resource)).size, items.length);
     });
+    // Make room for both catalogues on one host before testing adoption.
+    await scenario("T18 paging cleanup", async () => {
+      const rows = (await sql.query<{ session_uri: string; owner_host_id: string }>(
+        "SELECT session_uri,owner_host_id FROM sessions WHERE lifecycle_status <> 'retired' ORDER BY session_uri")).rows;
+      const count = Math.max(0, rows.length - 127);
+      const paging = rows.filter((row) => row.session_uri.startsWith("ahp-session:/routing-page-")).slice(0, count);
+      assert.equal(paging.length, count, "enough paging sessions to leave capacity for adoption");
+      const ownerWriter = await connect(owner.url, "senior");
+      const ingressWriter = await connect(ingress.url, "senior");
+      for (const row of paging) {
+        assert.ok(row.owner_host_id === ownerConfig.hostId || row.owner_host_id === ingressConfig.hostId);
+        const peer = row.owner_host_id === ownerConfig.hostId ? ownerWriter : ingressWriter;
+        await peer.call("disposeSession", { channel: row.session_uri }, 10_000);
+      }
+      const retired = (await sql.query<{ session_uri: string }>(
+        "SELECT session_uri FROM sessions WHERE session_uri=ANY($1::text[]) AND lifecycle_status='retired' ORDER BY session_uri",
+        [paging.map((row) => row.session_uri)])).rows.map((row) => row.session_uri);
+      assert.deepEqual(retired, paging.map((row) => row.session_uri));
+    });
     // T18: the owner lease lasts 8 seconds; a live unreachable member cannot yield a partial aggregate.
     await scenario("T18", async () => {
       const reader = await connect(ingress.url, "observer");
@@ -518,9 +550,14 @@ export async function assertDistributedRouting(connectionString: string, schema:
       await waitUntil(async () => !await live(), "owner lease expired");
       const recovered = await connect(ingress.url, "observer");
       await waitControl(ingress.url);
+      const unavailable = await recovered.request("listSessions", { channel: "ahp-root://" });
+      assert.deepEqual(unavailable.error, { code: -32603, message: "Routed request unavailable" });
+      assert.equal(unavailable.result, undefined);
+      const expected = await stored([ownerConfig.hostId, ingressConfig.hostId]);
+      assert.ok((await fetch(`${ingress.control}/adopt?from=${ownerConfig.hostId}`, { method: "POST" })).ok);
+      await waitUntil(async () => (await stored([ownerConfig.hostId])).length === 0, "departed owner's sessions adopted");
       const remaining = await recovered.call<{ items: { resource: string }[] }>("listSessions", { channel: "ahp-root://" });
-      assert.deepEqual(remaining.items.map((item) => item.resource).sort(), await stored([ingressConfig.hostId]));
-      await waitControl(ingress.url);
+      assert.deepEqual(remaining.items.map((item) => item.resource).sort(), expected);
       const fresh = await recovered.call<{ snapshot: { state: { activeSessions: number } } }>("subscribe", { channel: "ahp-root://" });
       assert.equal(fresh.snapshot.state.activeSessions, remaining.items.length);
       await recovered.close();
@@ -530,6 +567,7 @@ export async function assertDistributedRouting(connectionString: string, schema:
       const first = await start(ownerConfig);
       await waitControl(first.url);
       await waitControl(ingress.url);
+      assert.ok((await fetch(`${ingress.control}/transfer?session=${encodeURIComponent(session)}&to=${ownerConfig.hostId}`, { method: "POST" })).ok);
       const oldGeneration = (await sql.query<{ generation: string }>(
         "SELECT generation::text FROM host_members WHERE host_id=$1 AND lease_expires_at>clock_timestamp()", [ownerConfig.hostId])).rows[0]?.generation;
       assert.ok(oldGeneration);

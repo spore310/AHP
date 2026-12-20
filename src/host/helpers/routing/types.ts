@@ -47,6 +47,10 @@ export interface ForwardedHandshake {
 export interface HostRouterOptions {
   readonly admission: HostAdmission;
   readonly coordination: () => HostCoordination | undefined;
+  /** Verifies that locally owned durable sessions are represented in the runtime catalogue. */
+  readonly checkLocalCatalogue: () => Promise<void>;
+  /** Release an owner cursor that could not be returned to the caller. */
+  readonly discardLocalCursor: (connectionId: string, cursor: string) => void;
   /** True when this process currently serves that session itself. */
   readonly isLocal: (sessionUri: string) => boolean;
   /** Resolves once this host has sent everything it already committed for that connection. */
@@ -66,6 +70,10 @@ export interface HostRouter {
   wrapSetup(adapter: ConnectionSetupAdapter): ConnectionSetupAdapter;
   attach(context: WebSocketConnectionContext): void;
   stats(): { readonly connections: number; readonly links: number; readonly pending: number; readonly held: number };
+  /** Whether this coordination generation has completed a membership read. */
+  ready(): boolean;
+  /** Read initial membership without populating a long-lived route cache. */
+  prime(): Promise<void>;
   /** Recheck existing root subscriptions against fresh membership. */
   reconcile(): Promise<void>;
   /** Ownership or membership changed: cached locations are forgotten. */
