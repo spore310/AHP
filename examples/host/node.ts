@@ -104,6 +104,7 @@ const testDriver: RuntimeResourceDriver = { key: "routing-chat", kind: "chat", v
   restore: () => Promise.resolve({ metadata: {}, release() {} }), destroy: () => Promise.resolve() };
 const node = createExampleNode({
   hostId, mode, namespaceId, instanceId, storage, persistence: provider, provider: { ...mockProvider, drivers: [testDriver] },
+  ...(integer("AHP_EXAMPLE_AUTHZ_CAPS") === undefined ? {} : { authzCaps: integer("AHP_EXAMPLE_AUTHZ_CAPS") }),
   ...(authority && { reviewSubjects: authority.reviewSubjects.bind(authority), initialAuthority: { prepareNamespace: authority.prepareNamespace.bind(authority),
     prepare: ({ signal }) => Promise.resolve({ signal, scopes: [], allowGlobalSequence: true, validUntil: Date.now() + 60_000,
       isCurrent: () => !signal.aborted, release() {} }) } }),
@@ -176,6 +177,13 @@ const control = controlPort === undefined
         if (url.pathname === "/test-chat") {
           await node.provision();
           return node.createReviewChat("ahp-chat:/routing-child", testDriver);
+        }
+        if (url.pathname === "/test-remove-binding") {
+          const subject = url.searchParams.get("subject");
+          if (subject !== "pm" && subject !== "observer") throw new Error("Unknown test subject.");
+          const resource = host.sessions.authorization?.getResource(url.searchParams.get("session") ?? "");
+          if (!resource) throw new Error("Unknown test session.");
+          return { removed: node.removeReviewBinding(resource, subject) };
         }
         if (url.pathname === "/adopt") return { adopted: await host.adoptSessions(url.searchParams.get("from") ?? "") };
         if (url.pathname === "/transfer") {

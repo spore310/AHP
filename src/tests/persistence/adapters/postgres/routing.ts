@@ -79,7 +79,8 @@ export async function assertDistributedRouting(connectionString: string, schema:
           AHP_HOST_ID: config.hostId, AHP_NAMESPACE_ID: namespaceId, AHP_DATABASE_URL: connectionString, AHP_DATABASE_SCHEMA: schema,
           AHP_MEMBERSHIP_DIR: directory, AHP_CREDENTIAL_FILE: credential, AHP_ROUTING_HOST: "127.0.0.1", AHP_ROUTING_ENDPOINT: config.endpoint,
           AHP_ROUTING_PORT: String(config.routingPort), AHP_PUBLIC_HOST: "127.0.0.1", AHP_PUBLIC_PORT: "0", AHP_CONTROL_HOST: "127.0.0.1",
-          AHP_CONTROL_PORT: String(controlPort), AHP_ADOPTION: "manual", AHP_LEASE_MS: config.hostId === "routing-owner" ? "8000" : "1500", AHP_EVENT_POLL_MS: "100" },
+          AHP_CONTROL_PORT: String(controlPort), AHP_ADOPTION: "manual", AHP_EXAMPLE_AUTHZ_CAPS: "1024",
+          AHP_LEASE_MS: config.hostId === "routing-owner" ? "8000" : "1500", AHP_EVENT_POLL_MS: "100" },
       });
       const exited = once(child, "exit");
       const stop = async () => {
@@ -403,7 +404,7 @@ export async function assertDistributedRouting(connectionString: string, schema:
       const items: Page["items"] = [];
       let cursor: string | undefined;
       do {
-        const page: Page = await pageReader.call("listSessions", { ...pageParams, ...(cursor === undefined ? {} : { cursor }) });
+        const page: Page = await pageReader.call("listSessions", { ...pageParams, limit: 100, ...(cursor === undefined ? {} : { cursor }) });
         items.push(...page.items);
         cursor = page.nextCursor;
       } while (cursor !== undefined);
@@ -413,19 +414,24 @@ export async function assertDistributedRouting(connectionString: string, schema:
       "SELECT session_uri FROM sessions WHERE owner_host_id=ANY($1::text[]) AND lifecycle_status <> 'retired' ORDER BY modified_at DESC, session_uri COLLATE \"C\" ASC",
       [[ownerConfig.hostId, ingressConfig.hostId]])).rows.map((row) => row.session_uri);
     const expired = { code: -32602, message: "Cursor expired" };
-    // T23/T24: the example's fixed registry caps permit only a small two-owner walk.
+    // Eight bindings per review session bound each owner to 128 sessions at 1,024 bindings.
+    // Leave one remote slot for the T25 catalogue change.
     await scenario("T23/T24 bounded walk", async () => {
       const remoteWriter = await connect(owner.url, "senior");
       const localWriter = await connect(ingress.url, "senior");
-      for (let index = 0; index < 5; index += 1) {
-        await remoteWriter.call("createSession", { channel: `ahp-session:/routing-page-owner-${String(index)}` });
-        await localWriter.call("createSession", { channel: `ahp-session:/routing-page-ingress-${String(index)}` });
+      for (const [config, peer, target] of [[ownerConfig, remoteWriter, 127], [ingressConfig, localWriter, 128]] as const) {
+        const count = (await sql.query<{ count: number }>(
+          "SELECT count(*)::int AS count FROM sessions WHERE owner_host_id=$1 AND lifecycle_status <> 'retired'", [config.hostId])).rows[0]?.count;
+        assert.ok(count !== undefined);
+        for (let index = count; index < target; index += 1) {
+          await peer.call("createSession", { channel: `ahp-session:/routing-page-${config.hostId}-${String(index)}` }, 10_000);
+        }
       }
       const items = await walk();
       const resources = items.map((item) => item.resource);
       assert.deepEqual(resources, await storedSessions());
       assert.equal(new Set(resources).size, resources.length);
-      assert.ok(resources.length >= 10);
+      assert.equal(resources.length, 255);
     });
     // T25: mutate the remote owner's catalogue after obtaining a continuation.
     await scenario("T25", async () => {
@@ -463,6 +469,30 @@ export async function assertDistributedRouting(connectionString: string, schema:
       assert.equal(listed.nextCursor, undefined);
       assert.deepEqual(listed.items.map((item) => item.resource), await storedSessions());
       assert.equal(new Set(listed.items.map((item) => item.resource)).size, listed.items.length);
+    });
+    // T28: remove only pm's binding on one remote session between pages.
+    await scenario("T28 selective withdrawal", async () => {
+      const reader = await connect(ingress.url, "pm");
+      const first = await reader.call<Page>("listSessions", pageParams);
+      assert.ok(first.nextCursor);
+      const withdrawn = "ahp-session:/routing-page-new";
+      const response = await fetch(`${owner.control}/test-remove-binding?session=${encodeURIComponent(withdrawn)}&subject=pm`, { method: "POST" });
+      assert.ok(response.ok);
+      assert.deepEqual(await response.json(), { removed: true });
+      const reply = await reader.request("listSessions", { ...pageParams, cursor: first.nextCursor });
+      assert.deepEqual(reply.error, expired);
+      assert.equal(reply.result, undefined);
+      const items: Page["items"] = [];
+      let cursor: string | undefined;
+      do {
+        const page: Page = await reader.call("listSessions", { channel: "ahp-root://", limit: 100, ...(cursor === undefined ? {} : { cursor }) });
+        items.push(...page.items);
+        cursor = page.nextCursor;
+      } while (cursor !== undefined);
+      const expected = await storedSessions();
+      assert.ok(expected.includes(withdrawn));
+      assert.deepEqual(items.map((item) => item.resource), expected.filter((resource) => resource !== withdrawn));
+      assert.equal(new Set(items.map((item) => item.resource)).size, items.length);
     });
     // T18: the owner lease lasts 8 seconds; a live unreachable member cannot yield a partial aggregate.
     await scenario("T18", async () => {

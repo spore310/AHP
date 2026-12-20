@@ -74,6 +74,7 @@ export interface ExampleNodeOptions {
   readonly adoption?: "manual" | "automatic";
   readonly provider?: import("@sessions").SessionProvider;
   readonly onDiagnostic?: (event: string) => void;
+  readonly authzCaps?: number;
 }
 
 /** One example review host configured for a multi-host topology. */
@@ -85,6 +86,7 @@ export const createExampleNode = (options: ExampleNodeOptions) => {
     ...(options.initialAuthority === undefined ? {} : { initialAuthority: options.initialAuthority }),
     ...(options.reviewSubjects && { reviewSubjects: options.reviewSubjects }),
     ...(options.onDiagnostic && { onDiagnostic: options.onDiagnostic }),
+    ...(options.authzCaps === undefined ? {} : { authzCaps: options.authzCaps }),
     provider: options.provider ?? mockProvider,
     persistence: options.persistence,
     autoGrant: true,

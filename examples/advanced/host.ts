@@ -96,6 +96,8 @@ export function createReviewHost(mode: "direct" | "namespace", lifecycle?: {
   readonly initialAuthority?: import("@websocket/helpers/security").InitialAuthoritySource;
   readonly reviewSubjects?: (sourceRevision: string) => Promise<readonly string[] | undefined>;
   readonly onDiagnostic?: (event: string) => void;
+  /** Optional test capacity for the example reference authorizer. */
+  readonly authzCaps?: number;
   readonly chatProjection?: import("@work").WorkChatProjectionOptions;
   readonly capacityDemo?: { readonly leaseMs: number; readonly configuration: import("@agents").AgentWorkConfig };
   /** Logical host identity, application namespace and multi-host mode. */
@@ -110,6 +112,7 @@ export function createReviewHost(mode: "direct" | "namespace", lifecycle?: {
     bindings: [{ sessionType, providerId: mockProvider.providerId, ...rules }] });
   let providerAllowsInvoke = true;
   const registry = createReferenceAuthorizer({ policies, now: Date.now,
+    ...(lifecycle?.authzCaps === undefined ? {} : { caps: { maxResources: lifecycle.authzCaps, maxBindings: lifecycle.authzCaps } }),
     permissionEvaluators: { "review-provider-consent": () => providerAllowsInvoke ? "allow" : "deny" } });
   const admission = createToolAdmission({ registry, policies, activationPolicies: [activationPolicy] });
   const persistence = createPersistence(lifecycle?.persistence ?? createExamplePersistence().provider);
@@ -149,19 +152,20 @@ export function createReviewHost(mode: "direct" | "namespace", lifecycle?: {
       ) } } });
 
   const granted = new Map<string, ResourceRef<"session">>();
+  const grantId = (resource: ResourceRef<"session">, label: string) => resource.id === channel ? label : label + "-" + resource.instanceId;
   const grantTemplates = (resource: ResourceRef<"session">) => {
-    const grantId = (label: string) => resource.id === channel ? label : label + "-" + resource.instanceId;
+    const id = (label: string) => grantId(resource, label);
     return [
       ...(Object.entries(roles) as [keyof typeof roles, string[]][]).map(([subject, scopedRoles]) => ({
-        id: grantId("demo-" + subject), actor: actorFor(subject), scope: resource, roles: scopedRoles,
+        id: id("demo-" + subject), actor: actorFor(subject), scope: resource, roles: scopedRoles,
         policies: [policy, providerPolicy, challengePolicy, projectionPolicy, activationPolicy, workPolicy], revision: 1,
         authority: subject === "junior"
-          ? { kind: "delegation" as const, issuer: actorFor("senior"), parentGrantId: grantId("demo-senior") }
+          ? { kind: "delegation" as const, issuer: actorFor("senior"), parentGrantId: id("demo-senior") }
           : { kind: "host-policy" as const, policy },
       })),
-      { id: grantId("demo-junior-work"), scope: resource, actor: actorFor("junior"), roles: ["work-execute"],
+      { id: id("demo-junior-work"), scope: resource, actor: actorFor("junior"), roles: ["work-execute"],
         policies: [workPolicy], revision: 1, authority: { kind: "host-policy" as const, policy: workPolicy } },
-      { id: grantId("demo-pm-submit"), scope: resource, actor: actorFor("pm"), roles: ["submit-review"],
+      { id: id("demo-pm-submit"), scope: resource, actor: actorFor("pm"), roles: ["submit-review"],
         policies: [submitPolicy], revision: 1, authority: { kind: "host-policy" as const, policy: submitPolicy } },
     ];
   };
@@ -344,6 +348,9 @@ export function createReviewHost(mode: "direct" | "namespace", lifecycle?: {
   });
 
   return { host, catalogue, artifacts, bytes, serverTool, connection, provision, registry, allowTool, allowClientExecutor,
+    removeReviewBinding(resource: ResourceRef<"session">, subject: "pm" | "observer") {
+      return registry.removeBinding({ bindingId: grantId(resource, `demo-${subject}`), scope: resource, revision: 1 });
+    },
     async createReviewChat(id: string, driver: { key: string; version: number }) {
       const port = ports.get(origin.instanceId);
       assert.ok(port);

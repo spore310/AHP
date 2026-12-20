@@ -5,4 +5,11 @@ only be bound to loopback. It is separate from the public protocol listener.
 `POST /test-chat` creates the example review session and a chat child for
 independent-process routing tests. Its inert driver is registered at startup,
 but no test session or child is created unless called. This control is not a
-production API.
+production API. `POST /test-remove-binding?session=...&subject=pm` (or
+`subject=observer`) removes that subject's example binding for one local
+session, only when called. It is likewise test-only and unauthenticated.
+
+For test fixtures, `AHP_EXAMPLE_AUTHZ_CAPS` sets both the example reference
+authorizer's resource and binding caps to one integer from 1 through 1,024.
+When unset, both retain the authorizer's default of 128. This setting does not
+change any production configuration.
