@@ -25,6 +25,8 @@ export interface PeerViewState {
   readonly known: Set<string>;
   readonly proofs: Map<string, ResourceViewProof<unknown>>;
   bytes: number;
+  readonly releases: Map<ViewDeliveryIntent | WorkDeliveryIntent, () => void>;
+  readonly buffered: Map<JsonRpcMessage, ViewDeliveryIntent>;
   running: boolean;
   refresh: boolean;
 }

@@ -10,6 +10,7 @@ import { RpcError, parseUnknownJson, type JsonRpcMessage } from "@jsonrpc";
 import type { HostCoordination, HostMember, SessionLocation } from "@persistence/helpers/durability/types";
 import type { PreparedConnectionSetup } from "@websocket/helpers/security/types";
 import type { JsonRpcHandlers, JsonRpcInvocation, ReplySettlement, WebSocketConnectionContext } from "@websocket/types";
+import { createRetainedCapacity } from "@websocket/helpers/capacity";
 
 const NAMESPACE = "ahp-namespace:support-app/shared";
 const POLICY_REVISION = 4;
@@ -40,6 +41,8 @@ interface FixtureOptions {
   readonly orderTimeoutMs?: number;
   readonly noCoordination?: boolean;
   readonly extraOwners?: boolean;
+  readonly retainedCapacity?: ReturnType<typeof createRetainedCapacity>;
+  readonly reportCapacity?: NonNullable<import("@host/helpers/routing/types").HostRouterOptions["reportCapacity"]>;
 }
 
 const routers: HostRouter[] = [];
@@ -189,7 +192,8 @@ const createFixture = async (options: FixtureOptions = {}) => {
   const pausedSettles: Promise<void>[] = [];
   const local = new Set(options.local ?? []);
   const router = createHostRouter({
-    admission: admissions.a, coordination: () => options.noCoordination ? undefined : coordination as HostCoordination,
+    admission: admissions.a, retainedCapacity: options.retainedCapacity, reportCapacity: options.reportCapacity,
+    coordination: () => options.noCoordination ? undefined : coordination as HostCoordination,
     checkLocalCatalogue: () => Promise.resolve(),
     discardLocalCursor: (_connectionId: string, cursor: string) => { discarded.push(cursor); },
     isLocal: (uri) => local.has(uri),
@@ -339,6 +343,38 @@ const createFixture = async (options: FixtureOptions = {}) => {
 };
 
 describe("host router", () => {
+  it("DH06 refuses a routed frame that exceeds the shared host byte budget", async () => {
+    const capacity = createRetainedCapacity(32);
+    const reportCapacity = vi.fn();
+    const fixture = await createFixture({ retainedCapacity: capacity, reportCapacity });
+    const uri = sessionUri("capacity");
+    fixture.store.set(uri, "host-b");
+    await fixture.request("fetchTurns", { channel: uri });
+    const message = action(1, uri);
+    fixture.notifyFrom("host-b", message);
+    expect(reportCapacity).toHaveBeenCalledExactlyOnceWith({ event: "capacityExceeded", kind: "host", limitBytes: 32,
+      attemptedBytes: Buffer.byteLength(JSON.stringify(message)) });
+    expect(fixture.contextCloses()).toBe(1);
+    expect(capacity.bytes()).toBe(0);
+    expect(fixture.frames).toEqual([]);
+  });
+  it("DH06 charges held routed frames and releases them on close", async () => {
+    const capacity = createRetainedCapacity(10_000);
+    const fixture = await createFixture({ retainedCapacity: capacity });
+    const uri = sessionUri("capacity");
+    fixture.store.set(uri, "host-b");
+    await fixture.request("fetchTurns", { channel: uri });
+    const confirmation = deferred();
+    fixture.pauseNextSettle(confirmation.promise);
+    const message = action(1, uri);
+    fixture.notifyFrom("host-b", message);
+    expect(capacity.bytes()).toBe(Buffer.byteLength(JSON.stringify(message)));
+    fixture.router.close();
+    expect(capacity.bytes()).toBe(0);
+    confirmation.resolve();
+    await turn();
+    expect(capacity.bytes()).toBe(0);
+  });
   it.each([
     { label: "read", method: "fetchTurns", move: false },
     { label: "mutation", method: "x-ahp/work/submit", move: false },

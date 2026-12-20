@@ -14,6 +14,36 @@ const settle = async (): Promise<void> => {
 };
 
 describe("order gate", () => {
+  it.each(["deliver", "refuse", "timeout", "close", "overflow"] as const)("DH06-05/06 releases held bytes on %s once", async (path) => {
+    vi.useFakeTimers();
+    try {
+      const pending = deferred();
+      const stalled = vi.fn();
+      const settled = vi.fn();
+      const rejected = vi.fn();
+      const gate = createOrderGate({ timeoutMs: 200, maxHeldBytes: 10, onStalled: stalled });
+      gate.push("a", 1, () => path !== "refuse", [pending.promise], settled, 6);
+      expect(gate.bytes()).toBe(6);
+      if (path === "overflow") gate.push("a", 2, () => true, [], rejected, 5);
+      else if (path === "close") gate.close();
+      else if (path === "timeout") await vi.advanceTimersByTimeAsync(201);
+      else {
+        pending.resolve();
+        await settle();
+      }
+      expect(gate.bytes()).toBe(0);
+      expect(gate.size()).toBe(0);
+      expect(settled).toHaveBeenCalledExactlyOnceWith(path === "deliver" ? "delivered" : path === "refuse" ? "refused" : "discarded");
+      expect(stalled).toHaveBeenCalledTimes(path === "overflow" || path === "timeout" ? 1 : 0);
+      if (path === "overflow") expect(rejected).toHaveBeenCalledExactlyOnceWith("discarded");
+      expect(vi.getTimerCount()).toBe(0);
+      pending.resolve();
+      gate.close();
+      await settle();
+      expect(settled).toHaveBeenCalledOnce();
+      expect(gate.bytes()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
   it("H6-05 releases actions from several owners in ascending order and never ahead of an unconfirmed lower value", async () => {
     const sent: (number | string)[] = [];
     const stalled = vi.fn();

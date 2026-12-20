@@ -13,20 +13,21 @@ import type { DeliverySettlement } from "@websocket/types";
 export interface OrderGate {
   /** `seq` is undefined for notifications that only need to keep their place in their own source's stream. */
   push(source: string, seq: number | undefined, deliver: () => unknown, confirmations: readonly Promise<void>[],
-    settled?: (outcome: DeliverySettlement) => void): void;
+    settled?: (outcome: DeliverySettlement) => void, bytes?: number): void;
   idle(): boolean;
   size(): number;
+  bytes(): number;
   close(): void;
 }
 
-interface Item { readonly seq: number | undefined; readonly deliver: () => unknown; readonly settled?: (outcome: DeliverySettlement) => void; ready: boolean; releasing?: boolean }
+interface Item { readonly seq: number | undefined; readonly deliver: () => unknown; readonly bytes: number; readonly settled?: (outcome: DeliverySettlement) => void; ready: boolean; releasing?: boolean }
 const settle = (callback: Item["settled"], outcome: DeliverySettlement): void => {
   try {
     callback?.(outcome);
   } catch { /* Settlement must not prevent other cleanup. */ }
 };
 
-export const createOrderGate = (options: { readonly timeoutMs: number; readonly maxHeld?: number; onStalled(): void }): OrderGate => {
+export const createOrderGate = (options: { readonly timeoutMs: number; readonly maxHeld?: number; readonly maxHeldBytes?: number; onExceeded?(limitBytes: number, attemptedBytes: number): void; onStalled(): void }): OrderGate => {
   const queues = new Map<string, Item[]>();
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const clearTimers = (): void => {
@@ -35,12 +36,14 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
   };
   const maxHeld = options.maxHeld ?? 1_024;
   let held = 0;
+  let heldBytes = 0;
   let closed = false;
   let flushing = false;
   const discard = (): void => {
     const items = [...queues.values()].flat();
     queues.clear();
     held = 0;
+    heldBytes = 0;
     for (const item of items) settle(item.settled, "discarded");
   };
   const stall = (): void => {
@@ -55,6 +58,7 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
     if (queue.length === 0) queues.delete(source);
     if (item === undefined) return;
     held--;
+    heldBytes -= item.bytes;
     try {
       const result = item.deliver();
       if (result instanceof Promise) {
@@ -68,6 +72,7 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
         pendingQueue.unshift(item);
         queues.set(source, pendingQueue);
         held++;
+        heldBytes += item.bytes;
         const timer = setTimeout(stall, options.timeoutMs);
         timers.add(timer);
         const finish = (outcome: DeliverySettlement): void => {
@@ -77,6 +82,7 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
           pendingQueue.shift();
           if (pendingQueue.length === 0) queues.delete(source);
           held--;
+          heldBytes -= item.bytes;
           settle(item.settled, outcome);
           flush();
         };
@@ -121,23 +127,25 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
     }
   };
   return {
-    push(source, seq, deliver, confirmations, settled) {
+    push(source, seq, deliver, confirmations, settled, bytes = 0) {
       // A confirmation can fail after this gate stopped listening, for example when its link closes.
       for (const confirmation of confirmations) confirmation.catch(() => undefined);
       if (closed) {
         settle(settled, "discarded");
         return;
       }
-      if (held >= maxHeld) {
+      if (!Number.isSafeInteger(bytes) || bytes < 0 || held >= maxHeld || heldBytes + bytes > (options.maxHeldBytes ?? 2 * 1024 * 1024)) {
+        if (heldBytes + bytes > (options.maxHeldBytes ?? 2 * 1024 * 1024)) options.onExceeded?.(options.maxHeldBytes ?? 2 * 1024 * 1024, heldBytes + bytes);
         stall();
         settle(settled, "discarded");
         return;
       }
-      const item: Item = { seq, deliver, settled, ready: seq === undefined || confirmations.length === 0 };
+      const item: Item = { seq, deliver, bytes, settled, ready: seq === undefined || confirmations.length === 0 };
       const queue = queues.get(source) ?? [];
       queues.set(source, queue);
       queue.push(item);
       held++;
+      heldBytes += bytes;
       if (!item.ready) {
         const timer = setTimeout(stall, options.timeoutMs);
         timers.add(timer);
@@ -157,6 +165,7 @@ export const createOrderGate = (options: { readonly timeoutMs: number; readonly 
     },
     idle: () => held === 0,
     size: () => held,
+    bytes: () => heldBytes,
     close() {
       closed = true;
       clearTimers();

@@ -7,6 +7,7 @@ import { createToolPolicyHost, connectPolicyTransport, toolPolicyChannel as chan
 import { FrameLog, responseWithId } from "./helpers";
 import { contract } from "../tool/execution/fixtures";
 import { toAhpToolDefinition } from "@tool";
+import { createOrderGate } from "@host";
 
 // Observe the real supported binding; do not substitute the private kernel.
 const contexts = vi.hoisted(() => new Map<string, WebSocketConnectionContext>());
@@ -58,6 +59,97 @@ const setup = async (options: Parameters<typeof createToolPolicyHost>[1] = {}) =
 };
 
 describe("P10 public host protected native egress", () => {
+  it("DH06 bounds retained bytes across peers without disconnecting the other peer", async () => {
+    const diagnostics = vi.fn();
+    const f = await setup({ roles: { first: ["discover"], second: ["discover"] },
+      hostOptions: { transportLimits: { maxRetainedBytes: 1_200_000 }, onDiagnostic: diagnostics } });
+    const first = await f.raw("first");
+    await first.initialize([channel]);
+    const second = await f.raw("second");
+    await second.initialize([channel]);
+    const record = [...f.contexts.values()].find((entry) => entry.context.actor.principal.subject === "first");
+    const context = record === undefined ? undefined : contexts.get(record.context.connectionId);
+    if (context === undefined) throw new Error("Missing first peer");
+    const original = context.send.bind(context);
+    const pending = Promise.withResolvers<undefined>();
+    const gate = createOrderGate({ timeoutMs: 10_000, onStalled: () => {
+      context.close();
+    } });
+    context.onClose(() => {
+      gate.close();
+    });
+    vi.spyOn(context, "send").mockImplementation((message, admission, settled) => {
+      if (!("method" in message) || message.method !== "action") return original(message, admission, settled);
+      gate.push("local", 1, () => original(message, admission), [pending.promise], settled);
+      return true;
+    });
+    try {
+      await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1,
+        action: { type: "session/titleChanged", title: "capacity-" + "x".repeat(700_000) } });
+      await vi.waitFor(() => {
+        expect(second.socket.readyState).toBe(WebSocket.CLOSED);
+      });
+      expect(first.socket.readyState).toBe(WebSocket.OPEN);
+      expect(f.host.status().retainedBytes).toBeGreaterThan(700_000);
+      expect(diagnostics).toHaveBeenCalledWith(expect.objectContaining({ event: "capacityExceeded", kind: "host", limitBytes: 1_200_000, attemptedBytes: expect.any(Number) as number }));
+      pending.resolve(undefined);
+      await vi.waitFor(() => {
+        expect(f.host.status().retainedBytes).toBe(0);
+      });
+      await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 2,
+        action: { type: "session/titleChanged", title: "still-receiving" } });
+      await first.frames.waitFor(actionWithTitle("still-receiving"));
+      expect(first.socket.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      gate.close();
+      pending.resolve(undefined);
+    }
+  });
+  it("F16 retains the peer byte charge while the order gate holds protected frames", async () => {
+    const diagnostics = vi.fn();
+    const f = await setup({ hostOptions: { onDiagnostic: diagnostics } });
+    const reader = await f.raw("reader");
+    await reader.initialize([channel]);
+    const record = [...f.contexts.values()].find((entry) => entry.context.actor.principal.subject === "reader");
+    const context = record === undefined ? undefined : contexts.get(record.context.connectionId);
+    if (context === undefined) throw new Error("Missing actual transport context");
+    const original = context.send.bind(context);
+    const confirmation = Promise.withResolvers<undefined>();
+    const gate = createOrderGate({ timeoutMs: 10_000, onStalled: () => {
+      context.close();
+    } });
+    context.onClose(() => {
+      gate.close();
+    });
+    let held = 0;
+    vi.spyOn(context, "send").mockImplementation((message, admission, settled) => {
+      if (!("method" in message) || message.method !== "action") return original(message, admission, settled);
+      held++;
+      gate.push("local", held, () => original(message, admission), [confirmation.promise], settled);
+      return true;
+    });
+    try {
+      for (let index = 1; index <= 3; index++) {
+        await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: index,
+          action: { type: "session/titleChanged", title: `F16-${String(index)}-` + "x".repeat(900_000) } });
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
+      }
+      await vi.waitFor(() => {
+        expect(reader.socket.readyState).toBe(WebSocket.CLOSED);
+      }, { timeout: 1000 });
+      expect(held).toBeLessThan(3);
+      expect(reader.frames.frames.some(actionWithTitle("F16-"))).toBe(false);
+      expect(diagnostics).toHaveBeenCalledWith(expect.objectContaining({ event: "capacityExceeded", kind: "connection", limitBytes: 2 * 1024 * 1024, attemptedBytes: expect.any(Number) as number }));
+      await vi.waitFor(() => {
+        expect(f.host.status().retainedBytes).toBe(0);
+      });
+    } finally {
+      gate.close();
+      confirmation.resolve(undefined);
+    }
+  });
   it.each([129, 300])("DH04-09 keeps root subscribers connected for %i visible sessions", async (count) => {
     const phase = async <T>(label: string, operation: Promise<T>): Promise<T> => {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -461,11 +553,13 @@ describe("P10 public host protected native egress", () => {
     const response = reader.initialize([channel]);
     await entered.promise;
     await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "BUFFERED-SECRET-CANARY" } });
+    expect(f.host.status().retainedBytes).toBeGreaterThan(0);
     const scope = f.host.sessions.authorization?.getResource(channel);
     if (scope === undefined) throw new Error("Missing resource");
     expect(f.registry.removeBinding({ bindingId: "fixture-grant-reader", scope, revision: 1 })).toBe(true);
     gate.resolve("allow");
     expect(await response).toMatchObject({ error: { message: "Protected view unavailable" } });
+    expect(f.host.status().retainedBytes).toBe(0);
     expect(JSON.stringify(reader.frames.frames)).not.toContain("BUFFERED-SECRET-CANARY");
     expect(JSON.stringify(reader.frames.frames)).not.toContain("HIDDEN-SCHEMA-CANARY");
   });

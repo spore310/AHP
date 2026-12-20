@@ -45,6 +45,8 @@ export interface ForwardedHandshake {
 }
 
 export interface HostRouterOptions {
+  readonly retainedCapacity?: ReturnType<typeof import("@websocket/helpers/capacity").createRetainedCapacity>;
+  readonly reportCapacity?: (event: Extract<import("@websocket/helpers/ahp/types").AHPDiagnostic, { event: "capacityExceeded" }>) => void;
   readonly admission: HostAdmission;
   readonly coordination: () => HostCoordination | undefined;
   /** Verifies that locally owned durable sessions are represented in the runtime catalogue. */

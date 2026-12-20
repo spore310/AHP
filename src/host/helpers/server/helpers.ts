@@ -23,7 +23,7 @@ import { createSessionOwnerRegistry, createWorkReadPort } from "@work";
 import { createAHPBinding } from "@websocket/helpers/ahp";
 import { isSettlingSession } from "@websocket/helpers/settling";
 import { createWebSocketServer } from "@websocket/helpers/server";
-import { captureTransportLimits } from "@websocket/helpers/capacity";
+import { captureTransportLimits, createRetainedCapacity } from "@websocket/helpers/capacity";
 import { createConnectionSetupAdapter, setupCount, setupDeadline } from "@websocket/helpers/security";
 import type { AHPServerHandle, AHPServerOptions, HostPhase } from "../../types";
 
@@ -38,7 +38,7 @@ const HOST_SESSIONS_SETTLING = "A session disposal is still settling; create the
  * and attempts every cleanup even when one fails.
  */
 export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
-  const diagnostic = (event: Parameters<NonNullable<AHPServerOptions["onDiagnostic"]>>[0]["event"], correlationId?: string) => {
+  const diagnostic = (event: Exclude<Parameters<NonNullable<AHPServerOptions["onDiagnostic"]>>[0]["event"], "capacityExceeded">, correlationId?: string) => {
     try {
       void Promise.resolve(options.onDiagnostic?.({ event, correlationId: correlationId ?? randomUUID() })).catch(() => undefined);
     } catch { /* Sink failure is isolated. */ }
@@ -81,6 +81,12 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
   let preparing: AbortController | undefined;
   const userSetup = security === undefined ? undefined : createConnectionSetupAdapter(security);
   const transportLimits = captureTransportLimits(options.transportLimits);
+  const retainedCapacity = createRetainedCapacity(transportLimits.maxRetainedBytes);
+  const reportCapacity = (event: Extract<import("@websocket/helpers/ahp/types").AHPDiagnostic, { event: "capacityExceeded" }>): void => {
+    try {
+      void Promise.resolve(options.onDiagnostic?.({ ...event, correlationId: randomUUID() })).catch(() => undefined);
+    } catch { /* Sink failure is isolated. */ }
+  };
   const deadlineMs = setupDeadline(security?.setupDeadlineMs);
   const maxInitialSubscriptions = setupCount(security?.maxInitialSubscriptions);
   let durability = options.sessions.durability;
@@ -267,13 +273,16 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
       });
   const binding = createAHPBinding(
     sessions,
-    (event) => { diagnostic(event.event); },
+    (event) => {
+      if (event.event === "capacityExceeded") reportCapacity(event);
+      else diagnostic(event.event);
+    },
     options.agentWork === undefined || agents === undefined || work === undefined
-      ? { maxInitialSubscriptions, nativeWrites: options.nativeWrites, ...(options.toolExecution === undefined ? {} : { toolExecution: options.toolExecution }),
+      ? { maxInitialSubscriptions, retainedCapacity, nativeWrites: options.nativeWrites, ...(options.toolExecution === undefined ? {} : { toolExecution: options.toolExecution }),
           ...(options.serverToolExecution === undefined ? {} : { serverToolExecution: options.serverToolExecution }),
           ...(options.protectedViews === undefined ? {} : { protectedViews: options.protectedViews }) }
       : {
-          maxInitialSubscriptions, nativeWrites: options.nativeWrites,
+          maxInitialSubscriptions, retainedCapacity, nativeWrites: options.nativeWrites,
           ...(options.protectedViews === undefined ? {} : { protectedViews: options.protectedViews }),
           ...(options.toolExecution === undefined ? {} : { toolExecution: options.toolExecution }),
           ...(options.serverToolExecution === undefined ? {} : { serverToolExecution: options.serverToolExecution }),
@@ -306,7 +315,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
           binding.discardListCursor(connectionId, cursor);
         },
         isLocal: (uri) => capturedGetResource?.(uri) !== undefined || sessions.getSessionSnapshot(uri) !== undefined,
-        settleLocal: settle, requestTimeoutMs: routing.requestTimeoutMs, maxPending: routing.maxPending,
+        retainedCapacity, reportCapacity, settleLocal: settle, requestTimeoutMs: routing.requestTimeoutMs, maxPending: routing.maxPending,
         maxLinksPerConnection: routing.maxLinksPerConnection, orderTimeoutMs: routing.orderTimeoutMs,
         ...(routing.connect === undefined ? {} : { connect: routing.connect }), ...(routing.clientTls === undefined ? {} : { tls: routing.clientTls }),
         presenceEpoch: (connectionId) => agents?.getByConnection(connectionId)?.executionEpoch,
@@ -785,7 +794,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     },
     stop,
     status: () => Object.freeze({
-      mode: topology?.mode ?? "single", phase, ready: isReady(),
+      mode: topology?.mode ?? "single", phase, ready: isReady(), retainedBytes: retainedCapacity.bytes(),
       ...(topology === undefined ? {} : { hostId: topology.hostId, namespaceId: topology.namespaceId, instanceId: topology.instanceId }),
       ...(currentLease?.coordination === undefined ? {} : { generation: currentLease.coordination.generation, authorityRevision: currentLease.coordination.authorityRevision() }),
       ...(currentLease === undefined ? {} : { epoch: currentLease.epoch }),

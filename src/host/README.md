@@ -312,7 +312,13 @@ A connection that has a link to another owner passes actions through an
 order gate. An action is released only after every other source confirms it
 has already sent everything it committed, and no other source holds a lower
 value. No action is renumbered. A source that cannot confirm within
-`orderTimeoutMs` (10 seconds by default) ends the connection.
+`orderTimeoutMs` (10 seconds by default) ends the connection. Each gate holds at most
+1,024 notifications and 2 MiB of serialized notification bytes; exceeding either
+limit closes the connection and discards held notifications. In addition,
+`transportLimits.maxRetainedBytes` bounds native-view and routing gate bytes
+across this host (64 MiB by default). The connection adding an excess is closed;
+other connections remain active. `status().retainedBytes` reports the total and
+`capacityExceeded` diagnostics identify the exceeded connection or host bound.
 
 A notification from another owner that waited in the gate is sent only after
 that owner answers the private request

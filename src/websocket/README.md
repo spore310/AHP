@@ -135,6 +135,7 @@ host fences prevent reuse even though standalone factories may be reused.
 | `maxQueuedInputBytes` | 2 MiB | Queued input per connection, measured in UTF-8 bytes |
 | `maxBufferedOutputBytes` | 4 MiB | Local pending WebSocket output per connection, including framing and close headroom |
 | `maxPendingDeferredRequests` | 64 | Unsettled deferred requests per listener |
+| `maxRetainedBytes` | 64 MiB | Host-wide protected view and routing gate retained bytes |
 
 An incoming message can carry up to 1 MiB and must also fit the input queue
 budget. Set `maxPendingSetups` at or below `maxConnections`. Capacity refusal
@@ -144,6 +145,13 @@ already admitted calls can finish. A refused write returns `false` to the
 caller. Setup and deferred-operation slots stay charged until the underlying
 promises settle, even after the socket closes. Transport limits apply to the
 listed allocations. Application work and buffers have their own lifetimes.
+Protected native view intents retain their per-peer 2 MiB byte charge until the
+transport settles delivery, refusal or discard, including time spent in the
+distributed ordering gate. Overflow closes the peer. The host-wide budget also
+charges routing gate bytes; a locally produced frame held in both stages is
+charged at both stages. Byte overflow emits `capacityExceeded` with `kind`
+(`connection` or `host`), `limitBytes` and `attemptedBytes`; it excludes payloads
+and session identifiers. `host.status().retainedBytes` reports the current total.
 
 ## 5-Minute Usage
 

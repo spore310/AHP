@@ -8,6 +8,7 @@ import { createSessionConfig, createSessionTypeCatalogue, defineApplicationSessi
 import { createMockProvider } from "@sessions/mock";
 import { createToolCatalogue, type ToolContractDefinition } from "@tool";
 import { createAHPServer, type ConnectionFence } from "@websocket";
+import type { AHPServerOptions } from "@host";
 import type { ClientToolBrokerOptions, ClientToolRegistration, ClientToolRoute } from "@tool/helpers/execution/helpers/remote";
 import type { ToolPolicyRegistration, ToolPolicyResolutionRequest } from "@tool/helpers/execution/helpers/policy";
 import type { ServerToolBrokerOptions } from "@tool/server";
@@ -20,6 +21,7 @@ export const connectPolicyTransport = (url: string, token = "fixture") => WebSoc
 
 /** Real credential validation, canonical sessions/assignments and SDK transport. The hosted tool tests exercise the public binding. */
 export async function createToolPolicyHost(definitions: readonly ToolContractDefinition[], options: {
+  readonly hostOptions?: Pick<AHPServerOptions, "transportLimits" | "onDiagnostic">;
   readonly roles?: Readonly<Record<string, readonly string[]>>;
   readonly management?: { readonly allowSelfApproval?: boolean; readonly now?: () => number };
   readonly artifacts?: ClientToolBrokerOptions["artifacts"];
@@ -138,7 +140,7 @@ export async function createToolPolicyHost(definitions: readonly ToolContractDef
   };
   const dispatcher = { limits: { shutdownWaitMs: 20 }, ...options.dispatcher };
   const resolve = options.resolve ?? (({ origin }: { readonly origin: ResourceRef }) => options.route?.(origin) ?? ({ route: { origin, targets: [origin] } }));
-  const host = createAHPServer({ host: "127.0.0.1", port: 0, path: "/capacity",
+  const host = createAHPServer({ host: "127.0.0.1", port: 0, path: "/capacity", ...options.hostOptions,
     ...(options.protectedViews === true
       ? { protectedViews: { registry, policies, admitted: [policy],
           resolve: ({ resource }: { resource: import("@authorization").ResourceRef }) => options.route?.(resource) ?? ({ route: { origin: resource, targets: [resource] } }) } }

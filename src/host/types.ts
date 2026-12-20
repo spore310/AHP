@@ -104,6 +104,8 @@ export interface HostStatus {
   readonly phase: HostPhase;
   /** True only while this instance holds valid ownership, finished recovery and admits public traffic. */
   readonly ready: boolean;
+  /** Bytes currently retained by native-view queues and routing order gates. */
+  readonly retainedBytes: number;
   readonly hostId?: string;
   readonly namespaceId?: string;
   readonly instanceId?: string;
@@ -120,7 +122,7 @@ export type HostDiagnosticEvent = "hostStandby" | "hostActive" | "hostAuthorityR
 /** Options for a composed Agent Hosting Protocol host. */
 export interface AHPServerOptions {
   readonly onDiagnostic?: (event: { readonly event: import("@work").WorkDiagnosticEvent | "lateBackendDisposeFailed" | "malformedNotification" | HostDiagnosticEvent;
-    readonly correlationId: string; }) => void;
+    readonly correlationId: string; } | { readonly event: "capacityExceeded"; readonly kind: "connection" | "host"; readonly limitBytes: number; readonly attemptedBytes: number; readonly correlationId: string }) => void;
   readonly nativeWrites?: import("@websocket/helpers/ahp/types").NativeSessionWrites;
   readonly protectedViews?: ResourceViewOptions;
   readonly toolExecution?: ClientToolBrokerOptions;

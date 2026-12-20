@@ -69,11 +69,8 @@ export interface NativeSessionWrites {
   }): boolean;
 }
 
-export interface AHPDiagnostic {
-  readonly event: "malformedNotification" | "publicationFailed";
-  readonly method?: string;
-  readonly connectionId?: string;
-}
+export type AHPDiagnostic = { readonly event: "malformedNotification" | "publicationFailed"; readonly method?: string; readonly connectionId?: string }
+  | { readonly event: "capacityExceeded"; readonly kind: "connection" | "host"; readonly limitBytes: number; readonly attemptedBytes: number };
 
 export interface AHPConnectionModuleOptions {
   readonly onDiagnostic?: (diagnostic: AHPDiagnostic) => void;
@@ -81,6 +78,7 @@ export interface AHPConnectionModuleOptions {
 
 /** Optional authenticated agent/work extension wiring for an AHP binding. */
 export interface AHPBindingOptions {
+  readonly retainedCapacity?: ReturnType<typeof import("@websocket/helpers/capacity").createRetainedCapacity>;
   readonly protectedWork?: import("./agentWork").ProtectedWorkBinding;
   readonly nativeWrites?: NativeSessionWrites;
   readonly protectedViews?: ResourceViewOptions;

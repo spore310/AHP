@@ -101,6 +101,8 @@ export interface WebSocketTransportLimits {
   readonly maxQueuedInputBytes: number;
   readonly maxBufferedOutputBytes: number;
   readonly maxPendingDeferredRequests: number;
+  /** Host-wide budget for retained native-view and ordering bytes. */
+  readonly maxRetainedBytes: number;
 }
 
 /** Options for {@link createWebSocketServer}. */

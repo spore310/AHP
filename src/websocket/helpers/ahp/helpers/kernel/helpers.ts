@@ -222,7 +222,7 @@ export const createAHPKernel = (
   };
 
   const toolInvocations = createToolInvocationBroker(factory, peers, requirePeer, options?.toolExecution, options?.serverToolExecution, options?.prepareToolWork);
-  const protectedDelivery = options?.protectedViews === undefined ? undefined : createProtectedViewDelivery(factory, options.protectedViews, failPeer);
+  const protectedDelivery = options?.protectedViews === undefined ? undefined : createProtectedViewDelivery(factory, options.protectedViews, failPeer, options.retainedCapacity, reportDiagnostic);
   const workViews = options?.protectedWork?.projections && createWorkViewHandlers(options.protectedWork, factory, protectedDelivery,
     requirePeer, failPeer, () => { reportDiagnostic({ event: "publicationFailed" }); });
   const stopWorkInvalidation = workViews && options.protectedViews?.registry.onInvalidate(workViews.invalidate.bind(workViews));
@@ -235,6 +235,7 @@ export const createAHPKernel = (
 
   const discardPending = (peer: AHPPeer, uris: readonly string[]): void => {
     for (const uri of uris) {
+      protectedDelivery?.discardBuffered(peer, peer.pending.get(uri) ?? []);
       peer.pending.delete(uri);
     }
   };
@@ -386,6 +387,7 @@ export const createAHPKernel = (
       const peer = requirePeer(context);
       const parsed = channelParamsSchema.parse(params);
       peer.subscriptions.delete(parsed.channel);
+      protectedDelivery?.discardBuffered(peer, peer.pending.get(parsed.channel) ?? []);
       peer.pending.delete(parsed.channel);
       protectedDelivery?.unsubscribe(peer, parsed.channel);
       toolInvocations.unsubscribe(peer, parsed.channel);

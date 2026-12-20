@@ -326,8 +326,21 @@ export const createHostRouter = (options: HostRouterOptions & {
     const releaseHeld = (): boolean | Promise<boolean> => count === undefined
       ? waited && identity !== undefined ? releaseRemote() : release()
       : releaseCount();
-    if (seq === undefined || route.open.size === 0) route.gate.push(source, undefined, releaseHeld, [], finish);
-    else route.gate.push(source, seq, releaseHeld, sources(route, source).map((other) => confirm(route, other)), finish);
+    const bytes = Buffer.byteLength(JSON.stringify(message));
+    const releaseBytes = options.retainedCapacity?.reserve(bytes);
+    if (options.retainedCapacity !== undefined && releaseBytes === undefined) {
+      options.reportCapacity?.({ event: "capacityExceeded", kind: "host", limitBytes: options.retainedCapacity.limitBytes,
+        attemptedBytes: options.retainedCapacity.bytes() + bytes });
+      fail(route);
+      finish("discarded");
+      return false;
+    }
+    const finishHeld: typeof finish = (outcome) => {
+      releaseBytes?.();
+      finish(outcome);
+    };
+    if (seq === undefined || route.open.size === 0) route.gate.push(source, undefined, releaseHeld, [], finishHeld, bytes);
+    else route.gate.push(source, seq, releaseHeld, sources(route, source).map((other) => confirm(route, other)), finishHeld, bytes);
     waited = true;
     return true;
   };
@@ -688,7 +701,9 @@ export const createHostRouter = (options: HostRouterOptions & {
       if (closed || !handshakes.has(context.connectionId)) return;
       const route: Route = { context, send: context.send.bind(context), links: new Map(), open: new Map(), sticky: new Map(), channels: new Map(), counts: new Map(), listCursors: new Map(), negotiated: new Map(),
         rootOperations: Promise.resolve(), rootSubscribed: false, rootGeneration: 0, lastSeq: 0, closed: false,
-        gate: createOrderGate({ timeoutMs: options.orderTimeoutMs, onStalled: () => {
+        gate: createOrderGate({ timeoutMs: options.orderTimeoutMs, onExceeded: (limitBytes, attemptedBytes) => {
+          options.reportCapacity?.({ event: "capacityExceeded", kind: "connection", limitBytes, attemptedBytes });
+        }, onStalled: () => {
           fail(route);
         } }) };
       routes.set(context.connectionId, route);

@@ -30,6 +30,24 @@ export function createCapacity(limit: number) {
   };
 }
 
+export function createRetainedCapacity(limitBytes: number) {
+  let used = 0;
+  return {
+    limitBytes,
+    bytes: () => used,
+    reserve(bytes: number): (() => void) | undefined {
+      if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > limitBytes - used) return undefined;
+      used += bytes;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        used -= bytes;
+      };
+    },
+  };
+}
+
 export function canBufferFrame(bufferedBytes: number, payloadBytes: number, limit: number): boolean {
   return bufferedBytes <= limit - payloadBytes - FRAME_HEADER_BYTES - CLOSE_FRAME_BYTES;
 }
