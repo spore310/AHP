@@ -329,15 +329,16 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     if (coordination === undefined) throw routeUnavailable();
     try {
       let after: string | undefined;
-      let scanned = 0;
+      let owned = 0;
       for (;;) {
         const page = await coordination.listOwned(after);
         if (lease !== currentLease || !lease?.isOpen()) throw routeUnavailable();
         if (page.length === 0) return;
         for (const session of page) {
-          if (++scanned > 4_096 || (after !== undefined && session.ref.instanceId <= after)) throw routeUnavailable();
+          if (owned >= 4_096 || (after !== undefined && session.ref.instanceId <= after)) throw routeUnavailable();
           const local = capturedGetResource?.(session.ref.id);
           if (local === undefined || !sameResource(local, session.ref)) throw routeUnavailable();
+          owned++;
           after = session.ref.instanceId;
         }
       }
@@ -372,7 +373,7 @@ export const createAHPServer = (options: AHPServerOptions): AHPServerHandle => {
     const initialRoot = params !== undefined && "initialSubscriptions" in params
       && Array.isArray(params.initialSubscriptions) && params.initialSubscriptions.includes("ahp-root://");
     if (topology?.shared && (dispatch.method === "listSessions" || (dispatch.method === "subscribe" && root)
-      || (dispatch.method === "initialize" && initialRoot))) return Promise.resolve(next()).then(checkOwnedCatalogue);
+      || (dispatch.method === "initialize" && initialRoot))) return Promise.resolve(next()).then(async () => { await checkOwnedCatalogue(); });
     return next();
   };
   // Standby, recovery and a dependency outage are alive and unready. Only a stopped host is not alive.

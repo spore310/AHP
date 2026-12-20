@@ -32,6 +32,33 @@ export async function assertHostCoordinationConformance(fresh: () => Promise<() 
     for (const host of hosts.splice(0).reverse()) await host.release().catch(() => undefined);
   };
 
+  // Catalogue versions observe committed creations, transfers, retirements and adoptions.
+  {
+    const open = await fresh();
+    const a = await acquire(open(), "host-a", claim(namespaceId, "a-1"));
+    const b = await acquire(open(), "host-b", claim(namespaceId, "b-1"));
+    const ca = a.coordination;
+    const cb = b.coordination;
+    assert.ok(ca && cb);
+    const version = async () => BigInt(await ca.catalogueVersion());
+    const initial = await version();
+    await ca.members();
+    assert.equal(await version(), initial);
+    const [first, second] = await Promise.all([createWorkSessionFixture(a), createWorkSessionFixture(b)]);
+    assert.equal(await version(), initial + 2n);
+    await ca.transfer(first.ref, "host-b");
+    assert.equal(await version(), initial + 3n);
+    await b.sessions.beginRetirement(first.ref, () => true);
+    await b.sessions.finishRetirement(first.ref);
+    assert.ok(await version() > initial + 3n);
+    const beforeAdoption = await version();
+    await b.release();
+    assert.equal((await ca.adopt("host-b")).length, 1);
+    assert.equal((await ca.locate({ sessionUri: second.ref.id }))?.hostId, "host-a");
+    assert.ok(await version() > beforeAdoption);
+    await release();
+  }
+
   // H2-01 H1-03 H1-10: membership, namespace binding and store mode.
   {
     const open = await fresh();

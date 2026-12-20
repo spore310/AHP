@@ -8,6 +8,57 @@ import { createGates, gatedLinks, instrumentStorage } from "./instrument";
 const title = (uri: string, value: string, clientSeq = 1) => ({ channel: uri, clientSeq, action: { type: "session/titleChanged", title: value } });
 
 describe("session ownership in a shared namespace", () => {
+  it.each(["away", "arrives"] as const)("returns a complete list or an error when ownership %s during listing", async (direction) => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const gates = createGates();
+    const original = routingModule.createHostRouter;
+    const spy = vi.spyOn(routingModule, "createHostRouter").mockImplementation((options) => {
+      const router = original(options);
+      return { ...router, wrapHandlers: (handlers) => router.wrapHandlers({ ...handlers, listSessions: async (params, context, invocation) => {
+        await gates.pass("local-list");
+        return handlers.listSessions?.(params, context, invocation);
+      } }) };
+    });
+    try {
+      const endpoint = cluster.endpoints.get("review-a");
+      if (!endpoint) throw new Error("Missing endpoint");
+      await cluster.start("review-a", { routing: { host: "127.0.0.1", port: Number(new URL(endpoint).port), endpoint, connect: gatedLinks(gates) } });
+    } finally {
+      spy.mockRestore();
+    }
+    await cluster.start("review-b");
+    onCleanup(() => {
+      gates.releaseAll();
+      return Promise.resolve();
+    });
+    const a = cluster.node("review-a");
+    const b = cluster.node("review-b");
+    const peerA = await cluster.peer("review-a", "senior");
+    const peerB = await cluster.peer("review-b", "senior");
+    const channel = sessionUri(`list-move-${direction}`);
+    await (direction === "away" ? peerA : peerB).call("createSession", { channel });
+    const local = gates.hold("local-list");
+    const remote = gates.hold("reply:listSessions");
+    const reply = peerA.request("listSessions", { channel: "ahp-root://" });
+    try {
+      await local.reached;
+      await remote.reached;
+      remote.release();
+      await (direction === "away" ? a : b).host.transferSession(channel, direction === "away" ? "review-b" : "review-a");
+      await eventually(() => (direction === "away" ? b : a).host.sessions.getSessionSnapshot(channel), "transferred session restored");
+    } finally {
+      remote.release();
+      local.release();
+    }
+    const result = await reply;
+    if (result.error === undefined) {
+      const listed = result.result as { items: { resource: string }[] };
+      expect(listed.items.map((item) => item.resource)).toEqual([channel]);
+    } else {
+      expect(result.error.code).toEqual(expect.any(Number));
+      expect(result.error.message).toEqual(expect.any(String));
+    }
+  }, 15_000);
   it("closes idle public and internal connections when the serving credential expires", async () => {
     const cluster = await createCluster(["review-a", "review-b"], {}, false);
     const startTime = Date.now();

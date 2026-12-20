@@ -9,6 +9,11 @@ import type { ResourceRow } from "../types";
 export function reject(): never {
   throw new RepositoryError("conflict", "The durable instance or revision is unavailable.");
 }
+// Call after all session, owner, resource and event writes: this row lock is last.
+export async function advanceCatalogue(client: QueryableClient): Promise<void> {
+  const updated = await client.query("UPDATE host_catalogue_version SET version=version+1 WHERE singleton=TRUE");
+  if (updated.rowCount !== 1) reject();
+}
 export function admit(check: Admission): void {
   const decision: unknown = check();
   if (decision instanceof Promise) void decision.catch(() => undefined);

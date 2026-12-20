@@ -4,7 +4,7 @@ import { RepositoryError } from "@persistence/types";
 import type { QueryableClient } from "../../types";
 import { LEASE_KEY } from "../ownership/helpers";
 import type { PostgresOwnership } from "../ownership";
-import { reject, sessionColumns, sessionRow } from "../resources/rows/helpers";
+import { advanceCatalogue, reject, sessionColumns, sessionRow } from "../resources/rows/helpers";
 import type { DurableTransaction } from "../resources/types";
 
 const NOTIFY = "SELECT pg_notify('ahp_host_events', 'host_events'::regclass::oid::text)";
@@ -71,6 +71,7 @@ export function createPostgresCoordination(
       WHERE r.kind=$1 AND r.resource_id=$2 AND r.lifecycle_status<>'retired' AND r.domain_id=$3
         AND ($4::text IS NULL OR r.instance_id=$4) AND s.lifecycle_status<>'retired'`,
     [resource.kind, resource.id, domainId, resource.instanceId ?? null])).rows[0]),
+    catalogueVersion: () => read(async (db) => (await db.query<{ version: string }>("SELECT version::text AS version FROM host_catalogue_version WHERE singleton=TRUE")).rows[0]?.version ?? reject()),
     sessionOwnerHosts: () => read(async (db) => (await db.query<{ hostId: string }>(`SELECT DISTINCT owner_host_id AS "hostId"
       FROM sessions WHERE lifecycle_status<>'retired' ORDER BY 1 LIMIT 1025`)).rows.map((row) => row.hostId)),
     listOwned: (after) => read(async (db) => (await db.query<StoredSession>(`${sessionColumns} WHERE s.lifecycle_status<>'retired' AND s.owner_host_id=$2
@@ -93,6 +94,7 @@ export function createPostgresCoordination(
         if (moved.rowCount !== 1) reject();
         await ownershipEvent(client, "transferred", me, moved.rows);
         await client.query(NOTIFY);
+        await advanceCatalogue(client);
       });
     },
     orphanedOwners: () => read(async (db) => (await db.query<{ hostId: string }>(`SELECT DISTINCT s.owner_host_id AS "hostId" FROM sessions s
@@ -127,6 +129,7 @@ export function createPostgresCoordination(
         if (moved.rowCount) {
           await ownershipEvent(client, "adopted", me, moved.rows);
           await client.query(NOTIFY);
+          await advanceCatalogue(client);
         }
         return moved.rows;
       }, false, false);

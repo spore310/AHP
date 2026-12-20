@@ -83,8 +83,11 @@ per logical host, per-session ownership and a durable event table.
   declares.
 - Locks are taken in one order: the caller's host row, the namespace row,
   the session row, the registration row, work rows. A revocation takes the
-  host row and then the namespace row exclusively. Competing transfer,
-  retirement and revocation therefore queue and do not deadlock.
+  host row and then the namespace row exclusively. Catalogue-changing
+  transactions update the `host_catalogue_version` singleton last, after their
+  session, resource and event writes; no other transaction takes that row and
+  then acquires session or owner locks. Competing transfer, retirement and
+  revocation therefore queue without reversing that order.
 - Adoption never waits on another host's row. It tests the previous owner's
   lease without waiting and locks that owner's row with `NOWAIT`. If anything
   still holds the row the adoption is refused and tried again later, so a
@@ -107,6 +110,12 @@ per logical host, per-session ownership and a durable event table.
   More than 512 pending rows, or retention past the reader's position,
   delivers a reset. Each host removes events older than `eventRetentionMs`
   (15 minutes by default) and records how far it pruned.
+
+Migration `0006_catalogue_version` adds one counter row per schema. Each
+committed session creation, retirement, transfer or nonempty adoption advances
+it in the same transaction. This serializes catalogue changes on one row per
+namespace. Stop older hosts before applying 0006 and do not restart binaries
+that do not advance the counter; 0006 does not fence those binaries itself.
 
 A pre-0005 binary cannot acquire a migrated store: `host_state_guard` refuses
 its acquisition statement. Apply the migration only after stopping every

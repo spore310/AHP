@@ -49,6 +49,7 @@ interface Route {
   readonly negotiated: Map<string, unknown>;
   rootSubscribed: boolean;
   rootGeneration: number;
+  rootCatalogueVersion?: string;
   /** Highest native sequence value already sent on this connection. */
   lastSeq: number;
   closed: boolean;
@@ -105,6 +106,20 @@ export const createHostRouter = (options: HostRouterOptions & {
       const owners = await coordination.sessionOwnerHosts();
       const contributors = new Set([coordination.hostId, ...remotes.map((member) => member.hostId)]);
       if (owners.length >= 1_025 || owners.some((hostId) => !contributors.has(hostId))) throw routeUnavailable();
+    } catch {
+      throw routeUnavailable();
+    }
+  };
+  const catalogueVersion = async (coordination: NonNullable<ReturnType<HostRouterOptions["coordination"]>>): Promise<string> => {
+    try {
+      return String(await coordination.catalogueVersion());
+    } catch {
+      throw routeUnavailable();
+    }
+  };
+  const checkIngressCatalogue = async (): Promise<void> => {
+    try {
+      await options.checkLocalCatalogue();
     } catch {
       throw routeUnavailable();
     }
@@ -282,7 +297,7 @@ export const createHostRouter = (options: HostRouterOptions & {
     const release = (): boolean => route.context.isOpen?.() !== false && route.context.isSecurityCurrent?.() !== false && deliver(admission);
     // A named notification from another owner that waited in the gate needs that owner's decision on it first.
     const identity = source === LOCAL ? undefined : deliveryIdentity(message);
-    const releaseRemote = async (): Promise<boolean> => {
+    const releaseRemote = async (beforeRelease?: () => Promise<boolean>): Promise<boolean> => {
       const link = route.open.get(source);
       if (link === undefined || identity === undefined) return false;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -299,29 +314,59 @@ export const createHostRouter = (options: HostRouterOptions & {
           request,
           new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
         ]);
-        return isRecord(reply) && Object.keys(reply).length === 2 && reply.version === 1 && reply.admitted === true && release();
+        return isRecord(reply) && Object.keys(reply).length === 2 && reply.version === 1 && reply.admitted === true
+          && (beforeRelease === undefined || await beforeRelease()) && release();
       } catch { return false; } finally {
         if (timer !== undefined) clearTimeout(timer);
       }
     };
     let waited = false;
     const releaseCount = async (): Promise<boolean> => {
-      if (options.coordination() !== undefined) {
+      const coordination = options.coordination();
+      let acceptedVersion: string | undefined;
+      if (coordination !== undefined) {
         try {
-          const eligible = await activeMembers(true);
-          await Promise.all([checkOwners(eligible), options.checkLocalCatalogue(), ...eligible.map(async (member) => {
-            const page = await call(route, member.hostId, "listSessions", { channel: ROOT });
-            if (!isRecord(page) || !Array.isArray(page.items) || page.nextCursor !== undefined) throw routeUnavailable();
-          })]);
-          const hosts = new Set(eligible.map((member) => member.hostId));
-          const subscribed = [...route.counts.keys()].filter((hostId) => hostId !== LOCAL);
-          if (subscribed.length !== hosts.size || subscribed.some((hostId) => !hosts.has(hostId))) throw routeUnavailable();
+          let changed = false;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const basis = await catalogueVersion(coordination);
+            const eligible = await activeMembers(true);
+            const [, , ...pages] = await Promise.all([checkOwners(eligible), options.checkLocalCatalogue(), ...eligible.map(async (member) => {
+              const page = await call(route, member.hostId, "listSessions", { channel: ROOT });
+              if (!isRecord(page) || !Array.isArray(page.items) || page.nextCursor !== undefined) throw routeUnavailable();
+              return page.items.length;
+            })]);
+            const hosts = new Set(eligible.map((member) => member.hostId));
+            const subscribed = [...route.counts.keys()].filter((hostId) => hostId !== LOCAL);
+            if (subscribed.length !== hosts.size || subscribed.some((hostId) => !hosts.has(hostId)) || options.coordination() !== coordination) throw routeUnavailable();
+            if (basis === await catalogueVersion(coordination)) {
+              // A local count event can account for a local catalogue change only when
+              // every remote count still matches its fresh authorized page. Otherwise
+              // old subscription counts cannot safely be repaired by this event.
+              if (changed || (route.rootCatalogueVersion !== basis && (source !== LOCAL || route.counts.get(LOCAL) === count
+                || eligible.some((member, index) => route.counts.get(member.hostId) !== pages[index])))) throw routeUnavailable();
+              acceptedVersion = basis;
+              break;
+            }
+            changed = true;
+            if (attempt === 2) throw routeUnavailable();
+          }
         } catch {
           fail(route);
           return false;
         }
       }
-      return waited && identity !== undefined ? releaseRemote() : release();
+      const delivered = waited && identity !== undefined
+        ? await releaseRemote(async () => {
+            if (coordination === undefined) return true;
+            try {
+              if (options.coordination() === coordination && acceptedVersion === await catalogueVersion(coordination)) return true;
+            } catch { /* An unavailable version cannot authorize a count. */ }
+            fail(route);
+            return false;
+          })
+        : release();
+      if (delivered && coordination !== undefined) route.rootCatalogueVersion = acceptedVersion;
+      return delivered;
     };
     const releaseHeld = (): boolean | Promise<boolean> => count === undefined
       ? waited && identity !== undefined ? releaseRemote() : release()
@@ -520,13 +565,30 @@ export const createHostRouter = (options: HostRouterOptions & {
       throw routeUnavailable();
     }
   };
+  const rollbackRoot = async (route: Route, unsubscribeLocal: () => unknown): Promise<void> => {
+    const owners = [...route.counts.keys()].filter((hostId) => hostId !== LOCAL);
+    route.rootSubscribed = false;
+    route.rootGeneration++;
+    route.counts.clear();
+    route.rootCatalogueVersion = undefined;
+    try {
+      await Promise.all([Promise.resolve().then(unsubscribeLocal), unsubscribeOwners(route, owners, false)]);
+    } catch {
+      fail(route);
+      throw routeUnavailable();
+    }
+  };
   const withRootCount = (route: Route, snapshot: unknown, remote: number): unknown => {
     if (!isRecord(snapshot) || snapshot.resource !== ROOT || !isRecord(snapshot.state)) return snapshot;
     const own = typeof snapshot.state.activeSessions === "number" ? snapshot.state.activeSessions : 0;
     route.counts.set(LOCAL, own);
     return typeof snapshot.state.activeSessions === "number" || remote > 0 ? { ...snapshot, state: { ...snapshot.state, activeSessions: own + remote } } : snapshot;
   };
-  const initialize = async (route: Route, handler: JsonRpcHandler, params: JsonRpcParams, context: WebSocketConnectionContext, invocation: JsonRpcInvocation, unsubscribeLocal: () => unknown, markAttempt: () => void): Promise<unknown> => {
+  const initialize = async (route: Route, handler: JsonRpcHandler, params: JsonRpcParams, context: WebSocketConnectionContext, invocation: JsonRpcInvocation, unsubscribeLocal: () => unknown, subscribeLocal: () => unknown, markAttempt: () => void): Promise<unknown> => {
+    const coordination = options.coordination();
+    const hasRoot = isRecord(params) && Array.isArray(params.initialSubscriptions) && params.initialSubscriptions.includes(ROOT);
+    const basis = hasRoot && coordination !== undefined ? await catalogueVersion(coordination) : undefined;
+    if (hasRoot && coordination !== undefined) await checkIngressCatalogue();
     if (!isRecord(params) || !Array.isArray(params.initialSubscriptions) || typeof params.clientId !== "string" || !Array.isArray(params.protocolVersions)) {
       const result = await handler(params, context, invocation);
       if (isRecord(params) && typeof params.clientId === "string" && Array.isArray(params.protocolVersions)) {
@@ -556,19 +618,37 @@ export const createHostRouter = (options: HostRouterOptions & {
       snapshots.push(reply.snapshot);
     }
     if (local.includes(ROOT)) {
-      markAttempt();
-      route.rootSubscribed = true;
-      const others = await subscribeRoot(route, invocation, unsubscribeLocal, false, markAttempt);
-      return { ...result, snapshots: snapshots.map((snapshot) => withRootCount(route, snapshot, others)) };
+      let currentBasis = basis;
+      let rootSnapshot = snapshots.find((snapshot) => isRecord(snapshot) && snapshot.resource === ROOT);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        markAttempt();
+        route.rootSubscribed = true;
+        const others = await subscribeRoot(route, invocation, unsubscribeLocal, false, markAttempt);
+        if (coordination === undefined || (options.coordination() === coordination && currentBasis === await catalogueVersion(coordination))) {
+          route.rootCatalogueVersion = currentBasis;
+          return { ...result, snapshots: snapshots.map((snapshot) => withRootCount(route, isRecord(snapshot) && snapshot.resource === ROOT ? rootSnapshot : snapshot, others)) };
+        }
+        await rollbackRoot(route, unsubscribeLocal);
+        if (attempt === 2 || options.coordination() !== coordination) throw routeUnavailable();
+        currentBasis = await catalogueVersion(coordination);
+        await checkIngressCatalogue();
+        const fresh = await subscribeLocal();
+        if (!isRecord(fresh) || !isRecord(fresh.snapshot) || fresh.snapshot.resource !== ROOT) throw routeUnavailable();
+        rootSnapshot = fresh.snapshot;
+      }
+      throw routeUnavailable();
     }
     return { ...result, snapshots };
   };
-  const list = async (route: Route, handler: JsonRpcHandler, params: JsonRpcParams, context: WebSocketConnectionContext, invocation: JsonRpcInvocation): Promise<unknown> => {
+  const list = async (route: Route, handler: JsonRpcHandler, params: JsonRpcParams, context: WebSocketConnectionContext, invocation: JsonRpcInvocation, attempt = 0): Promise<unknown> => {
     if (!isRecord(params)) return handler(params, context, invocation);
     purgeListCursors(route, Date.now());
     const id = typeof params.cursor === "string" ? params.cursor : undefined;
     const prior = id === undefined ? undefined : route.listCursors.get(id);
     if (prior !== undefined) route.listCursors.delete(id as string);
+    const coordination = options.coordination();
+    const basis = coordination === undefined ? undefined : await catalogueVersion(coordination);
+    if (coordination !== undefined) await checkIngressCatalogue();
     let remotes: readonly HostMember[];
     try {
       const cached = await activeMembers();
@@ -577,15 +657,26 @@ export const createHostRouter = (options: HostRouterOptions & {
       if (params.cursor !== undefined) throw new ResourceViewListError("cursor");
       throw error;
     }
-    const coordination = options.coordination();
+    const changed = async (): Promise<boolean> => coordination !== undefined && basis !== await catalogueVersion(coordination);
+    const retry = (): Promise<unknown> => {
+      if (attempt >= 2) throw routeUnavailable();
+      if (id !== undefined && prior !== undefined) route.listCursors.set(id, prior);
+      return list(route, handler, params, context, invocation, attempt + 1);
+    };
     if (remotes.length === 0 && prior === undefined) {
       const result = await handler(params, context, invocation);
+      let ownershipChanged: boolean;
       try {
         await checkOwners(remotes);
         if (route.closed || closed || options.coordination() !== coordination) throw routeUnavailable();
+        ownershipChanged = await changed();
       } catch (error) {
         if (isRecord(result) && typeof result.nextCursor === "string") options.discardLocalCursor(context.connectionId, result.nextCursor);
         throw error;
+      }
+      if (ownershipChanged) {
+        if (isRecord(result) && typeof result.nextCursor === "string") options.discardLocalCursor(context.connectionId, result.nextCursor);
+        return retry();
       }
       return result;
     }
@@ -616,7 +707,10 @@ export const createHostRouter = (options: HostRouterOptions & {
     await checkOwners(remotes);
     if (isRouteClosed(route) || closed || options.coordination() !== coordination) throw routeUnavailable();
     const digests = groups.map((rows) => bindDigest(JSON.stringify(rows)));
-    if (prior !== undefined && (digests.length !== prior.digests.length || digests.some((digest, index) => digest !== prior.digests[index]))) throw new ResourceViewListError("cursor");
+    if (prior !== undefined && (digests.length !== prior.digests.length || digests.some((digest, index) => digest !== prior.digests[index]))) {
+      if (await changed()) return retry();
+      throw new ResourceViewListError("cursor");
+    }
     const owners = [coordination?.hostId, ...remotes.map((member) => member.hostId)];
     const occurrences = new Map<string, Set<number>>();
     for (const [index, rows] of groups.entries()) {
@@ -651,6 +745,7 @@ export const createHostRouter = (options: HostRouterOptions & {
       if (a !== b) return a < b ? 1 : -1;
       return String(left.resource) < String(right.resource) ? -1 : String(left.resource) > String(right.resource) ? 1 : 0;
     });
+    if (await changed()) return retry();
     if (prior !== undefined && bindDigest(JSON.stringify(merged)) !== bindDigest(JSON.stringify(prior.items))) throw new ResourceViewListError("cursor");
     if (merged.length > LIST_BUDGET) throw new ResourceViewListError(prior === undefined ? "budget" : "cursor");
     const offset = prior?.offset ?? 0;
@@ -737,7 +832,12 @@ export const createHostRouter = (options: HostRouterOptions & {
             const run = (): Promise<unknown> => {
               let attempted = false;
               if (batch) route.initializing = invocation;
-              return initialize(route, handler, params, context, invocation, unsubscribeLocal, () => {
+              const subscribeLocal = (): unknown => {
+                const subscribe = handlers.subscribe;
+                if (subscribe === undefined) throw routeUnavailable();
+                return subscribe({ channel: ROOT }, context, invocation);
+              };
+              return initialize(route, handler, params, context, invocation, unsubscribeLocal, subscribeLocal, () => {
                 attempted = true;
               }).then((result) => {
                 if (route.initializing === invocation) route.initializing = undefined;
@@ -759,16 +859,35 @@ export const createHostRouter = (options: HostRouterOptions & {
           const channel = isRecord(params) ? params.channel : undefined;
           if (channel === ROOT && method === "subscribe") {
             return rootOperation(route, async () => {
-              const result = await handler(params, context, invocation);
-              route.rootSubscribed = true;
-              const others = await subscribeRoot(route, invocation, unsubscribeLocal);
-              return isRecord(result) ? { ...result, snapshot: withRootCount(route, result.snapshot, others) } : result;
+              for (let attempt = 0; attempt < 3; attempt++) {
+                const coordination = options.coordination();
+                const basis = coordination === undefined ? undefined : await catalogueVersion(coordination);
+                if (coordination !== undefined) await checkIngressCatalogue();
+                const result = await handler(params, context, invocation);
+                route.rootSubscribed = true;
+                const others = await subscribeRoot(route, invocation, unsubscribeLocal);
+                let stable: boolean;
+                try {
+                  stable = coordination === undefined || (options.coordination() === coordination && basis === await catalogueVersion(coordination));
+                } catch {
+                  await rollbackRoot(route, unsubscribeLocal);
+                  throw routeUnavailable();
+                }
+                if (stable) {
+                  route.rootCatalogueVersion = basis;
+                  return isRecord(result) ? { ...result, snapshot: withRootCount(route, result.snapshot, others) } : result;
+                }
+                await rollbackRoot(route, unsubscribeLocal);
+                if (options.coordination() !== coordination) throw routeUnavailable();
+              }
+              throw routeUnavailable();
             });
           }
           if (channel === ROOT && method === "unsubscribe") {
             return rootOperation(route, async () => {
               route.rootSubscribed = false;
               route.rootGeneration++;
+              route.rootCatalogueVersion = undefined;
               const owners = [...route.counts.keys()].filter((hostId) => hostId !== LOCAL);
               route.counts.clear();
               try {

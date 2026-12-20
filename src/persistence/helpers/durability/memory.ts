@@ -33,6 +33,7 @@ export function createMemoryDurableStorage(work = new Map<string, StoredWork>(),
   const authorityObservers = new Set<() => void>();
   let generations = 0;
   let sharedSeq = 0;
+  let catalogueVersion = 0n;
   // One page index for the store, like one table: every host pages the same work, whoever inserted it.
   let index = memoryWorkPages(work);
   const pages: ReturnType<typeof memoryWorkPages> = {
@@ -246,6 +247,7 @@ export function createMemoryDurableStorage(work = new Map<string, StoredWork>(),
         resources.set(key(ref), { ...row, modifiedAt: new Date().toISOString(), lifecycle: "retired", resourceRevision: advance(row.resourceRevision) });
         sessions.set(key(session), { ...s, graphRevision: advance(s.graphRevision),
           ...(ref.kind === "session" ? { modifiedAt: new Date().toISOString(), lifecycle: "retired" as const } : {}) });
+        if (ref.kind === "session") catalogueVersion++;
       };
       function unique(record: ResourceRecord): void {
         captureRef(record.ref);
@@ -306,6 +308,10 @@ export function createMemoryDurableStorage(work = new Map<string, StoredWork>(),
             && (resource.instanceId === undefined || row.ref.instanceId === resource.instanceId));
           return found && locate(key(found.session));
         }),
+        catalogueVersion: () => atomic(() => {
+          reading();
+          return catalogueVersion;
+        }),
         sessionOwnerHosts: () => atomic(() => {
           reading();
           return [...new Set([...allSessions.entries()].filter(([, session]) => session.lifecycle !== "retired")
@@ -325,6 +331,7 @@ export function createMemoryDurableStorage(work = new Map<string, StoredWork>(),
             && Array.isArray(row.capabilities.providers) && current !== undefined && row.capabilities.providers.includes(current.providerId));
           if (!current || toHostId === id || !target || ["retired", "retiring"].includes(current.lifecycle)) unavailable();
           move(key(session), toHostId, "transferred");
+          catalogueVersion++;
         }),
         orphanedOwners: () => atomic(() => [...new Set([...allSessions.entries()].filter(([, session]) => session.lifecycle !== "retired")
           .map(([k]) => owners.get(k)?.hostId).filter((host): host is string => host !== undefined && host !== id
@@ -339,9 +346,11 @@ export function createMemoryDurableStorage(work = new Map<string, StoredWork>(),
           if (previous.holder !== undefined || [...members.values()].some((row) => row.hostId === fromHostId)) unavailable();
           previous.epoch++;
           const providers = member.capabilities.providers;
-          return [...allSessions.entries()].filter(([k, session]) => owners.get(k)?.hostId === fromHostId && session.lifecycle !== "retired"
+          const moved = [...allSessions.entries()].filter(([k, session]) => owners.get(k)?.hostId === fromHostId && session.lifecycle !== "retired"
             && Array.isArray(providers) && providers.includes(session.providerId))
             .sort(([, a], [, b]) => a.ref.instanceId.localeCompare(b.ref.instanceId)).slice(0, limit).map(([k]) => move(k, id, "adopted"));
+          if (moved.length) catalogueVersion++;
+          return moved;
         }),
         authorityRevision: () => observed,
         revokeAuthority: () => atomic(() => {
@@ -397,6 +406,7 @@ export function createMemoryDurableStorage(work = new Map<string, StoredWork>(),
             }
             sessions.set(key(session.ref), session);
             resources.set(key(resource.ref), resource);
+            catalogueVersion++;
           });
         },
         get(ref) {

@@ -22,7 +22,7 @@ import { assertHorizontalScaling, assertReplicatedScaling, assertScaleSequence }
 import { assertCredentialRotation, assertDroppedMembershipHints } from "./rotation";
 import { assertTakeoverFencing } from "./takeover";
 
-const migrations = ["0001_session_tool_baseline", "0002_agent_work", "0003_durable_session_resources", "0004_work_policy_scheduling", "0005_host_coordination"];
+const migrations = ["0001_session_tool_baseline", "0002_agent_work", "0003_durable_session_resources", "0004_work_policy_scheduling", "0005_host_coordination", "0006_catalogue_version"];
 const namespaceId = "ahp-namespace:conformance/sql";
 const claim = (instanceId: string, overrides: Partial<HostClaim> = {}): HostClaim => ({
   namespaceId, instanceId, shared: true, policy: { revision: 1, digest: "digest-1" }, capabilities: { providers: ["test"] }, leaseMs: 1_500, ...overrides });

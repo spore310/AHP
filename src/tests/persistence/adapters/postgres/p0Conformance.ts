@@ -28,7 +28,7 @@ import { assertRegistrationQuotaConformance } from "../../conformance/helpers";
 import { createPersistence } from "@persistence";
 import { createPostgresPersistenceProvider } from "@persistence/helpers/adapters/postgres";
 
-const migrations = ["0001_session_tool_baseline", "0002_agent_work", "0003_durable_session_resources", "0004_work_policy_scheduling", "0005_host_coordination"];
+const migrations = ["0001_session_tool_baseline", "0002_agent_work", "0003_durable_session_resources", "0004_work_policy_scheduling", "0005_host_coordination", "0006_catalogue_version"];
 const migration = (name: string): Promise<string> => readFile(
   new URL(`../../../../../database/migrations/${name}.sql`, import.meta.url), "utf8",
 );
@@ -314,6 +314,7 @@ export const runP0PostgresConformance = async (input: string): Promise<void> => 
         client4.release();
       }
       await hostCoordinationUpgrade(first, second, await migration("0005_host_coordination"));
+      await first.query(await migration("0006_catalogue_version"));
       await testP1Schema(first);
       await ownership(url.href, first, second);
       const providerUrl = new URL(url);
@@ -369,5 +370,5 @@ if (process.argv[1]?.endsWith("p0Conformance.ts")) {
   assert.ok(url, "Set AHP_TEST_DATABASE_URL to a migrated, disposable loopback PostgreSQL 17 database.");
   await runP0PostgresConformance(url);
   await testHostCoordination(url);
-  process.stdout.write("PostgreSQL 17 session, resource, work and host coordination conformance passed with migrations 0001–0005.\n");
+  process.stdout.write("PostgreSQL 17 session, resource, work and host coordination conformance passed with migrations 0001–0006.\n");
 }

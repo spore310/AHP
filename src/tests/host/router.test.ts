@@ -43,6 +43,8 @@ interface FixtureOptions {
   readonly extraOwners?: boolean;
   readonly retainedCapacity?: ReturnType<typeof createRetainedCapacity>;
   readonly reportCapacity?: NonNullable<import("@host/helpers/routing/types").HostRouterOptions["reportCapacity"]>;
+  readonly checkLocalCatalogue?: () => Promise<void>;
+  readonly catalogueVersion?: () => Promise<bigint | string>;
 }
 
 const routers: HostRouter[] = [];
@@ -112,15 +114,17 @@ const createFixture = async (options: FixtureOptions = {}) => {
   const pausedLookups: Promise<SessionLocation | undefined>[] = [];
   const rows = [...(options.members ?? ((defaults) => defaults))([member("host-a"), member("host-b"), member("host-c"), ...(options.extraOwners ? [member("host-d"), member("host-e")] : [])])];
   let memberReads = 0;
+  let version = 0n;
   let failMembers = false;
   let heldMembers: Promise<void> | undefined;
-  const coordination: Pick<HostCoordination, "hostId" | "instanceId" | "generation" | "members" | "locate" | "locateResource" | "sessionOwnerHosts"> = {
+  const coordination: Pick<HostCoordination, "hostId" | "instanceId" | "generation" | "members" | "locate" | "locateResource" | "sessionOwnerHosts" | "catalogueVersion"> = {
     hostId: "host-a", instanceId: "host-a-instance", generation: "7",
     members: () => {
       memberReads++;
       if (failMembers) return Promise.reject(new Error("membership unavailable"));
       return heldMembers === undefined ? Promise.resolve([...rows]) : heldMembers.then(() => [...rows]);
     },
+    catalogueVersion: () => options.catalogueVersion?.() ?? Promise.resolve(version),
     sessionOwnerHosts: () => Promise.resolve([...new Set(store.values())]),
     locateResource: (domainId, resource) => {
       resourceLookups.push(resource.id);
@@ -194,7 +198,7 @@ const createFixture = async (options: FixtureOptions = {}) => {
   const router = createHostRouter({
     admission: admissions.a, retainedCapacity: options.retainedCapacity, reportCapacity: options.reportCapacity,
     coordination: () => options.noCoordination ? undefined : coordination as HostCoordination,
-    checkLocalCatalogue: () => Promise.resolve(),
+    checkLocalCatalogue: options.checkLocalCatalogue ?? (() => Promise.resolve(undefined)),
     discardLocalCursor: (_connectionId: string, cursor: string) => { discarded.push(cursor); },
     isLocal: (uri) => local.has(uri),
     settleLocal: (connectionId) => {
@@ -307,6 +311,7 @@ const createFixture = async (options: FixtureOptions = {}) => {
         close: () => { for (const callback of callbacks.splice(0)) callback(); },
       };
     },
+    bumpCatalogue: () => { version++; },
     memberReads: () => memberReads,
     failMembers: (fail: boolean) => { failMembers = fail; },
     holdMembers: (hold: Promise<void>) => { heldMembers = hold; },
@@ -794,6 +799,149 @@ describe("host router", () => {
     expect(await fixture.request("listSessions", { channel: "ahp-root://" })).toEqual({ items: [{ resource: uri, modifiedAt: "1" }] });
   });
 
+  it("bounds list retries when local ownership changes on every attempt", async () => {
+    let checks = 0;
+    const fixture = await createFixture({ catalogueVersion: () => Promise.resolve(String(checks++)) });
+    const error = rejection(await settled(fixture.request("listSessions", { channel: "ahp-root://" })));
+    expect([error.code, error.message]).toEqual([-32603, "Routed request unavailable"]);
+    expect(checks).toBe(6);
+    expect(fixture.sends("host-b", "listSessions")).toBe(3);
+    expect(fixture.sends("host-c", "listSessions")).toBe(3);
+  });
+
+  it.each(["other-host transfer", "ABA transfer", "creation", "retirement"])("retries a list across %s", async (change) => {
+    const fixture = await createFixture();
+    const uri = sessionUri("catalogue-race");
+    const row = { resource: uri, modifiedAt: "1" };
+    let owner = change === "creation" ? "none" : "host-b";
+    if (owner !== "none") fixture.store.set(uri, owner);
+    let changed = false;
+    fixture.script("host-b", "listSessions", () => {
+      const items = owner === "host-b" ? [row] : [];
+      if (!changed) {
+        changed = true;
+        if (change === "other-host transfer") owner = "host-c";
+        if (change === "creation") owner = "host-c";
+        if (change === "retirement") owner = "none";
+        if (change === "ABA transfer") {
+          fixture.store.set(uri, "host-c");
+          fixture.bumpCatalogue();
+        }
+        if (owner === "none") fixture.store.delete(uri);
+        else fixture.store.set(uri, owner);
+        fixture.bumpCatalogue();
+      }
+      return Promise.resolve({ items });
+    });
+    fixture.script("host-c", "listSessions", () => Promise.resolve({ items: owner === "host-c" ? [row] : [] }));
+    expect(await fixture.request("listSessions", { channel: "ahp-root://" })).toEqual({ items: owner === "none" ? [] : [row] });
+    expect(fixture.sends("host-b", "listSessions")).toBe(2);
+  });
+
+  it("checks ingress catalogue completeness inside a list attempt", async () => {
+    const fixture = await createFixture({ checkLocalCatalogue: () => Promise.reject(new Error("missing owned session")) });
+    const error = rejection(await settled(fixture.request("listSessions", { channel: "ahp-root://" })));
+    expect([error.code, error.message]).toEqual([-32603, "Routed request unavailable"]);
+  });
+
+  it("retries a continuation when the version moves during its owner pages", async () => {
+    const fixture = await createFixture();
+    const a = { resource: sessionUri("continuation-a"), modifiedAt: "2" };
+    const b = { resource: sessionUri("continuation-b"), modifiedAt: "1" };
+    let calls = 0;
+    fixture.script("host-b", "listSessions", () => {
+      calls++;
+      if (calls === 2) {
+        fixture.bumpCatalogue();
+        return Promise.resolve({ items: [] });
+      }
+      return Promise.resolve({ items: [a, b] });
+    });
+    const first = await fixture.request("listSessions", { channel: "ahp-root://", limit: 1 }) as { nextCursor: string };
+    expect(await fixture.request("listSessions", { channel: "ahp-root://", limit: 1, cursor: first.nextCursor })).toEqual({ items: [b] });
+    expect(calls).toBe(3);
+  });
+
+  it("never returns an unstable root snapshot during a transfer", async () => {
+    const fixture = await createFixture();
+    const uri = sessionUri("snapshot-transfer");
+    fixture.store.set(uri, "host-b");
+    fixture.script("host-b", "subscribe", () => {
+      fixture.store.set(uri, fixture.store.get(uri) === "host-b" ? "host-c" : "host-b");
+      fixture.bumpCatalogue();
+      return Promise.resolve({ snapshot: { resource: "ahp-root://", state: { activeSessions: 1 } } });
+    });
+    const result = await settled(fixture.request("subscribe", { channel: "ahp-root://" }));
+    const error = rejection(result);
+    expect([error.code, error.message]).toEqual([-32603, "Routed request unavailable"]);
+    expect(fixture.sends("host-b", "subscribe")).toBe(3);
+  });
+
+  it("retries the root snapshot of initialization without repeating initialization", async () => {
+    const fixture = await createFixture();
+    let calls = 0;
+    fixture.scriptLocal("initialize", () => {
+      calls++;
+      return { protocolVersion: "1.0.0", serverSeq: 0, snapshots: [{ resource: "ahp-root://", state: { activeSessions: 0 } }] };
+    });
+    fixture.script("host-b", "subscribe", () => {
+      fixture.bumpCatalogue();
+      return Promise.resolve({ snapshot: { resource: "ahp-root://", state: { activeSessions: 1 } } });
+    });
+    const error = rejection(await settled(fixture.request("initialize", { ...INITIALIZE, initialSubscriptions: ["ahp-root://"] })));
+    expect([error.code, error.message]).toEqual([-32603, "Routed request unavailable"]);
+    expect(calls).toBe(1);
+    expect(fixture.sends("host-b", "subscribe")).toBe(3);
+  });
+
+  it("resets a count when its subscription snapshot predates a catalogue change", async () => {
+    const fixture = await createFixture();
+    await fixture.request("subscribe", { channel: "ahp-root://" });
+    fixture.bumpCatalogue();
+    fixture.context.send({ jsonrpc: "2.0", method: "action", params: { channel: "ahp-root://", serverSeq: 1,
+      action: { type: "root/activeSessionsChanged", activeSessions: 0 } } });
+    await turn();
+    expect(fixture.contextCloses()).toBe(1);
+    expect(fixture.frames).toEqual([]);
+  });
+
+  it("resets instead of releasing a stale count during a transfer", async () => {
+    const fixture = await createFixture();
+    const uri = sessionUri("count-transfer");
+    fixture.store.set(uri, "host-b");
+    await fixture.request("subscribe", { channel: "ahp-root://" });
+    fixture.script("host-b", "listSessions", () => {
+      fixture.store.set(uri, fixture.store.get(uri) === "host-b" ? "host-c" : "host-b");
+      fixture.bumpCatalogue();
+      return Promise.resolve({ items: [] });
+    });
+    fixture.context.send({ jsonrpc: "2.0", method: "action", params: { channel: "ahp-root://", serverSeq: 1,
+      action: { type: "root/activeSessionsChanged", activeSessions: 0 } } });
+    await turn();
+    expect(fixture.contextCloses()).toBe(1);
+    expect(fixture.frames).toEqual([]);
+  });
+
+  it("resets a held remote count if the catalogue moves during delivery admission", async () => {
+    const fixture = await createFixture();
+    const uri = sessionUri("admission-transfer");
+    fixture.store.set(uri, "host-b");
+    await fixture.request("subscribe", { channel: "ahp-root://" });
+    const hold = deferred();
+    fixture.pauseNextSettle(hold.promise);
+    fixture.script("host-b", "x-ahp-host/delivery/admit", () => {
+      fixture.store.set(uri, "host-c");
+      fixture.bumpCatalogue();
+      return Promise.resolve({ version: 1, admitted: true });
+    });
+    fixture.notifyFrom("host-b", { jsonrpc: "2.0", method: "action", params: { channel: "ahp-root://", serverSeq: 1,
+      action: { type: "root/activeSessionsChanged", activeSessions: 0 } } });
+    hold.resolve();
+    await turn();
+    expect(fixture.contextCloses()).toBe(1);
+    expect(fixture.frames).toEqual([]);
+  });
+
   it("discards a locally issued cursor if the owner completeness check fails", async () => {
     const fixture = await createFixture({ members: (rows) => rows.filter((row) => row.hostId === "host-a") });
     fixture.store.set(sessionUri("departed"), "host-b");
@@ -816,6 +964,23 @@ describe("host router", () => {
     const error = rejection(await settled(fixture.request("initialize", { ...INITIALIZE, initialSubscriptions: ["ahp-root://"] })));
     expect([error.code, error.message]).toEqual([-32603, "Routed request unavailable"]);
     expect(fixture.contextCloses()).toBe(1);
+  });
+
+  it("lists each remote once for one root count refresh with three owners and three sessions", async () => {
+    const fixture = await createFixture();
+    const channels = ["a", "b", "c"].map(sessionUri);
+    fixture.store.set(channels[0] ?? "", "host-a");
+    fixture.store.set(channels[1] ?? "", "host-b");
+    fixture.store.set(channels[2] ?? "", "host-c");
+    fixture.script("host-b", "listSessions", () => Promise.resolve({ items: [{ resource: channels[1] }] }));
+    fixture.script("host-c", "listSessions", () => Promise.resolve({ items: [{ resource: channels[2] }] }));
+    await fixture.request("subscribe", { channel: "ahp-root://" });
+    const before = [fixture.sends("host-b", "listSessions"), fixture.sends("host-c", "listSessions")];
+    fixture.context.send({ jsonrpc: "2.0", method: "action", params: { channel: "ahp-root://", serverSeq: 1,
+      action: { type: "root/activeSessionsChanged", activeSessions: 1 } } });
+    await turn();
+    expect([fixture.sends("host-b", "listSessions") - (before[0] ?? 0), fixture.sends("host-c", "listSessions") - (before[1] ?? 0)]).toEqual([1, 1]);
+    expect(fixture.frames).toHaveLength(1);
   });
 
   it("resets an existing root instead of sending a count after an owner disappears", async () => {

@@ -3,7 +3,7 @@ import { sameResource } from "@authorization/helpers/context";
 import { captureRef, resourceOrder } from "@persistence/helpers/durability/helpers";
 import type { Admission, ResourceRecord, RetirementObserver } from "@persistence/helpers/durability/types";
 import type { DurableTransaction } from "../types";
-import { reject, requireRow, resourceRows, sessionRow } from "../rows/helpers";
+import { advanceCatalogue, reject, requireRow, resourceRows, sessionRow } from "../rows/helpers";
 
 export function retirement(tx: DurableTransaction, authorize: (check: Admission) => void) {
   async function begin(sessionRef: ResourceRef<"session">, resourceRef: ResourceRef, check: Admission, onCancelled?: RetirementObserver): Promise<readonly ResourceRecord[]> {
@@ -58,6 +58,7 @@ export function retirement(tx: DurableTransaction, authorize: (check: Admission)
       await client.query(`UPDATE sessions SET graph_revision=graph_revision+1,modified_at=now(),
         lifecycle_status=CASE WHEN $2 THEN 'retired' ELSE lifecycle_status END,
         retired_at=CASE WHEN $2 THEN now() ELSE retired_at END WHERE session_instance_id=$1`, [session.instanceId, whole]);
+      if (whole) await advanceCatalogue(client);
     });
   }
   async function purge(sessionRef: ResourceRef<"session">, retainAfter: string): Promise<boolean> {

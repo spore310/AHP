@@ -9,7 +9,7 @@ import { acquirePostgresOwnership, type PostgresOwnership } from "../ownership";
 import { createPostgresCoordination } from "../coordination";
 import { createPostgresPool, databaseFailure, uncertainCommit } from "../connection";
 import type { PostgresOptions, QueryableClient } from "../../types";
-import { admit, assertSessionRef, captureRecord, insertResource, lockReservation, reject, requireRow, resourceRow, resourceRows, sessionColumns, sessionRow } from "./rows/helpers";
+import { admit, advanceCatalogue, assertSessionRef, captureRecord, insertResource, lockReservation, reject, requireRow, resourceRow, resourceRows, sessionColumns, sessionRow } from "./rows/helpers";
 import { retirement } from "./retirement/helpers";
 import type { DurableTransaction, ResourceRow } from "./types";
 
@@ -173,6 +173,7 @@ export function createOwnedPostgresStorage(
                 JSON.stringify(session.state), session.createdAt, session.modifiedAt, session.lastServerSeq, session.type.key, session.type.version, manifest, hostId]);
               if (added.rowCount !== 1) reject();
               await insertResource(client, row);
+              await advanceCatalogue(client);
             });
           },
           get(ref) {

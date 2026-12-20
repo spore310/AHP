@@ -26,7 +26,8 @@ The canonical durable tables are `host_state`, `sessions`, `session_types`,
   not: each script
   is single-shot, and re-applying fails (on the first duplicate object, e.g.
   `CREATE TABLE`, or on the duplicate version key) rather than silently
-  re-running statements.
+  re-running statements. Migration 0006 is the exception: it can be
+  re-applied without resetting its counter.
 
 `0001_session_tool_baseline.sql` and `0002_agent_work.sql` establish the
 historical session/tool and agent/work tables.
@@ -88,5 +89,14 @@ the `host_server_seq` sequence, a `lease_slot` on `host_state`, and
   `other_schema.host_namespaces` acts on that schema whatever the caller's
   `search_path` is.
 
+`0006_catalogue_version.sql` adds `host_catalogue_version`, one monotone
+counter row per schema. The row survives namespace recreation. Session
+creation, retirement, transfer and adoption update it in their own transaction;
+concurrent catalogue changes serialize on that row. Stop older hosts before
+applying this migration and do not restart binaries that do not update it.
+Like the other tables, access follows the schema owner's grants; the migration
+does not grant privileges to PUBLIC.
+
 The canonical durable tables now also include `host_namespaces`,
-`host_members`, `host_events` and `host_event_retention`.
+`host_members`, `host_events`, `host_event_retention` and
+`host_catalogue_version`.

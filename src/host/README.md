@@ -276,10 +276,20 @@ Each contributing host also checks its durable owned sessions against its local
 runtime catalogue and refuses the list while an owned session is missing. This
 uses pages of 64 durable rows, up to 4,096 rows per host. Root snapshots and
 count updates apply these checks too; each count refresh also requests an authorized
-complete page from each remote owner and resets the connection on failure. The durable
-scan and runtime projection are not atomic with concurrent ownership changes; that
-race remains unresolved. Listings may use membership up
-to two seconds old; a joining owner is picked up within that window, and the existing
+complete page from each remote owner and resets the connection on failure. Routed
+lists and root snapshots read the namespace catalogue version before and after
+aggregation. A change retries up to twice, then returns `Routed request unavailable`.
+Count refreshes also bracket their checks with the version; if their cached counts
+cannot be reconciled safely, or the version changes during the refresh, the watcher
+connection resets and the client must resubscribe for a fresh snapshot. An ordinary
+local count change can continue when the remote authorized page counts still match.
+Each attempt uses at least two small version reads (one additional verification
+read); a changed continuation digest or held remote count may need another read. The previous ingress
+owned-set fingerprint recheck is removed. The ingress still performs one owned-session
+completeness scan inside each attempt, in addition to the pre-dispatch scan; each
+remote owner's runtime completeness check remains. Every catalogue change in a namespace updates
+one counter row, so concurrent catalogue writes contend on that row. Listings may
+use membership up to two seconds old; a joining owner is picked up within that window, and the existing
 reconciliation sweep resets root watchers when membership changes.
 
 `routing.tls` makes the internal listener a TLS listener and
