@@ -395,6 +395,75 @@ export async function assertDistributedRouting(connectionString: string, schema:
         "SELECT w.id::text,s.owner_host_id FROM work_items w JOIN sessions s ON s.session_instance_id=w.session_instance_id WHERE w.request_key=$1", ["routing-same"])).rows,
       [{ id: accepted.workId, owner_host_id: ownerConfig.hostId }]);
     });
+    // P04 pagination checks use both live owners before T18 deliberately stops one.
+    const pageReader = await connect(ingress.url, "observer");
+    const pageParams = { channel: "ahp-root://", limit: 1 };
+    type Page = { items: { resource: string; modifiedAt: string }[]; nextCursor?: string };
+    const walk = async (): Promise<Page["items"]> => {
+      const items: Page["items"] = [];
+      let cursor: string | undefined;
+      do {
+        const page: Page = await pageReader.call("listSessions", { ...pageParams, ...(cursor === undefined ? {} : { cursor }) });
+        items.push(...page.items);
+        cursor = page.nextCursor;
+      } while (cursor !== undefined);
+      return items;
+    };
+    const storedSessions = async () => (await sql.query<{ session_uri: string }>(
+      "SELECT session_uri FROM sessions WHERE owner_host_id=ANY($1::text[]) AND lifecycle_status <> 'retired' ORDER BY modified_at DESC, session_uri COLLATE \"C\" ASC",
+      [[ownerConfig.hostId, ingressConfig.hostId]])).rows.map((row) => row.session_uri);
+    const expired = { code: -32602, message: "Cursor expired" };
+    // T23/T24: the example's fixed registry caps permit only a small two-owner walk.
+    await scenario("T23/T24 bounded walk", async () => {
+      const remoteWriter = await connect(owner.url, "senior");
+      const localWriter = await connect(ingress.url, "senior");
+      for (let index = 0; index < 5; index += 1) {
+        await remoteWriter.call("createSession", { channel: `ahp-session:/routing-page-owner-${String(index)}` });
+        await localWriter.call("createSession", { channel: `ahp-session:/routing-page-ingress-${String(index)}` });
+      }
+      const items = await walk();
+      const resources = items.map((item) => item.resource);
+      assert.deepEqual(resources, await storedSessions());
+      assert.equal(new Set(resources).size, resources.length);
+      assert.ok(resources.length >= 10);
+    });
+    // T25: mutate the remote owner's catalogue after obtaining a continuation.
+    await scenario("T25", async () => {
+      await bothServing();
+      const first = await pageReader.call<Page>("listSessions", pageParams);
+      assert.ok(first.nextCursor);
+      const added = "ahp-session:/routing-page-new";
+      const ownerWriter = await connect(owner.url, "senior");
+      await ownerWriter.call("createSession", { channel: added });
+      const reply = await pageReader.request("listSessions", { ...pageParams, cursor: first.nextCursor });
+      assert.deepEqual(reply.error, expired);
+      assert.equal(reply.result, undefined);
+      const fresh = await walk();
+      assert.ok(fresh.some((item) => item.resource === added));
+      assert.deepEqual(fresh.map((item) => item.resource), await storedSessions());
+    });
+    // T27: continuations cannot be forged, transferred, or used twice.
+    await scenario("T27", async () => {
+      const first = await pageReader.call<Page>("listSessions", pageParams);
+      assert.ok(first.nextCursor);
+      const other = await connect(ingress.url, "observer");
+      for (const [peer, cursor] of [[other, first.nextCursor], [pageReader, "forged-cursor"]] as const) {
+        const reply = await peer.request("listSessions", { ...pageParams, cursor });
+        assert.deepEqual(reply.error, expired);
+        assert.equal(reply.result, undefined);
+      }
+      await pageReader.call<Page>("listSessions", { ...pageParams, cursor: first.nextCursor });
+      const replay = await pageReader.request("listSessions", { ...pageParams, cursor: first.nextCursor });
+      assert.deepEqual(replay.error, expired);
+      assert.equal(replay.result, undefined);
+    });
+    // T29: an omitted limit must return the complete in-budget catalogue.
+    await scenario("T29 omitted limit", async () => {
+      const listed = await pageReader.call<Page>("listSessions", { channel: "ahp-root://" });
+      assert.equal(listed.nextCursor, undefined);
+      assert.deepEqual(listed.items.map((item) => item.resource), await storedSessions());
+      assert.equal(new Set(listed.items.map((item) => item.resource)).size, listed.items.length);
+    });
     // T18: the owner lease lasts 8 seconds; a live unreachable member cannot yield a partial aggregate.
     await scenario("T18", async () => {
       const reader = await connect(ingress.url, "observer");
