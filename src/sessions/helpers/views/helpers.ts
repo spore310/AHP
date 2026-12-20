@@ -145,13 +145,17 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
   };
   const catalogue = async (recipient: ResourceViewRecipient, basis: ResourceViewCatalogue, pending: () => boolean): Promise<ResourceViewProof<readonly SessionSummary[]>> => {
     const fence = captureFence();
+    const superseded = (): boolean => (!basis.current() || !fence()) && live(recipient) && exact(recipient.current()) && exact(recipient.fence());
     const stamps: LocalDecisionStamp[] = [];
     const rows: SessionSummary[] = [];
     for (let start = 0; start < basis.rows.length; start += 128) {
       for (const row of basis.rows.slice(start, start + 128)) {
         if (!pending()) return deny();
         const current = source.record(row.summary.resource);
-        if (current === undefined || !sameResource(current.resource, row.resource)) return deny();
+        if (current === undefined || !sameResource(current.resource, row.resource)) {
+          if (superseded()) throw new SupersededCatalogue();
+          return deny();
+        }
         const stamp = await authorize(recipient, row);
         if (!pending()) return deny();
         if (stamp !== undefined) {
@@ -164,7 +168,7 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
     rows.sort((a, b) => a.modifiedAt === b.modifiedAt ? (a.resource < b.resource ? -1 : a.resource > b.resource ? 1 : 0) : (a.modifiedAt > b.modifiedAt ? -1 : 1));
     const proof = makeProof(recipient, rows, stamps, fence, basis.current.bind(basis), basis.rows.map((row) => row.resource));
     if (!proof.current()) {
-      if ((!basis.current() || !fence()) && live(recipient) && exact(recipient.current()) && exact(recipient.fence())) throw new SupersededCatalogue();
+      if (superseded()) throw new SupersededCatalogue();
       return deny();
     }
     return proof;

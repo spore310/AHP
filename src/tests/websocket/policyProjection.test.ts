@@ -47,10 +47,119 @@ const fixture = (options: { reveal?: boolean; challenge?: boolean; admitted?: bo
   const recipient: ResourceViewRecipient = { actor: context, signal: new AbortController().signal, current: () => true, fence: () => true };
   const views = createResourceViews({ registry, policies, admitted: [options.admitted === false ? { id: "other", revision: 1 } : policy],
     resolve: options.resolve ?? (({ resource }) => ({ route: { origin: resource, targets: [resource] } })) }, source);
-  return { registry, views, recipient, source, records, add };
+  const remove = (id: string): void => {
+    const record = records.get(id);
+    if (record === undefined) throw new Error("Missing fixture record");
+    registry.teardown(record.resource);
+    records.delete(id);
+    revision++;
+  };
+  return { registry, views, recipient, source, records, add, remove };
 };
 
 describe("P10 recipient view projections", () => {
+  it("F15 retries a root snapshot when a captured row is removed before its check", async () => {
+    const entered = Promise.withResolvers<undefined>();
+    const resume = Promise.withResolvers<undefined>();
+    let hold = true;
+    const f = fixture({ resolve: async ({ resource }) => {
+      if (hold) {
+        hold = false;
+        entered.resolve(undefined);
+        await resume.promise;
+      }
+      return { route: { origin: resource, targets: [resource] } };
+    } });
+    f.add("keep", true);
+    const removed = f.add("removed", true);
+    const catalogue = vi.spyOn(f.source, "catalogue");
+    const pending = f.views.snapshot(f.recipient, "ahp-root://");
+    await entered.promise;
+    f.remove(removed.resource.id);
+    resume.resolve(undefined);
+    const proof = await pending;
+    expect(proof.value.state).toEqual({ agents: [], activeSessions: 1 });
+    expect(proof.basis.map((row) => row.id)).toEqual(["ahp-session:/keep"]);
+    expect(proof.current()).toBe(true);
+    expect(catalogue).toHaveBeenCalledTimes(2);
+  });
+
+  it("F15 retries a changed registry fence against the same catalogue", async () => {
+    const entered = Promise.withResolvers<undefined>();
+    const resume = Promise.withResolvers<undefined>();
+    let hold = true;
+    const f = fixture({ resolve: async ({ resource }) => {
+      if (hold) {
+        hold = false;
+        entered.resolve(undefined);
+        await resume.promise;
+      }
+      return { route: { origin: resource, targets: [resource] } };
+    } });
+    f.add("keep", true);
+    const other = f.add("other", true);
+    const catalogue = vi.spyOn(f.source, "catalogue");
+    const pending = f.views.snapshot(f.recipient, "ahp-root://");
+    await entered.promise;
+    expect(f.registry.removeBinding({ bindingId: "other", scope: other.resource, revision: 1 })).toBe(true);
+    resume.resolve(undefined);
+    const proof = await pending;
+    expect(proof.value.state).toEqual({ agents: [], activeSessions: 1 });
+    expect(proof.current()).toBe(true);
+    expect(catalogue).toHaveBeenCalledTimes(2);
+  });
+
+  it("F15 excludes a disconnected recipient without failing another snapshot", async () => {
+    const entered = Promise.withResolvers<undefined>();
+    const resume = Promise.withResolvers<undefined>();
+    let hold = true;
+    const f = fixture({ resolve: async ({ resource }) => {
+      if (hold) {
+        hold = false;
+        entered.resolve(undefined);
+        await resume.promise;
+      }
+      return { route: { origin: resource, targets: [resource] } };
+    } });
+    f.add("keep", true);
+    const controller = new AbortController();
+    const disconnected = { ...f.recipient, signal: controller.signal };
+    const pending = f.views.snapshot(disconnected, "ahp-root://");
+    const rejected = expect(pending).rejects.toThrow("Protected view unavailable");
+    await entered.promise;
+    controller.abort();
+    const live = await f.views.snapshot(f.recipient, "ahp-root://");
+    resume.resolve(undefined);
+    await rejected;
+    expect(live.value.state).toEqual({ agents: [], activeSessions: 1 });
+    expect(live.current()).toBe(true);
+  });
+
+  it("F15 retries with reduced access after a grant changes mid-refresh", async () => {
+    const entered = Promise.withResolvers<undefined>();
+    const resume = Promise.withResolvers<undefined>();
+    let hold = true;
+    const f = fixture({ resolve: async ({ resource }) => {
+      if (hold) {
+        hold = false;
+        entered.resolve(undefined);
+        await resume.promise;
+      }
+      return { route: { origin: resource, targets: [resource] } };
+    } });
+    const lost = f.add("lost", true);
+    f.add("keep", true);
+    const catalogue = vi.spyOn(f.source, "catalogue");
+    const pending = f.views.snapshot(f.recipient, "ahp-root://");
+    await entered.promise;
+    expect(f.registry.removeBinding({ bindingId: "lost", scope: lost.resource, revision: 1 })).toBe(true);
+    resume.resolve(undefined);
+    const proof = await pending;
+    expect(proof.value.state).toEqual({ agents: [], activeSessions: 1 });
+    expect(proof.stamps.map((stamp) => stamp.authority.route.origin.id)).toEqual(["ahp-session:/keep"]);
+    expect(proof.current()).toBe(true);
+    expect(catalogue).toHaveBeenCalledTimes(2);
+  });
   it.each([129, 300])("DH04-01 traverses %i authorized rows without hidden rows", async (count) => {
     const f = fixture();
     const expected: string[] = [];

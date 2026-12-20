@@ -104,7 +104,7 @@ export interface HostStatus {
   readonly phase: HostPhase;
   /** True only while this instance holds valid ownership, finished recovery and admits public traffic. */
   readonly ready: boolean;
-  /** Bytes currently retained by native-view queues and routing order gates. */
+  /** Bytes retained by native-view queues, pending subscription updates, work-view intents and routing order gates. */
   readonly retainedBytes: number;
   readonly hostId?: string;
   readonly namespaceId?: string;
@@ -168,6 +168,7 @@ export interface AHPServerHandle {
   start(): Promise<AddressInfo>;
   stop(): Promise<void>;
   readonly sessions: SessionsFactory;
+  /** Returns host status, including bytes retained by native-view queues, pending subscription updates, work-view intents and routing order gates. */
   status(): HostStatus;
   /**
    * Stops admitting traffic and hands distributed sessions over by default.

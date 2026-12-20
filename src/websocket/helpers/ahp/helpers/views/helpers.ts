@@ -336,7 +336,11 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
     buffer: (peer: AHPPeer, message: JsonRpcMessage): boolean => {
       const state = stateFor(peer);
       const intent = intents.get(message);
-      if (intent === undefined || !fits(peer, state, intent.bytes) || !reserve(peer, state, intent)) return false;
+      if (intent === undefined) {
+        close(peer, state);
+        return false;
+      }
+      if (!fits(peer, state, intent.bytes) || !reserve(peer, state, intent)) return false;
       state.buffered.set(message, intent);
       state.bytes += intent.bytes;
       return true;
