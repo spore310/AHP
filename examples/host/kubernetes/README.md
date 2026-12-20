@@ -15,7 +15,7 @@ Nothing in the SDK calls the Kubernetes API.
 | [`replicated.yaml`](replicated.yaml) | Scenario B: two replicas of one host name. One is active, one is a standby. |
 | [`distributed.yaml`](distributed.yaml) | Scenario D: a StatefulSet of three hosts active in one shared namespace and a PodDisruptionBudget. |
 | [`networkpolicy.yaml`](networkpolicy.yaml) | Ingress restrictions for distributed routing and PostgreSQL. |
-| [`acceptance.ts`](acceptance.ts) | Applies everything, creates the membership and routing TLS Secrets, and runs fourteen checks. |
+| [`acceptance.ts`](acceptance.ts) | Applies everything, creates the membership and routing TLS Secrets, and runs sixteen checks. |
 
 Scenario C, independent namespaces, is the single or replicated manifest
 applied once per SDK namespace with a different `AHP_NAMESPACE_ID`.
@@ -50,7 +50,8 @@ choose another. It deletes the `ahp-example` Namespace when it finishes. Pass
 `--keep` to leave everything running, and run it again to repeat the checks
 against the same pods. A namespace kept by an older driver with only three
 pre-authorized distributed identities or plaintext endpoints must be deleted before
-re-running: the driver does not replace an existing membership Secret. The driver
+re-running: the driver initially reuses existing membership Secrets. K16 rotates the
+distributed Secrets to a higher policy revision. The driver
 also reuses the TLS Secret when the namespace is kept; its two-day certificates
 are for short-lived runs only. `--json <file>` writes the results.
 
@@ -70,6 +71,8 @@ are for short-lived runs only. `--json <file>` writes the results.
 | K12 | An unauthorized pod cannot reach routing or PostgreSQL; a pod with the distributed host-set label can reach routing. |
 | K13 | Cross-pod routing works over TLS; plaintext, an untrusted CA and a certificate name mismatch are refused. |
 | K14 | During a distributed rolling restart, sample readiness and exercise complete-or-error catalogues and subscriptions; afterwards compare ownership and state, and report failed client attempts. |
+| K15 | Hold a root watcher across 3→4→3 scaling, transfer pod 3's sessions before removal, and compare reconnected counts with SQL. Each reset window must have an unchanged `host_events` maximum sequence. This does not inject dropped hints: membership changes can send PostgreSQL `NOTIFY` without adding an event row, and pod-0-only suppression is not implemented. |
+| K16 | Rotate the distributed policy revision and credentials and restart the StatefulSet. Sample readiness and membership counts, require complete-or-error lists, and compare session ownership and state afterwards. Report maximum observed unavailability and the sampled zero-ready duration; old-revision hosts are fenced, so this is not a one-unavailable guarantee. Sampling can miss short outages or instance overlaps. Same-revision overlapping-verifier rotation is not tested: the example generates one verifier per host and the store refuses changed policy at the same revision. |
 
 ## What to know before adapting these
 
@@ -119,9 +122,9 @@ are for short-lived runs only. `--json <file>` writes the results.
 - All host credentials are keys of one Secret here, and `subPathExpr` mounts
   one key per pod. The kubelet can read the whole Secret. Use one Secret per
   host or a secrets driver if that matters to you.
-- The membership Secrets are created once. Creating them again with new keys
-  makes a second, conflicting policy at the same revision, and hosts refuse
-  it. Change membership by publishing a higher revision.
+- The membership Secrets are initially created once. Creating them again with new keys
+  at the same revision makes a conflicting policy, and hosts refuse it. K16 publishes
+  a higher revision; members on the old revision are fenced and may become unavailable.
 - The control port (`AHP_CONTROL_PORT`) is example scaffolding for the
   driver. It is bound to the pod's loopback. Remove it in a real deployment.
 - PostgreSQL here has no persistent volume. Use your own database.

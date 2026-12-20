@@ -163,34 +163,44 @@ const ensureRoutingTls = async (): Promise<void> => {
   }
 };
 
-/** Creates the membership Secrets once. Regenerating them would create a second, conflicting root of trust. */
-const ensureMembership = async (name: string, namespaceId: string, hosts: Parameters<typeof createExampleMembership>[1]): Promise<void> => {
-  const exists = await kubectl("get", "secret", `${name}-policy`).then(() => true, () => false);
-  if (exists) return;
+/** Creates membership once, or publishes new credentials and policy at an explicitly higher revision. */
+const ensureMembership = async (name: string, namespaceId: string, hosts: Parameters<typeof createExampleMembership>[1], revision?: number): Promise<void> => {
+  if (revision === undefined && await kubectl("get", "secret", `${name}-policy`).then(() => true, () => false)) return;
   const directory = mkdtempSync(join(tmpdir(), "ahp-membership-"));
   try {
-    const membership = createExampleMembership(namespaceId, hosts);
+    const membership = createExampleMembership(namespaceId, hosts, revision);
     writeFileSync(join(directory, "policy.json"), JSON.stringify(membership.policy));
     const files: string[] = [];
     for (const [hostId, credential] of membership.credentials) {
       writeFileSync(join(directory, `${hostId}.json`), JSON.stringify(credential), { mode: 0o600 });
       files.push(`--from-file=${hostId}.json=${join(directory, `${hostId}.json`)}`);
     }
-    await kubectl("create", "secret", "generic", `${name}-policy`, `--from-file=policy.json=${join(directory, "policy.json")}`);
-    // One Secret holds every member's credential. Each pod mounts only its own key from it.
-    await kubectl("create", "secret", "generic", `${name}-credentials`, ...files);
+    const publish = async (secret: string, ...sources: string[]): Promise<void> => {
+      if (revision === undefined) {
+        await kubectl("create", "secret", "generic", secret, ...sources);
+      } else {
+        const definition = await kubectl("create", "secret", "generic", secret, ...sources, "--dry-run=client", "-o", "json");
+        const path = join(directory, `${secret}.json`);
+        writeFileSync(path, definition, { mode: 0o600 });
+        await kubectl("apply", "-f", path);
+      }
+    };
+    // During rotation, subPath mounts keep existing pods on their old credential files until replacement.
+    if (revision === undefined) await publish(`${name}-policy`, `--from-file=policy.json=${join(directory, "policy.json")}`);
+    await publish(`${name}-credentials`, ...files);
+    if (revision !== undefined) await publish(`${name}-policy`, `--from-file=policy.json=${join(directory, "policy.json")}`);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 };
 
 const results: { id: string; title: string; ok: boolean; detail?: string; ms: number }[] = [];
-const check = async (id: string, title: string, run: () => Promise<void>): Promise<void> => {
+const check = async (id: string, title: string, run: () => Promise<void> | Promise<string>): Promise<void> => {
   const started = Date.now();
   try {
-    await run();
-    results.push({ id, title, ok: true, ms: Date.now() - started });
-    process.stdout.write(`PASS ${id} ${title}\n`);
+    const detail = await run();
+    results.push({ id, title, ok: true, ...(detail === undefined ? {} : { detail }), ms: Date.now() - started });
+    process.stdout.write(`PASS ${id} ${title}${detail === undefined ? "" : `\n     ${detail}`}\n`);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     results.push({ id, title, ok: false, detail, ms: Date.now() - started });
@@ -652,6 +662,190 @@ try {
     });
   });
 
+  await check("K15", "a root watcher reconciles scale-up and scale-down without new durable events", async () => {
+    const schema = namespaceSchemaName("ahp-namespace:support/shared");
+    assert.match(schema, /^[a-z_][a-z0-9_]*$/u);
+    const workload = await read<{ spec: { replicas: number; template: { spec: { containers: { name: string; env: { name: string; value?: string }[] }[] } } } }>("get", "statefulset", "support-tools");
+    assert.equal(workload.spec.replicas, 3);
+    const env = workload.spec.template.spec.containers.find((container) => container.name === "host")?.env;
+    const lease = Number(env?.find((entry) => entry.name === "AHP_LEASE_MS")?.value);
+    const poll = Number(env?.find((entry) => entry.name === "AHP_EVENT_POLL_MS")?.value);
+    assert.ok(lease > 0 && poll > 0);
+    // The host sweep is fixed at 2 s; allow one lease, two sweeps and polling/transport slack.
+    const bound = lease + 2 * 2_000 + 4 * poll + 5_000;
+    const sql = async (query: string): Promise<string> => (await kubectl("exec", "deployment/postgres", "--", "sh", "-c",
+      "psql -X -v ON_ERROR_STOP=1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -At -c \"$1\"", "--", query)).trim();
+    const maxEvent = (): Promise<string> => sql(`SELECT coalesce(max(seq),0)::text FROM "${schema}".host_events`);
+    const count = async (): Promise<number> => Number(await sql(`SELECT count(*) FROM "${schema}".sessions WHERE lifecycle_status <> 'retired'`));
+    const ready = async (size: number): Promise<void> => {
+      await until(async () => {
+        const current = await pods("support-tools");
+        return current.length === size && current.every((pod) => pod.ready && !pod.terminating);
+      }, `${String(size)} ready hosts`, 300_000);
+    };
+    const tunnel = await forward("pod/support-tools-0", 8080);
+    let watcher: ExamplePeer | undefined;
+    const connect = async (): Promise<void> => {
+      await until(async () => {
+        const candidate = await ExamplePeer.connect(`ws://127.0.0.1:${String(tunnel.port)}/`, "senior");
+        try {
+          await candidate.initialize(`k15-${run}`);
+          const root = await candidate.call<{ snapshot: { state: { activeSessions: number } } }>("subscribe", { channel: "ahp-root://" });
+          assert.equal(root.snapshot.state.activeSessions, await count());
+          watcher = candidate;
+          return true;
+        } catch (error) {
+          await candidate.close();
+          if (error instanceof assert.AssertionError) throw error;
+          return undefined;
+        }
+      }, "complete root snapshot after membership change", 120_000);
+    };
+    const transferOwned = async (): Promise<string[]> => {
+      const owned = parseUnknownJson(await sql(`SELECT coalesce(json_agg(session_uri), '[]'::json) FROM "${schema}".sessions WHERE lifecycle_status <> 'retired' AND owner_host_id='support-tools-3'`)) as string[];
+      for (const uri of owned) await through("pod/support-tools-3", 9090, async (port) => {
+        const params = new URLSearchParams({ session: uri, to: "support-tools-0" });
+        const response = await fetch(`http://127.0.0.1:${String(port)}/transfer?${params.toString()}`, { method: "POST", signal: AbortSignal.timeout(30_000) });
+        assert.equal(response.status, 200, `transfer ${uri}`);
+      });
+      return owned;
+    };
+    try {
+      await connect();
+      const change = async (size: number): Promise<void> => {
+        assert.ok(watcher);
+        const current = watcher;
+        const before = await maxEvent();
+        const started = Date.now();
+        await kubectl("scale", "statefulset/support-tools", `--replicas=${String(size)}`);
+        await current.wait(() => current.closed ? true : undefined, bound, "root watcher reset");
+        assert.ok(Date.now() - started <= bound, "membership reset exceeded bound");
+        assert.equal(await maxEvent(), before, "durable event appeared during reset window");
+        await current.close();
+        watcher = undefined;
+        await ready(size);
+        await connect();
+      };
+      await change(4);
+      const uri = sessionUri(`k8s-watch-scale-${run}`);
+      await client("pod/support-tools-3", 8080, "senior", `k15-create-${run}`, async (peer) => {
+        await peer.call("createSession", { channel: uri });
+      });
+      assert.ok((await transferOwned()).includes(uri), "new host must own its session before transfer");
+      // Transfers may invalidate the watcher; establish a fresh root before removing the member.
+      await watcher?.close();
+      watcher = undefined;
+      await connect();
+      await change(3);
+    } finally {
+      await watcher?.close();
+      tunnel.close();
+      // Never remove a host with sessions still assigned to it, including on failure.
+      await transferOwned();
+      await kubectl("scale", "statefulset/support-tools", "--replicas=3");
+    }
+  });
+
+  await check("K16", "policy revision rollout fences old members; measure disruption and preserve complete results and state", async () => {
+    const schema = namespaceSchemaName("ahp-namespace:support/shared");
+    assert.match(schema, /^[a-z_][a-z0-9_]*$/u);
+    const sql = async (query: string): Promise<string> => (await kubectl("exec", "deployment/postgres", "--", "sh", "-c",
+      "psql -X -v ON_ERROR_STOP=1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -At -c \"$1\"", "--", query)).trim();
+    const replicas = (await read<{ spec: { replicas: number } }>("get", "statefulset", "support-tools")).spec.replicas;
+    assert.equal((await pods("support-tools")).filter((pod) => pod.ready && !pod.terminating).length, replicas);
+    const previous = Number(await sql(`SELECT policy_revision FROM "${schema}".host_namespaces`));
+    const revision = Math.max(Date.now(), previous + 1);
+    assert.ok(Number.isSafeInteger(previous) && Number.isSafeInteger(revision) && revision > previous);
+    // One ordinal is replaced at a time; allow an old terminating instance and its replacement.
+    const maxInstances = 2;
+    const list = async (peer: ExamplePeer): Promise<string[]> => {
+      const resources: string[] = [];
+      let cursor: string | undefined;
+      do {
+        const page: { items: { resource: string }[]; nextCursor?: string } = await peer.call("listSessions", { channel: "ahp-root://", limit: 50, ...(cursor === undefined ? {} : { cursor }) });
+        resources.push(...page.items.map((item) => item.resource));
+        cursor = page.nextCursor;
+      } while (cursor !== undefined);
+      return resources.sort();
+    };
+    const states = new Map<string, unknown>();
+    const catalogue = await client("service/support-tools", 80, "senior", `k16-before-${run}`, async (peer) => {
+      const resources = await list(peer);
+      assert.equal(new Set(resources).size, resources.length);
+      for (const uri of resources) states.set(uri, (await peer.call<{ snapshot: { state: unknown } }>("subscribe", { channel: uri })).snapshot.state);
+      return resources;
+    });
+    const samples: { at: number; ready: number }[] = [];
+    const instanceCounts: number[] = [];
+    const attempts: string[] = [];
+    let running = true;
+    let samplingError: unknown;
+    const sample = async (): Promise<void> => {
+      try {
+        while (running) {
+          samples.push({ at: Date.now(), ready: (await pods("support-tools")).filter((pod) => pod.ready && !pod.terminating).length });
+          await delay(200);
+        }
+      } catch (error) { samplingError = error; }
+    };
+    const sampleMembers = async (): Promise<void> => {
+      try {
+        while (running) {
+          const count = Number(await sql(`SELECT coalesce(max(n),0) FROM (SELECT count(*) AS n FROM "${schema}".host_members WHERE lease_expires_at>clock_timestamp() GROUP BY host_id) m`));
+          instanceCounts.push(count);
+          await delay(200);
+        }
+      } catch (error) { samplingError = error; }
+    };
+    const exercise = async (): Promise<void> => {
+      while (running) {
+        try {
+          await client("service/support-tools", 80, "senior", `k16-loop-${run}`, async (peer) => {
+            assert.deepEqual(await list(peer), catalogue, "partial or duplicate catalogue");
+          });
+          attempts.push("success");
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          attempts.push(error instanceof assert.AssertionError || !/(?:failed: -?\d+ |ECONNREFUSED|ECONNRESET|socket hang up|WebSocket is not open|Port-forward to .* ended|closed)/iu.test(detail) ? `invalid: ${detail}` : "error");
+        }
+        await delay(200);
+      }
+    };
+    const workers = [sample(), sampleMembers(), exercise()];
+    try {
+      await ensureMembership("support-tools", "ahp-namespace:support/shared", authorizedTools.map((hostId) => ({ hostId, endpoint: toolsEndpoint(hostId), maxInstances })), revision);
+      await kubectl("rollout", "restart", "statefulset/support-tools");
+      await kubectl("rollout", "status", "statefulset/support-tools", "--timeout=420s");
+    } finally {
+      running = false;
+      await Promise.all(workers);
+    }
+    if (samplingError !== undefined) throw new Error("K16 sampling failed", { cause: samplingError });
+    assert.ok(samples.length > 0 && instanceCounts.length > 0 && attempts.length > 0);
+    assert.deepEqual(attempts.filter((attempt) => attempt.startsWith("invalid:")), []);
+    assert.ok(instanceCounts.every((count) => count <= maxInstances), `membership counts: ${instanceCounts.join(",")}`);
+    const unavailable = Math.max(...samples.map((sample) => Math.max(0, replicas - sample.ready)));
+    // Sum only intervals bracketed by zero-ready samples; brief outages between samples are not observed.
+    const outageMs = samples.slice(1).reduce((total, sample, index) => total + (sample.ready === 0 && samples[index]?.ready === 0 ? sample.at - samples[index].at : 0), 0);
+    const members = parseUnknownJson(await sql(`SELECT coalesce(json_agg(row_to_json(m)), '[]'::json) FROM (SELECT host_id, policy_revision FROM "${schema}".host_members WHERE role='active' AND lease_expires_at>clock_timestamp()) m`)) as { host_id: string; policy_revision: number }[];
+    assert.equal(members.length, replicas);
+    assert.ok(members.every((member) => member.policy_revision === revision));
+    const rows = parseUnknownJson(await sql(`SELECT coalesce(json_agg(row_to_json(s)), '[]'::json) FROM (SELECT session_uri, owner_host_id FROM "${schema}".sessions WHERE lifecycle_status <> 'retired') s`)) as { session_uri: string; owner_host_id: string }[];
+    assert.equal(rows.length, catalogue.length, "every non-retired session is in the catalogue");
+    await client("service/support-tools", 80, "senior", `k16-after-${run}`, async (peer) => {
+      assert.deepEqual(await list(peer), catalogue);
+      for (const uri of catalogue) {
+        const matching = rows.filter((row) => row.session_uri === uri);
+        assert.equal(matching.length, 1, `database owner of ${uri}`);
+        const serving = await owners("support-tools", uri);
+        assert.equal(serving.length, 1, `serving owner of ${uri}`);
+        assert.equal(serving[0]?.pod, matching[0]?.owner_host_id);
+        assert.deepEqual((await peer.call<{ snapshot: { state: unknown } }>("subscribe", { channel: uri })).snapshot.state, states.get(uri));
+      }
+    });
+    return `max unavailable=${String(unavailable)}; sampled zero-ready duration=${String(outageMs)}ms; list attempts=${String(attempts.length)}; max instances=${String(Math.max(...instanceCounts))}/${String(maxInstances)}; revision=${String(revision)}`;
+  });
+
   await check("K12", "network policy blocks unauthorized peers from routing and PostgreSQL while allowing a host-set peer", async () => {
     const host = (await pods("support-tools")).find((pod) => pod.ready && pod.ip !== undefined);
     const database = (await pods("postgres")).find((pod) => pod.ready && pod.ip !== undefined);
@@ -686,4 +880,4 @@ try {
 const failed = results.filter((result) => !result.ok);
 process.stdout.write(`\n${String(results.length - failed.length)} of ${String(results.length)} Kubernetes checks passed.\n`);
 if (jsonAt !== -1) writeFileSync(process.argv[jsonAt + 1] ?? "kubernetes-acceptance.json", JSON.stringify({ at: new Date().toISOString(), results }, undefined, 2));
-process.exitCode = failed.length === 0 && results.length === 14 ? 0 : 1;
+process.exitCode = failed.length === 0 && results.length === 16 ? 0 : 1;
