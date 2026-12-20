@@ -9,3 +9,5 @@
 - A producer guard that its own send invalidates loses any notification that waited (work reset, tool cancellation were fixed); check this for every new guarded send.
 - One PostgreSQL pass is not evidence: run the suite several times and use the debug entry via the runner's -Operation to see a failure. Preserve the P00 baseline and the archive inventory.
 - OneDrive breaks pnpm junctions here; install with `--config.node-linker=hoisted` (not committed).
+
+- P05 is PARTIAL on 502bded: DH05-01, 02, 04, 06 pass; DH05-03, 05, 07, 08, 09 open. F19 fixed; P06 carries the scan/list race and count-refresh cost, P08 opt-in mutual TLS. See [P05 handoff](handoffs/P05.md).

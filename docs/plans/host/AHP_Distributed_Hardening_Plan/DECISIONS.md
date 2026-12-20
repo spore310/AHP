@@ -67,6 +67,10 @@ These decisions describe the work P01–P05 must implement and test. Application
 
 The independent P00 reviewer requested explicit initial/promotion acknowledgement, local enqueue lifetime, cursor replay and omitted-limit semantics, old-peer rejection before attach, and replacement/pool accounting. The decisions above incorporate those findings. These contracts still require implementation and runtime proof.
 
+- **P05 catalogue completeness (user decision).** "Explicit error until the host returns or sessions move". This supersedes T18's earlier expectation that an absent owner's sessions could be omitted. Complete distributed list, root snapshot and count must instead fail explicitly when completeness cannot be established; see F19. The resulting one-bit signal that some session of an absent host exists is accepted.
+- **P05 readiness and count scope (user decision).** "Readiness + counts now, mid-move race to P06". Readiness waits for the first membership read per generation; list, root snapshot and count use the completeness refusal. P06 carries the durable-scan/runtime-list race under concurrent ownership change and the unthrottled cost of listing every remote owner on each count refresh.
+- **P05 routing mutual TLS (user decision).** "yes but later and allow it to be opt in". Plan opt-in mutual TLS in P08, binding the client certificate to the membership host id and testing rotation. P05 provides server-authenticated TLS only.
+
 ## Rejected shortcuts
 
 - One namespace secret shared as every host identity, wildcard admission or client-selected owner addresses.
