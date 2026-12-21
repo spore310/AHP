@@ -456,13 +456,17 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
     return installed === undefined || !bindingUsable(installed, now()) ? "expired" : binding;
   };
 
+  const generationsCurrent = (stamp: LocalDecisionStamp): boolean => stamp.cacheable && stamp.globalGeneration === globalGeneration
+    && stamp.dependencies.every((item) => resourceGenerationForKey(item.resource) === item.generation);
+
   const liveMatches = (stamp: LocalDecisionStamp, actor: TrustedRequestContext): boolean => {
     const currentTime = now();
     pruneBindings(currentTime);
     return liveMatchesAt(stamp, actor, currentTime);
   };
   const liveMatchesAt = (stamp: LocalDecisionStamp, actor: TrustedRequestContext, currentTime: number): boolean => {
-    if (!issued.has(stamp) || !finite(currentTime) || !finite(stamp.validUntil) || currentTime >= stamp.validUntil || stamp.epoch !== epoch || stamp.grantRevision !== grantRevision) {
+    if (!issued.has(stamp) || !finite(currentTime) || !finite(stamp.validUntil) || currentTime >= stamp.validUntil
+      || (stamp.cacheable ? !generationsCurrent(stamp) : stamp.epoch !== epoch || stamp.grantRevision !== grantRevision)) {
       return false;
     }
     if (externalUnavailable && stamp.externalProofs.length > 0) {
@@ -1604,7 +1608,6 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
       return tools.get(id);
     },
   };
-  scopedFreshness.set(registry, (stamp) => stamp.cacheable && stamp.globalGeneration === globalGeneration
-    && stamp.dependencies.every((item) => resourceGenerationForKey(item.resource) === item.generation));
+  scopedFreshness.set(registry, generationsCurrent);
   return registry;
 };

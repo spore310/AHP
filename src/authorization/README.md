@@ -51,8 +51,10 @@ Defaults include include depth 16, 32 namespace includes, 256 expanded policies,
 Decision stamps conservatively record canonical resource generations and the global
 generation. `scopedFresh` compares these generations and cacheability only; it is
 not an authorization, identity, expiry, or external-currentness check. `matches`
-continues to enforce its existing global revision and deadline gates. Evaluator
-callbacks have no determinism or remote/local classification in the current API,
+and `matchesAll` use these generations for cacheable stamps and retain the global
+epoch and grant-revision gate for non-cacheable stamps. Both retain authenticity,
+identity, relationship, deadline, binding-expiry and external-proof checks.
+Evaluator callbacks have no determinism or remote/local classification in the current API,
 so decisions using them are non-cacheable; so are external-authority decisions and
 transient stale denials. The injected clock is a local time source, not an external
 check.
@@ -62,7 +64,8 @@ non-isolated or delegated binding changes, admissions, evaluator/assignment/tool
 changes and external invalidation, as well as generation-history overflow. These
 can make unrelated decisions stale. A later stage may narrow teardown and
 non-isolated changes only after dependency-vector completeness has been proven;
-this stage does not narrow those bumps.
+these bumps are not narrowed. `captureFence`, asynchronous evaluation race guards,
+and grant and binding snapshots retain their global epoch/revision fences.
 
 `evaluate` checks a selected scoped policy path plus mandatory route constraints. It is not by itself a tool execution ticket. `projectAssignments` additionally requires an exact installed canonical tool/recipient/resource/route/purpose binding; execute projections use a separate executor registry and validate its full connection/generation/registration fence. Invalid implementation registrations are rejected with the shared tool-policy schema.
 
@@ -109,8 +112,9 @@ admission or resource acquisition; equivalent-looking separate compilers reject.
 revision and conditionally removes only a matching binding. Missing/stale/mismatched
 full domain/kind/id/instance or revision is a no-op with no epoch change. A hit deletes
 all tool/executor tuples referring to that ID and bumps the existing epoch/revision
-once, invalidating old stamps/provenance while preserving resource/owner/admission.
-Removal also deletes the complete dependent grant closure. This nominal API is a
+once, invalidating affected stamps/provenance while preserving resource/owner/admission.
+Removal also deletes the complete dependent grant closure. Cacheable stamps on
+unrelated isolated resources may remain current. This nominal API is a
 privileged administration port; SDK cleanup instead carries installation tokens.
 
 ## Resource authorization generation

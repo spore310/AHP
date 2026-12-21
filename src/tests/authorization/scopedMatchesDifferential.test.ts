@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createReferenceAuthorizer, type LocalDecisionStamp, type ResourceRef, type ScopedPolicyBinding } from "@authorization";
 import { createPolicyFactory } from "@authorization/policies";
+import { scopedFresh } from "@authorization/helpers/evaluate/helpers";
 
 const actor = { kind: "user" as const, principal: { domainId: "local", subject: "alice" } };
 const caller = { actor, connectionId: "conn", authRevision: "one" };
@@ -12,8 +13,8 @@ const binding = (id: string, scope: ResourceRef, parent?: string): ScopedPolicyB
   authority: parent === undefined ? { kind: "host-policy", policy } : { kind: "delegation", issuer: actor, parentGrantId: parent },
 });
 
-describe("stage-1 matches differential", () => {
-  it("matches the previous revision/relationship/deadline gates through seeded mutations", async () => {
+describe("scoped matches differential", () => {
+  it("relaxes only the global revision gate for unchanged scoped dependencies", async () => {
     const policies = createPolicyFactory({ policies: [{ ...policy, operations: {
       invoke: { actor: { mode: "direct-grant", actors: ["user"] } },
     }, challenge: { required: false } }], bindings: [{ sessionType: { key: "chat", version: 1 }, providerId: "host", admitted: { policies: [policy], namespaces: [] }, mandatory: [] }] });
@@ -37,15 +38,16 @@ describe("stage-1 matches differential", () => {
       seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
       return seed;
     };
-    const prior: { stamp: LocalDecisionStamp; fence: () => boolean }[] = [];
+    const prior: { stamp: LocalDecisionStamp; fence: () => boolean; issued: boolean; scope: ResourceRef; id: string }[] = [];
     // These fixtures use no external proofs or expiries. This is the old predicate's
     // revision, actor, route-registration and deadline logic for that bounded case.
-    const oldMatches = ({ stamp, fence }: (typeof prior)[number]): boolean => fence()
-      && now < stamp.validUntil
+    const otherChecks = ({ stamp, issued }: (typeof prior)[number]): boolean => issued && now < stamp.validUntil
       && JSON.stringify(stamp.authority.actor) === JSON.stringify(caller.actor)
       && stamp.authority.connectionId === caller.connectionId
       && stamp.authority.authRevision === caller.authRevision
       && stamp.relationshipRevisions.every(({ resource, revision }) => r.readResource(resource)?.relationshipRevision === revision);
+    const oldMatches = (sample: (typeof prior)[number]): boolean => sample.fence() && otherChecks(sample);
+    let relaxed = 0;
     for (let step = 0; step < 100; step += 1) {
       const operation = next() % 8;
       if (operation === 0 && !parentPresent) {
@@ -74,10 +76,25 @@ describe("stage-1 matches differential", () => {
       }
       for (const [scope, id] of [[root, "parent"], [leaf, "child"], [other, "other"]] as const) {
         const decision = await r.evaluate({ actor: caller, operation: "invoke", bindingId: id, policyRef: policy, scope, route: route(scope) });
-        if (decision.decision.effect === "allow") prior.push({ stamp: decision.stamp, fence: r.captureFence() });
+        prior.push({ stamp: decision.stamp, fence: r.captureFence(), issued: decision.decision.effect === "allow", scope, id });
       }
-      for (const sample of prior) expect(r.matches(sample.stamp, caller)).toBe(oldMatches(sample));
-      expect(r.matchesAll(prior.map((sample) => sample.stamp), caller)).toBe(prior.every(oldMatches));
+      for (const sample of prior) {
+        const actual = r.matches(sample.stamp, caller);
+        const fresh = scopedFresh(r, sample.stamp);
+        if (actual) {
+          const reevaluated = await r.evaluate({ actor: caller, operation: "invoke", bindingId: sample.id, policyRef: policy,
+            scope: sample.scope, route: route(sample.scope) });
+          expect(reevaluated.decision.effect).toBe("allow");
+        }
+        expect(actual).toBe(otherChecks(sample) && (sample.stamp.cacheable ? fresh : sample.fence()));
+        if (actual && !oldMatches(sample)) {
+          expect(fresh).toBe(true);
+          relaxed += 1;
+        }
+        if (!fresh && sample.stamp.cacheable) expect(actual).toBe(false);
+      }
+      expect(r.matchesAll(prior.map((sample) => sample.stamp), caller)).toBe(prior.every((sample) => r.matches(sample.stamp, caller)));
     }
+    expect(relaxed).toBeGreaterThan(0);
   });
 });

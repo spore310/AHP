@@ -119,7 +119,7 @@ describe("pruning equivalence", () => {
           ],
           "previousStamps": [
             false,
-            false,
+            true,
           ],
           "revisions": [
             [
@@ -500,7 +500,7 @@ describe("pruning equivalence", () => {
           "sweptStamps": [
             false,
             false,
-            false,
+            true,
             false,
           ],
         }

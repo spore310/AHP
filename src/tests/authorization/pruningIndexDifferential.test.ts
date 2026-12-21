@@ -122,7 +122,8 @@ async function observe(scenario: Scenario, count: number, ordering: "uninterrupt
 }
 
 // Each row is [step, epoch, grant revision, decisions], with A=allow and D=missing-authority.
-// Both fences and all pre-captured stamps were false in every recorded observation.
+// Both fences were false in every observation. The unrelated independent stamp
+// remains current in scenario 4 after the isolated missing-scope binding change.
 const expected: Record<string, readonly (readonly [string, number, number, string])[]> = {
   "1 ancestor relationship change under host binding": [
     ["change ancestor relationship", 7, 7, "DDAA"], ["tear down new ancestor", 9, 9, "DDDD"],
@@ -154,7 +155,7 @@ describe("indexed pruning observations", () => {
     const recorded = orderings.flatMap((ordering) => rows.map(([step, epoch, grantRevision, effects]) => ({
       ordering, step, result: {
         fenceBeforePrune: false,
-        currentStamps: Array.from(effects, () => false),
+        currentStamps: Array.from(effects, (_, index) => scenario.name === "4 install binding with missing scope then install scope" && index === 3),
         fenceAfterPrune: false,
         decisions: Array.from(effects, (effect) => ({
           decision: effect === "A" ? { effect: "allow", reveal: false, challengeRequired: false } : { effect: "deny", code: "missing-authority" },
