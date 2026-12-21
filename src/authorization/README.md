@@ -48,6 +48,22 @@ Defaults include include depth 16, 32 namespace includes, 256 expanded policies,
 
 ## Reference decisions and assignments
 
+Decision stamps conservatively record canonical resource generations and the global
+generation. `scopedFresh` compares these generations and cacheability only; it is
+not an authorization, identity, expiry, or external-currentness check. `matches`
+continues to enforce its existing global revision and deadline gates. Evaluator
+callbacks have no determinism or remote/local classification in the current API,
+so decisions using them are non-cacheable; so are external-authority decisions and
+transient stale denials. The injected clock is a local time source, not an external
+check.
+
+Global generation currently advances for teardown, resource replacement,
+non-isolated or delegated binding changes, admissions, evaluator/assignment/tool
+changes and external invalidation, as well as generation-history overflow. These
+can make unrelated decisions stale. A later stage may narrow teardown and
+non-isolated changes only after dependency-vector completeness has been proven;
+this stage does not narrow those bumps.
+
 `evaluate` checks a selected scoped policy path plus mandatory route constraints. It is not by itself a tool execution ticket. `projectAssignments` additionally requires an exact installed canonical tool/recipient/resource/route/purpose binding; execute projections use a separate executor registry and validate its full connection/generation/registration fence. Invalid implementation registrations are rejected with the shared tool-policy schema.
 
 Decisions retain the original caller context separately from the executor. `matches` checks caller currentness, all captured route-resource revisions, contributing binding/proof expiry and local invalidation without awaiting external work. Call it at the final local admission point; evaluation does not make a remote transaction atomic.

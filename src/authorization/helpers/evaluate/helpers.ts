@@ -48,6 +48,12 @@ interface StoredAdmission {
   readonly ceiling: readonly PolicyRef[];
 }
 
+const scopedFreshness = new WeakMap<ReferenceAuthorizer, (stamp: LocalDecisionStamp) => boolean>();
+
+/** Internal generation check; not an authorization or expiry proof. */
+export const scopedFresh = (registry: ReferenceAuthorizer, stamp: LocalDecisionStamp): boolean =>
+  scopedFreshness.get(registry)?.(stamp) === true;
+
 const finite = (value: number): boolean => Number.isFinite(value);
 
 const copy = <T>(value: T): T => structuredClone(value);
@@ -282,9 +288,14 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
     }
   };
 
-  const deny = (code: string, input: EvaluateSelector, actor: PolicyActorRef): StampedDecision => freeze({
+  const resourceGenerationForKey = (key: string): bigint => {
+    const local = resourceGenerations.get(key) ?? 0n;
+    return local > globalGeneration ? local : globalGeneration;
+  };
+
+  const denyDecision = (code: string, input: EvaluateSelector, actor: PolicyActorRef, cacheable: boolean): StampedDecision => freeze({
     decision: { effect: "deny", code },
-    stamp: stampFor(input, actor, [], []),
+    stamp: stampFor(input, actor, [], [], [], cacheable && code !== "stale"),
   });
 
   const stampFor = (
@@ -293,9 +304,36 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
     policyRevisions: readonly PolicyRef[],
     proofs: readonly CapturedExternalProof[],
     bindingExpiries: readonly { readonly bindingId: string; readonly expiresAt?: string }[] = [],
+    cacheable = true,
   ): LocalDecisionStamp => {
+    const deadline = now() + decisionTtlMs;
+    const dependencies = new Set<string>();
+    const addAncestry = (resource: ResourceRef): void => {
+      let cursor: ResourceRef | undefined = resource;
+      const visited = new Set<string>();
+      while (cursor !== undefined) {
+        const key = resourceKey(cursor);
+        if (visited.has(key)) break;
+        visited.add(key);
+        dependencies.add(key);
+        cursor = resources.get(key)?.grantParent;
+      }
+    };
+    addAncestry(input.scope);
+    for (const resource of routeResources(input.route)) addAncestry(resource);
+    for (const entry of bindings.values()) {
+      if (!sameActor(entry.binding.actor, actor) || !dependencies.has(resourceKey(entry.binding.scope))) continue;
+      let cursor: InstalledBinding | undefined = entry;
+      const visited = new Set<BindingInstallationToken>();
+      while (cursor !== undefined && !visited.has(cursor.installation)) {
+        visited.add(cursor.installation);
+        addAncestry(cursor.binding.scope);
+        for (const basis of cursor.relationships ?? []) addAncestry(basis.resource);
+        cursor = parentEntry(cursor);
+      }
+    }
     const deadlines = [
-      now() + decisionTtlMs,
+      deadline,
       ...bindingExpiries.flatMap((item) => item.expiresAt === undefined ? [] : [Date.parse(item.expiresAt)]),
       ...proofs.map((proof) => proof.validUntil),
     ].filter(finite);
@@ -316,6 +354,9 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
       validUntil: Math.min(...deadlines),
       epoch,
       grantRevision,
+      dependencies: [...dependencies].sort().map((resource) => ({ resource, generation: resourceGenerationForKey(resource) })),
+      globalGeneration,
+      cacheable,
       relationshipRevisions: routeResources(input.route).map((resource) => ({
         resource: copy(resource),
         revision: findResource(resources, resource)?.relationshipRevision ?? 0,
@@ -468,6 +509,9 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
       validUntil: now(),
       epoch,
       grantRevision,
+      dependencies: [],
+      globalGeneration,
+      cacheable: false,
       relationshipRevisions: [],
       bindingExpiries: [],
       externalProofs: [],
@@ -493,6 +537,9 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
       return oversizedDeny();
     }
     const snapshot = freeze(copy(input));
+    let cacheable = snapshot.external === undefined && (snapshot.externalProofs?.length ?? 0) === 0;
+    const deny = (code: string, selector: EvaluateSelector, selectedActor: PolicyActorRef): StampedDecision =>
+      denyDecision(code, selector, selectedActor, cacheable);
     const actor = snapshot.operation === "execute" && snapshot.executor !== undefined
       ? snapshot.executor.actor
       : snapshot.actor.actor;
@@ -512,6 +559,7 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
       return deny("missing-authority", snapshot, actor);
     }
     const stored = resourcesOnRoute.filter((resource): resource is StoredResource => resource !== undefined);
+    if (stored.some((resource) => resource.externalAuthority === "required")) cacheable = false;
     if (stored.some((resource) => !sameRoute(resource.route, snapshot.route) && !(resource.allowedRoutes?.some((route) => sameRoute(route, snapshot.route)) ?? false) && sameResource(resource.resource, snapshot.scope))) {
       return deny("missing-authority", snapshot, actor);
     }
@@ -593,6 +641,7 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
         if (extensionEvaluator === undefined) {
           return deny("missing-evaluator", snapshot, actor);
         }
+        cacheable = false;
         const extensionStarted = epoch;
         const extensionResult = await runCallback(() => extensionEvaluator({
           policyRef: obligation.policyRef,
@@ -605,6 +654,7 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
         }
       }
       const mandatoryPermissions = mandatoryRule?.requiredPermissions ?? [];
+      if (mandatoryPermissions.length > 0) cacheable = false;
       const mandatoryStarted = epoch;
       const mandatoryResult = await runPermissions(snapshot, actor, mandatoryPermissions, mandatoryStarted, obligation.resource);
       if (mandatoryResult !== "allow" || mandatoryStarted !== epoch) {
@@ -616,6 +666,7 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
       if (extensionEvaluator === undefined) {
         return deny("missing-evaluator", snapshot, actor);
       }
+      cacheable = false;
       const extensionStarted = epoch;
       const extensionResult = await runCallback(() => extensionEvaluator({
         policyRef: snapshot.policyRef,
@@ -627,6 +678,7 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
         return deny(extensionResult === "allow" ? "stale" : extensionResult, snapshot, actor);
       }
     }
+    if ((rule?.requiredPermissions?.length ?? 0) > 0) cacheable = false;
     const started = epoch;
     const permissionResult = await runPermissions(snapshot, actor, rule?.requiredPermissions ?? [], started);
     if (permissionResult !== "allow" || started !== epoch) {
@@ -641,7 +693,7 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
     if (proofs.some((proof) => now() >= proof.validUntil || invalidated.has(proof.revision))) {
       return deny("external-expired", snapshot, actor);
     }
-    const stamp = stampFor(snapshot, actor, [snapshot.policyRef, ...obligations.map((item) => item.policyRef)], proofs, bindingExpiries);
+    const stamp = stampFor(snapshot, actor, [snapshot.policyRef, ...obligations.map((item) => item.policyRef)], proofs, bindingExpiries, cacheable);
     const decision: StampedDecision = freeze({
       decision: { effect: "allow", reveal, challengeRequired },
       stamp,
@@ -1247,8 +1299,7 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
       return false;
     },
     resourceGeneration(resource) {
-      const local = resourceGenerations.get(resourceKey(resource)) ?? 0n;
-      return local > globalGeneration ? local : globalGeneration;
+      return resourceGenerationForKey(resourceKey(resource));
     },
     usesPolicyFactory: (factory) => factory === policyRegistry,
     removeBinding(expected) {
@@ -1511,7 +1562,7 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
             : item.executor === undefined)
         ));
         if (!recipientValid || selector.operation !== snapshot.purpose || tuple === undefined) {
-          decisions.push(decision.decision.effect === "deny" ? decision : deny("missing-assignment", selector, recipient));
+          decisions.push(decision.decision.effect === "deny" ? decision : denyDecision("missing-assignment", selector, recipient, false));
           continue;
         }
         decisions.push(decision);
@@ -1553,5 +1604,7 @@ export const createReferenceAuthorizer = (options: ReferenceAuthorizerOptions): 
       return tools.get(id);
     },
   };
+  scopedFreshness.set(registry, (stamp) => stamp.cacheable && stamp.globalGeneration === globalGeneration
+    && stamp.dependencies.every((item) => resourceGenerationForKey(item.resource) === item.generation));
   return registry;
 };

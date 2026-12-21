@@ -47,6 +47,9 @@ export interface LocalDecisionStamp {
   readonly validUntil: number;
   readonly epoch: number;
   readonly grantRevision: number;
+  readonly dependencies: readonly { readonly resource: string; readonly generation: bigint }[];
+  readonly globalGeneration: bigint;
+  readonly cacheable: boolean;
   readonly relationshipRevisions: readonly { readonly resource: ResourceRef; readonly revision: number }[];
   readonly bindingExpiries: readonly { readonly bindingId: string; readonly expiresAt?: string }[];
   readonly externalProofs: readonly CapturedExternalProof[];
