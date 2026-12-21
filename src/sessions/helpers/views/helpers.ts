@@ -15,10 +15,14 @@ import { buildSessionSummary } from "@sessions/helpers/summary/helpers";
 
 /** Exact canonical inputs to root-row projection and authorization selection, not an authorization proof. */
 export function rowFingerprint(record: ResourceViewRecord, session: SessionRecord): string {
+  return fingerprintSummary(record, buildSessionSummary(session));
+}
+
+function fingerprintSummary(record: ResourceViewRecord, summary: SessionSummary): string {
   const identity = ({ domainId, kind, id, instanceId }: ResourceRef) => ({ domainId, kind, id, instanceId });
   const { key, version } = record.sessionType;
   return JSON.stringify({ resource: identity(record.resource), session: identity(record.session ?? record.resource), sessionType: { key, version },
-    providerId: record.providerId, summary: buildSessionSummary(session) }, (_key, value: unknown) => {
+    providerId: record.providerId, summary }, (_key, value: unknown) => {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
     return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
   });
@@ -37,7 +41,7 @@ export class ResourceViewListError extends RpcError {
     super(JsonRpcErrorCodes.InvalidParams, reason === "cursor" ? "Cursor expired" : "List budget exceeded; use an explicit limit");
   }
 }
-class SupersededCatalogue extends Error {
+export class SupersededCatalogue extends Error {
   constructor() { super("Protected view unavailable"); }
 }
 const limits = { maxBytes: 2 * 1024 * 1024, maxDepth: 64, maxKeys: 131072 };
@@ -88,6 +92,12 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
   let active = 0;
   const issued = new WeakMap<object, ResourceViewRecipient>();
   const cursors = new Map<string, { recipient: ResourceViewRecipient; proof: ResourceViewProof<readonly SessionSummary[]>; offset: number; limit: number; expires: number }>();
+  const rowCaches = new Map<ResourceViewRecipient, Map<string, { fingerprint: string; proof: ResourceViewProof<null> }>>();
+  const cacheVersions = new WeakMap<ResourceViewRecipient, object>();
+  const clearRows = (recipient: ResourceViewRecipient): void => {
+    rowCaches.delete(recipient);
+    cacheVersions.set(recipient, {});
+  };
   const live = (recipient: ResourceViewRecipient): boolean => !disposed && !recipient.signal.aborted;
   const makeProof = <T>(recipient: ResourceViewRecipient, value: T, stamps: readonly LocalDecisionStamp[], authorityFence: () => boolean, owned: () => boolean, basis: readonly ResourceRef[]): ResourceViewProof<T> => {
     const capturedStamps = Object.freeze([...stamps]);
@@ -161,6 +171,10 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
     const superseded = (): boolean => (!basis.current() || !fence()) && live(recipient) && exact(recipient.current()) && exact(recipient.fence());
     const stamps: LocalDecisionStamp[] = [];
     const rows: SessionSummary[] = [];
+    const previous = rowCaches.get(recipient);
+    const version = cacheVersions.get(recipient) ?? {};
+    cacheVersions.set(recipient, version);
+    const next = new Map<string, { fingerprint: string; proof: ResourceViewProof<null> }>();
     for (let start = 0; start < basis.rows.length; start += 128) {
       for (const row of basis.rows.slice(start, start + 128)) {
         if (!pending()) return deny();
@@ -169,10 +183,20 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
           if (superseded()) throw new SupersededCatalogue();
           return deny();
         }
-        const stamp = await authorize(recipient, row);
-        if (!pending()) return deny();
-        if (stamp !== undefined) {
+        const key = JSON.stringify([row.resource.domainId, row.resource.kind, row.resource.id, row.resource.instanceId]);
+        const fingerprint = fingerprintSummary(row, row.summary);
+        const cached = previous?.get(key);
+        let rowProof = cached?.fingerprint === fingerprint && cached.proof.current() ? cached.proof : undefined;
+        if (rowProof === undefined) {
+          const stamp = await authorize(recipient, row);
+          if (!pending()) return deny();
+          if (stamp !== undefined) rowProof = makeProof(recipient, null, [stamp], () => true, source.captureResourceFence(row.resource), [row.resource]);
+        }
+        if (rowProof !== undefined) {
           if (rows.length >= 1024) throw new ResourceViewListError("budget");
+          const stamp = rowProof.stamps[0];
+          if (stamp === undefined) return deny();
+          if (stamp.cacheable && next.size < 1024) next.set(key, { fingerprint, proof: rowProof });
           stamps.push(stamp);
           rows.push(row.summary);
         }
@@ -184,6 +208,7 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
       if (superseded()) throw new SupersededCatalogue();
       return deny();
     }
+    if (cacheVersions.get(recipient) === version) rowCaches.set(recipient, next);
     return proof;
   };
   const snapshot = (recipient: ResourceViewRecipient, uri: string): Promise<ResourceViewProof<Snapshot>> => run(recipient, async (pending) => {
@@ -197,6 +222,7 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
           if (!(error instanceof SupersededCatalogue)) throw error;
         }
       }
+      if (pending()) throw new SupersededCatalogue();
       return deny();
     }
     const record = source.record(uri);
@@ -262,16 +288,24 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
       if (nextCursor !== undefined && limit !== undefined) cursors.set(nextCursor, { recipient, proof, offset: end, limit, expires: Date.now() + 30000 });
       return reply;
     }),
+    clearRows,
+    rowExpiry: (recipient: ResourceViewRecipient): number | undefined => {
+      const deadlines = [...(rowCaches.get(recipient)?.values() ?? [])].flatMap(({ proof }) => proof.stamps.map((stamp) => stamp.validUntil));
+      return deadlines.length === 0 ? undefined : Math.min(...deadlines);
+    },
     discardCursor: (recipient: ResourceViewRecipient, id: string): void => {
       if (cursors.get(id)?.recipient === recipient) cursors.delete(id);
     },
     forget: (recipient: ResourceViewRecipient): void => {
       for (const [id, cursor] of cursors) if (cursor.recipient === recipient) cursors.delete(id);
+      clearRows(recipient);
     },
     dispose: (): void => {
       disposed = true;
       cursors.clear();
+      rowCaches.clear();
     },
     stats: () => ({ active, cursors: cursors.size }),
+    rowCacheSize: (recipient: ResourceViewRecipient): number => rowCaches.get(recipient)?.size ?? 0,
   });
 }

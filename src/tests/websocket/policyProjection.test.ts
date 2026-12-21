@@ -55,7 +55,7 @@ const fixture = (options: { reveal?: boolean; challenge?: boolean; admitted?: bo
     records.delete(id);
     revision++;
   };
-  return { registry, views, recipient, source, records, add, remove, evaluate };
+  return { registry, views, recipient, source, records, add, remove, evaluate, actor, policy };
 };
 
 describe("P10 recipient view projections", () => {
@@ -73,11 +73,127 @@ describe("P10 recipient view projections", () => {
       calls.push(f.evaluate.mock.calls.length);
       expect(snapshot.value.state).toEqual({ agents: [], activeSessions: count });
     }
-    times.sort((a, b) => a - b);
-    console.log(`F18 root refresh N=${String(count)}: p50=${(times[2] ?? 0).toFixed(2)}ms p95=${(times[4] ?? 0).toFixed(2)}ms authorize-calls=${String(calls[0])}`);
-    expect(calls).toEqual(Array.from({ length: 5 }, () => count));
-    expect(times[4]).toBeLessThan(30_000);
+    console.log(`F18 root refresh N=${String(count)}: first=${(times[0] ?? 0).toFixed(2)}ms unchanged=${(times[1] ?? 0).toFixed(2)}ms calls=${calls.join(",")}`);
+    expect(calls).toEqual([count, 0, 0, 0, 0]);
+    expect(Math.max(...times)).toBeLessThan(30_000);
   }, 180_000);
+
+  it("rechecks visible revocation and does not cache hidden denials", async () => {
+    const resolve = vi.fn(({ resource }: Parameters<ResourceViewOptions["resolve"]>[0]) => ({ route: { origin: resource, targets: [resource] } }));
+    const f = fixture({ resolve, measure: true });
+    const visible = f.add("visible", true);
+    const hidden = f.add("hidden", false);
+    const initial = await f.views.snapshot(f.recipient, "ahp-root://");
+    expect(initial.value.state).toEqual({ agents: [], activeSessions: 1 });
+    resolve.mockClear();
+    await f.views.snapshot(f.recipient, "ahp-root://");
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(f.registry.removeBinding({ bindingId: "visible", scope: visible.resource, revision: 1 })).toBe(true);
+    expect(initial.current()).toBe(false);
+    const revoked = await f.views.snapshot(f.recipient, "ahp-root://");
+    expect(revoked.value.state).toEqual({ agents: [], activeSessions: 0 });
+    expect(revoked.stamps).toHaveLength(0);
+    f.registry.installBinding({ id: "hidden", actor: f.actor, scope: hidden.resource, policies: [f.policy], roles: [], revision: 1, authority: { kind: "host-policy", policy: f.policy } });
+    const gained = await f.views.snapshot(f.recipient, "ahp-root://");
+    expect(gained.value.state).toEqual({ agents: [], activeSessions: 1 });
+    expect(gained.stamps.map((stamp) => stamp.authority.route.origin.id)).toEqual([hidden.resource.id]);
+  });
+
+  it("re-evaluates just a changed visible row and reauthorizes the hidden row", async () => {
+    const resolve = vi.fn(({ resource }: Parameters<ResourceViewOptions["resolve"]>[0]) => ({ route: { origin: resource, targets: [resource] } }));
+    const f = fixture({ resolve, measure: true });
+    const changed = f.add("changed", true);
+    f.add("unchanged", true);
+    f.add("hidden", false);
+    await f.views.snapshot(f.recipient, "ahp-root://");
+    resolve.mockClear();
+    f.evaluate?.mockClear();
+    changed.state.title = "new title";
+    const result = await f.views.list(f.recipient, { channel: "ahp-root://" });
+    expect(result.value.items.map((row) => row.title)).toEqual(["new title", "unchanged"]);
+    expect(resolve).toHaveBeenCalledTimes(2);
+    expect(f.evaluate).toHaveBeenCalledTimes(1);
+  });
+
+  it("re-evaluates one isolated binding change and every row after a global policy change", async () => {
+    const f = fixture({ measure: true });
+    const changed = f.add("changed-binding", true);
+    f.add("untouched-binding", true);
+    await f.views.snapshot(f.recipient, "ahp-root://");
+    f.registry.installBinding({ id: "additional", actor: f.actor, scope: changed.resource, policies: [f.policy], roles: [], revision: 1, authority: { kind: "host-policy", policy: f.policy } });
+    f.evaluate?.mockClear();
+    const scoped = await f.views.snapshot(f.recipient, "ahp-root://");
+    expect(scoped.value.state).toEqual({ agents: [], activeSessions: 2 });
+    expect(f.evaluate).toHaveBeenCalledTimes(1);
+    f.registry.installPolicyExtensionEvaluator(f.policy, () => Promise.resolve("allow"));
+    f.evaluate?.mockClear();
+    const global = await f.views.snapshot(f.recipient, "ahp-root://");
+    expect(global.value.state).toEqual({ agents: [], activeSessions: 2 });
+    expect(f.evaluate).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops a cached delegated grant after its parent is revoked", async () => {
+    const f = fixture({ measure: true });
+    const record = f.add("delegated", false);
+    const parent = { kind: "user" as const, principal: { domainId: "local", subject: "parent" } };
+    f.registry.installBinding({ id: "parent", actor: parent, scope: record.resource, policies: [f.policy], roles: [], revision: 1, authority: { kind: "host-policy", policy: f.policy } });
+    f.registry.installBinding({ id: "child", actor: f.actor, scope: record.resource, policies: [f.policy], roles: [], revision: 1, authority: { kind: "delegation", issuer: parent, parentGrantId: "parent" } });
+    const first = await f.views.snapshot(f.recipient, "ahp-root://");
+    expect(first.value.state).toEqual({ agents: [], activeSessions: 1 });
+    expect(f.registry.removeBinding({ bindingId: "parent", scope: record.resource, revision: 1 })).toBe(true);
+    expect(first.current()).toBe(false);
+    const revoked = await f.views.snapshot(f.recipient, "ahp-root://");
+    expect(revoked.value.state).toEqual({ agents: [], activeSessions: 0 });
+    expect(revoked.stamps).toHaveLength(0);
+  });
+
+  it("bounds cached rows for a 1,025-row basis and forget clears them", async () => {
+    const resolve = vi.fn(({ resource }: Parameters<ResourceViewOptions["resolve"]>[0]) => ({ route: { origin: resource, targets: [resource] } }));
+    const f = fixture({ resolve, measure: true });
+    for (let index = 0; index < 1023; index++) f.add(`bounded-${String(index)}`, true);
+    const hidden = f.add("bounded-hidden", false);
+    const original = f.source.catalogue.bind(f.source);
+    vi.spyOn(f.source, "catalogue").mockImplementation(() => {
+      const basis = original();
+      const row = basis.rows.find((item) => item.resource.id === hidden.resource.id);
+      if (row === undefined) throw new Error("Missing hidden row");
+      return { ...basis, rows: [...basis.rows, row] };
+    });
+    const first = await f.views.snapshot(f.recipient, "ahp-root://");
+    expect(first.basis).toHaveLength(1025);
+    expect(first.value.state).toEqual({ agents: [], activeSessions: 1023 });
+    expect(f.views.rowCacheSize(f.recipient)).toBe(1023);
+    resolve.mockClear();
+    f.evaluate?.mockClear();
+    await f.views.snapshot(f.recipient, "ahp-root://");
+    expect(f.views.rowCacheSize(f.recipient)).toBeLessThanOrEqual(1024);
+    expect(resolve).toHaveBeenCalledTimes(2);
+    expect(f.evaluate).not.toHaveBeenCalled();
+    f.views.forget(f.recipient);
+    resolve.mockClear();
+    await f.views.snapshot(f.recipient, "ahp-root://");
+    expect(resolve).toHaveBeenCalledTimes(1025);
+    expect(f.evaluate).toHaveBeenCalledTimes(1023);
+  }, 180_000);
+
+  it("does not reuse an expired allow", async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture({ measure: true });
+      f.add("visible", true);
+      const first = await f.views.snapshot(f.recipient, "ahp-root://");
+      const stamp = first.stamps[0];
+      if (stamp === undefined) throw new Error("Missing stamp");
+      f.evaluate?.mockClear();
+      await vi.advanceTimersByTimeAsync(stamp.validUntil - Date.now());
+      expect(first.current()).toBe(false);
+      const refreshed = await f.views.snapshot(f.recipient, "ahp-root://");
+      expect(refreshed.value.state).toEqual({ agents: [], activeSessions: 1 });
+      expect(f.evaluate).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("F15 retries a root snapshot when a captured row is removed before its check", async () => {
     const entered = Promise.withResolvers<undefined>();

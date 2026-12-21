@@ -10,7 +10,7 @@ import { createGates, gatedLinks, instrumentStorage } from "./instrument";
 // Keep the real view service and pause only the observer's refresh snapshot when a test arms it.
 const refreshBarrier = vi.hoisted(() => ({ wait: undefined as (() => Promise<void>) | undefined, after: undefined as (() => Promise<void>) | undefined, listAfter: undefined as (() => Promise<void>) | undefined, subject: "observer" }));
 const workReceipts = vi.hoisted(() => ({ target: "", releases: 0 }));
-const staleCatalogue = vi.hoisted(() => ({ enabled: false, attempts: 0 }));
+const staleCatalogue = vi.hoisted(() => ({ enabled: false, attempts: 0, recovered: 0, view: undefined as object | undefined }));
 vi.mock("@work/helpers/views", async (importOriginal) => {
   const original = await importOriginal<typeof import("@work/helpers/views")>();
   return { ...original, createWorkViews: (...args: Parameters<typeof original.createWorkViews>) => {
@@ -33,6 +33,10 @@ vi.mock("@sessions/views", async (importOriginal) => {
       const basis = source.catalogue();
       if (!staleCatalogue.enabled) return basis;
       staleCatalogue.attempts++;
+      if (staleCatalogue.attempts > 3) {
+        staleCatalogue.recovered++;
+        return basis;
+      }
       return { ...basis, current: () => false };
     } });
     return { ...views, list: async (...input: Parameters<typeof views.list>) => {
@@ -41,7 +45,11 @@ vi.mock("@sessions/views", async (importOriginal) => {
       return proof;
     }, snapshot: (...input: Parameters<typeof views.snapshot>) => {
       const wait = input[0].actor.actor.principal.subject === refreshBarrier.subject ? refreshBarrier.wait : undefined;
-      const result = wait === undefined ? views.snapshot(...input) : wait().then(() => views.snapshot(...input));
+      const pending = wait === undefined ? views.snapshot(...input) : wait().then(() => views.snapshot(...input));
+      const result = pending.then((proof) => {
+        if (staleCatalogue.enabled && staleCatalogue.recovered > 0 && input[0].actor.actor.principal.subject === "observer" && input[1] === "ahp-root://") staleCatalogue.view = proof.value.state;
+        return proof;
+      });
       const after = input[0].actor.actor.principal.subject === refreshBarrier.subject ? refreshBarrier.after : undefined;
       if (after === undefined) return result;
       return result.then(async (proof) => {
@@ -572,7 +580,7 @@ describe("delivery races", () => {
     expect(watcher.closed).toBe(false);
   }, 15_000);
 
-  it("F15 closes after bounded retries when the catalogue never settles", async () => {
+  it("F15 reschedules an unstable root refresh and preserves the correct view", async () => {
     const cluster = await createCluster(["review-a"], {}, false);
     const owner = await cluster.start("review-a");
     await owner.provision();
@@ -583,10 +591,18 @@ describe("delivery races", () => {
       return Promise.resolve();
     });
     staleCatalogue.attempts = 0;
+    staleCatalogue.recovered = 0;
+    staleCatalogue.view = undefined;
     staleCatalogue.enabled = true;
     expect(owner.registry.removeBinding({ bindingId: "demo-pm", scope: owner.origin(), revision: 1 })).toBe(true);
-    await eventually(() => watcher.closed ? true : undefined, "unstable catalogue closes watcher");
-    expect(staleCatalogue.attempts).toBe(3);
+    await eventually(() => staleCatalogue.view !== undefined ? true : undefined, "rescheduled stable catalogue");
+    expect(staleCatalogue.attempts).toBeGreaterThanOrEqual(4);
+    expect(staleCatalogue.view).toEqual({ agents: [], activeSessions: 1 });
+    expect(watcher.closed).toBe(false);
+    staleCatalogue.enabled = false;
+    const view = await watcher.call<{ items: { resource: string }[] }>("listSessions", { channel: "ahp-root://" });
+    expect(view.items.map((item) => item.resource)).toEqual([channel]);
+    expect(watcher.closed).toBe(false);
   }, 15_000);
 
   it("DH06-08 holds later sessions behind an earlier remote action on one connection", async () => {

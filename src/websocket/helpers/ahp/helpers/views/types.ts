@@ -29,4 +29,5 @@ export interface PeerViewState {
   readonly buffered: Map<JsonRpcMessage, ViewDeliveryIntent>;
   running: boolean;
   refresh: boolean;
+  refreshTimer?: ReturnType<typeof setTimeout> | undefined;
 }

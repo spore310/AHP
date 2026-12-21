@@ -4,7 +4,7 @@ import type { JsonRpcMessage } from "@jsonrpc";
 import type { SessionsFactory } from "@sessions";
 import type { ResourceRef } from "@authorization";
 import { sameResource } from "@authorization/helpers/context";
-import { createResourceViews, projectSessionViewAction, ResourceViewDenied, type ResourceViewOptions, type ResourceViewProof, type ResourceViewSource } from "@sessions/views";
+import { createResourceViews, projectSessionViewAction, ResourceViewDenied, SupersededCatalogue, type ResourceViewOptions, type ResourceViewProof, type ResourceViewSource } from "@sessions/views";
 import { WorkError } from "@work";
 import type { AHPDiagnostic, AHPPeer } from "@websocket/helpers/ahp/types";
 import type { createRetainedCapacity } from "@websocket/helpers/capacity";
@@ -75,6 +75,8 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
     if (state.known.size > catalogueLimit) return unavailable();
   };
   const close = (peer: AHPPeer, state: PeerViewState): void => {
+    clearTimeout(state.refreshTimer);
+    state.refreshTimer = undefined;
     state.controller.abort();
     for (const release of state.releases.values()) release();
     state.releases.clear();
@@ -120,6 +122,7 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
         const proof = await views.catalogue(state.recipient, intent.catalogue);
         if (!send(peer, state, { ...message, params: { ...params, action: { type: envelope.action.type, activeSessions: proof.value.length } } }, proof, eventCurrent, release)) return;
         state.proofs.set(root, proof);
+        scheduleExpiry(peer, state);
       } else {
         if (intent.record === undefined) return unavailable();
         const proof = await views.authorize(state.recipient, intent.record);
@@ -155,8 +158,16 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
             let proof: ResourceViewProof<Snapshot>;
             try {
               proof = await views.snapshot(state.recipient, uri);
-            } catch {
-              if (owns()) close(peer, state);
+            } catch (error) {
+              if (owns() && uri === root && error instanceof SupersededCatalogue) {
+                clearTimeout(state.refreshTimer);
+                state.refreshTimer = setTimeout(() => {
+                  state.refreshTimer = undefined;
+                  if (!owns() || !state.recipient.fence()) return;
+                  state.refresh = true;
+                  void pump(peer, state);
+                }, 0);
+              } else if (owns()) close(peer, state);
               continue;
             }
             if (!owns()) continue;
@@ -177,6 +188,7 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
               }
             }
             state.proofs.set(uri, proof);
+            if (uri === root) scheduleExpiry(peer, state);
           }
         }
         const next = state.queue.shift();
@@ -202,6 +214,19 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
     } finally {
       state.running = false;
     }
+  };
+  const scheduleExpiry = (peer: AHPPeer, state: PeerViewState): void => {
+    clearTimeout(state.refreshTimer);
+    state.refreshTimer = undefined;
+    if ((!peer.subscriptions.has(root) && !peer.pending.has(root)) || state.controller.signal.aborted) return;
+    const expiry = views.rowExpiry(state.recipient);
+    if (expiry === undefined) return;
+    state.refreshTimer = setTimeout(() => {
+      state.refreshTimer = undefined;
+      if (!state.recipient.fence() || !peer.subscriptions.has(root)) return;
+      state.refresh = true;
+      void pump(peer, state);
+    }, Math.max(0, Math.min(2_147_483_647, expiry - Date.now())));
   };
   const unsubscribe = options.registry.onInvalidate(() => {
     for (const [peer, state] of states) {
@@ -371,6 +396,7 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
         state.fromSeq.set(proof.value.resource, proof.value.fromSeq);
         state.proofs.set(proof.value.resource, proof);
         remember(state, proof);
+        if (proof.value.resource === root) scheduleExpiry(peer, state);
       }
     },
     unsubscribe: (peer: AHPPeer, uri: string): void => {
@@ -380,6 +406,9 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
       state.fromSeq.delete(uri);
       state.proofs.delete(uri);
       if (uri === root) {
+        clearTimeout(state.refreshTimer);
+        state.refreshTimer = undefined;
+        views.clearRows(state.recipient);
         state.known.clear();
         for (const proof of state.proofs.values()) remember(state, proof);
       } else if (!peer.subscriptions.has(root)) state.known.delete(uri);
@@ -397,6 +426,8 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
     remove: (peer: AHPPeer): void => {
       const state = states.get(peer);
       if (state === undefined) return;
+      clearTimeout(state.refreshTimer);
+      state.refreshTimer = undefined;
       state.controller.abort();
       for (const release of state.releases.values()) release();
       state.releases.clear();
@@ -411,6 +442,8 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
       disposed = true;
       unsubscribe();
       for (const state of states.values()) {
+        clearTimeout(state.refreshTimer);
+        state.refreshTimer = undefined;
         state.controller.abort();
         for (const release of state.releases.values()) release();
         state.releases.clear();

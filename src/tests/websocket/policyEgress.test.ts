@@ -59,6 +59,88 @@ const setup = async (options: Parameters<typeof createToolPolicyHost>[1] = {}) =
 };
 
 describe("P10 public host protected native egress", () => {
+  it("clears the recipient's root cache on unsubscribe before resubscription", async () => {
+    const route = vi.fn((resource: import("@authorization").ResourceRef) => ({ route: { origin: resource, targets: [resource] } }));
+    const f = await setup({ route });
+    const reader = await f.raw("reader");
+    await reader.initialize([channel, "ahp-root://"]);
+    route.mockClear();
+    expect(await reader.request("subscribe", { channel: "ahp-root://" })).toMatchObject({ result: { snapshot: { state: { activeSessions: 1 } } } });
+    expect(route).not.toHaveBeenCalled();
+    reader.socket.send(JSON.stringify({ jsonrpc: "2.0", method: "unsubscribe", params: { channel: "ahp-root://" } }));
+    await reader.request("ping", { channel: "ahp-root://" });
+    route.mockClear();
+    expect(await reader.request("subscribe", { channel: "ahp-root://" })).toMatchObject({ result: { snapshot: { state: { activeSessions: 1 } } } });
+    expect(route).toHaveBeenCalledTimes(1);
+  });
+  it("refreshes a root watcher at cached grant expiry and clears its timer on close", async () => {
+    const now = Date.now();
+    const route = vi.fn((resource: import("@authorization").ResourceRef) => ({ route: { origin: resource, targets: [resource] } }));
+    const f = await setup({ route, registryNow: () => Date.now(), securityNow: () => now });
+    const reader = await f.raw("reader");
+    await reader.initialize();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const scheduled = vi.spyOn(globalThis, "setTimeout");
+    const cleared = vi.spyOn(globalThis, "clearTimeout");
+    try {
+      expect(await reader.request("subscribe", { channel: "ahp-root://" })).toMatchObject({ result: { snapshot: { state: { activeSessions: 1 } } } });
+      route.mockClear();
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(route).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(route).toHaveBeenCalledTimes(1);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const expiryIndex = scheduled.mock.calls.findLastIndex((call) => call[1] === 60_000);
+      expect(expiryIndex).toBeGreaterThanOrEqual(0);
+      const expiryTimer = scheduled.mock.results[expiryIndex]?.value as ReturnType<typeof setTimeout> | undefined;
+      expect(expiryTimer).toBeDefined();
+      const record = [...f.contexts.values()].find((entry) => entry.context.actor.principal.subject === "reader");
+      const context = record === undefined ? undefined : contexts.get(record.context.connectionId);
+      if (context === undefined) throw new Error("Missing peer context");
+      const serverClosed = new Promise<void>((resolve) => {
+        context.onClose(resolve);
+      });
+      reader.socket.close();
+      await serverClosed;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(cleared).toHaveBeenCalledWith(expiryTimer);
+    } finally {
+      scheduled.mockRestore();
+      cleared.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+  it("reschedules an exhausted refresh race without closing or exposing a mixed catalogue", async () => {
+    let change: (() => void) | undefined;
+    const route = vi.fn((resource: import("@authorization").ResourceRef) => {
+      change?.();
+      return { route: { origin: resource, targets: [resource] } };
+    });
+    const f = await setup({ route });
+    const reader = await f.raw("reader");
+    await reader.initialize(["ahp-root://"]);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let races = 0;
+      change = () => {
+        if (races++ < 3) f.registry.installPolicyExtensionEvaluator({ id: `race-${String(races)}`, revision: 1 }, () => Promise.resolve("allow"));
+      };
+      route.mockClear();
+      f.registry.invalidateExternal("start-race");
+      f.registry.drainInvalidations();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(route).toHaveBeenCalledTimes(3);
+      expect(reader.socket.readyState).toBe(WebSocket.OPEN);
+      await vi.advanceTimersByTimeAsync(1);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(route).toHaveBeenCalledTimes(4);
+      expect(reader.socket.readyState).toBe(WebSocket.OPEN);
+      const result = await reader.request("listSessions", { channel: "ahp-root://" });
+      expect(result).toMatchObject({ result: { items: [{ resource: channel }] } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("DH06 bounds retained bytes across peers without disconnecting the other peer", async () => {
     const diagnostics = vi.fn();
     const f = await setup({ roles: { first: ["discover"], second: ["discover"] },
