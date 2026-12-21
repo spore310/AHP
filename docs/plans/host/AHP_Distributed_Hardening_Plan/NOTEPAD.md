@@ -12,3 +12,12 @@
 
 - P05 is PARTIAL on 291313e because DH05-07 remains open; DH05-01 through 06, 08 and 09 pass. P06 addressed stale-writer refusal and the scan/list race and count-refresh cost; see [P06 handoff](handoffs/P06.md) for limits. P08 carries opt-in mutual TLS and revision-overlap design. See [P05 handoff](handoffs/P05.md).
 - P06 is done-partial on dd472f5: DH06-01 through 10 remain OPEN; specified single-case gaps are being closed in a P06 follow-up, remaining elements are carried to P07/P08/P09; P07 is next. See [P06 handoff](handoffs/P06.md).
+
+## Session pause — 2026-12-20
+
+- Full delegation: parent never edits files; workers write; parent commits and runs PostgreSQL and Kubernetes.
+- PostgreSQL runner: `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -Command "& ./scripts/Invoke-LocalPostgres.ps1 -Operation { pnpm exec vite-node .temp/pg-debug.ts }"`. The runner and `scripts/local-postgres-ready.mjs` are Git-ignored. The runner selects TRACKED migrations via `git ls-files`; a new migration needs `git add -N` before running.
+- Run three passing PostgreSQL runs per candidate before commit. Never run two vitest processes at once. Workers cannot run the PostgreSQL runner or Kubernetes driver (the driver deletes pods/namespace).
+- The OneDrive checkout needs `pnpm install --frozen-lockfile --config.node-linker=hoisted`.
+- Kubernetes: local minikube profile `ahp-p05` (Kubernetes 1.32, Calico, 6 CPU/8 GiB). Build `docker compose -f examples/host/docker-compose.yaml build tools-a`, load `minikube -p ahp-p05 image load ahp-multi-host-example:local`, then run `AHP_KUBE_CONTEXT=ahp-p05 pnpm exec vite-node examples/host/kubernetes/acceptance.ts --json <file>`. Between runs wait with `kubectl --context ahp-p05 wait --for=delete namespace/ahp-example`. `busybox:1.36.1` is loaded for K12. The user's old `minikube` profile has expired certificates and was stopped, not deleted. K1–K16 last passed 3/3 on the final P06 candidate.
+- Keep reply and handoff wording neutral; some investigation phrasings trip a content filter.
