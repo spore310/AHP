@@ -10,6 +10,19 @@ import { RpcError } from "@jsonrpc";
 import { JsonRpcErrorCodes } from "@microsoft/agent-host-protocol";
 import type { ResourceAuthorizationRoute } from "@authorization";
 import type { ResourceViewCatalogue, ResourceViewOptions, ResourceViewProof, ResourceViewRecipient, ResourceViewRecord, ResourceViewSource } from "./types";
+import type { SessionRecord } from "@sessions/types";
+import { buildSessionSummary } from "@sessions/helpers/summary/helpers";
+
+/** Exact canonical inputs to root-row projection and authorization selection, not an authorization proof. */
+export function rowFingerprint(record: ResourceViewRecord, session: SessionRecord): string {
+  const identity = ({ domainId, kind, id, instanceId }: ResourceRef) => ({ domainId, kind, id, instanceId });
+  const { key, version } = record.sessionType;
+  return JSON.stringify({ resource: identity(record.resource), session: identity(record.session ?? record.resource), sessionType: { key, version },
+    providerId: record.providerId, summary: buildSessionSummary(session) }, (_key, value: unknown) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
+  });
+}
 
 const exact = (value: unknown): boolean => {
   if (value !== true) void Promise.resolve(value).catch(() => undefined);
