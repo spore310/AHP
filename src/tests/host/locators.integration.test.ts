@@ -1,7 +1,11 @@
 import { WebSocketTransport } from "@microsoft/agent-host-protocol/ws";
 import { describe, expect, it } from "vitest";
 import { connectToolClient } from "@tool/client";
+import type { RuntimeResourceDriver } from "@sessions";
+import { mockProvider } from "@sessions/mock";
 import { channel, clientTool, demoProof, reviewWorkerKey, selector } from "../../../examples/advanced/host";
+import { createExamplePersistence } from "../../../examples/advanced/persistence";
+import { createExampleMembership, createExampleNode, ExamplePeer, freePort, sharePersistence } from "../../../examples/host/support";
 import { createCluster, eventually, onCleanup } from "./cluster";
 
 /*
@@ -47,6 +51,33 @@ describe("public work locators through a non-owner", () => {
     expect((await list()).items.map((item) => item.id)).toContain(submitted.workId);
   });
 
+  it.each(["child scope", "child subscription", "announceTo"] as const)("routes %s with owner-visible work", async (shape) => {
+    const driver: RuntimeResourceDriver = { key: "routing-chat", kind: "chat", version: 1,
+      registration: ({ resource }) => ({ route: { origin: resource, targets: [resource] }, externalAuthority: "none" }),
+      captureRecoveryInput: () => ({}), ensure: () => Promise.resolve({ metadata: {}, release() {} }),
+      restore: () => Promise.resolve({ metadata: {}, release() {} }), destroy: () => Promise.resolve() };
+    const cluster = await createCluster(["review-a", "review-b"], { provider: { ...mockProvider, drivers: [driver] } });
+    const owner = cluster.node("review-b");
+    await owner.provision();
+    const child = await owner.createReviewChat("ahp-chat:/locator-child", driver);
+    const resource = { kind: child.kind, id: child.id, instanceId: child.instanceId };
+    const session = { kind: "session", id: channel };
+    const senior = await cluster.peer("review-a", "senior");
+    const ownerReader = await cluster.peer("review-b", "senior");
+    const rule = [{ resource, include: true }];
+    const { workId } = await senior.call<{ workId: string }>("x-ahp/work/submit", { version: 1, kind: "code.review", requestKey: `child-${shape}`, input: {},
+      scope: rule, announce: rule });
+    const ownerPage = await ownerReader.call<{ items: { id: string }[] }>("x-ahp/work/list", { version: 1, session });
+    expect(ownerPage.items.map((item) => item.id)).toContain(workId);
+    if (shape === "child subscription") {
+      const page = await senior.call<{ items: { id: string }[] }>("x-ahp/work/subscribe", { version: 1, resource });
+      expect(page.items.map((item) => item.id)).toContain(workId);
+    } else if (shape === "announceTo") {
+      const page = await senior.call<{ items: { id: string }[] }>("x-ahp/work/list", { version: 1, announceTo: resource });
+      expect(page.items.map((item) => item.id)).toContain(workId);
+    }
+  });
+
   it.each([
     ["session", "x-ahp/work/list", { session: { kind: "session", id: "ahp-session:/forged" } }],
     ["resource", "x-ahp/work/subscribe", { resource: { kind: "session", id: "ahp-session:/forged" } }],
@@ -60,6 +91,58 @@ describe("public work locators through a non-owner", () => {
     const reply = await caller.request(method, { version: 1, ...params });
     expect(reply.error).toEqual({ code: -32602, message: "Request rejected" });
     expect(owner.host.sessions.getSessionSnapshot(channel)).toEqual(before);
+  });
+
+  it.each(["session", "scope", "workId"] as const)("isolates foreign namespace %s locators", async (shape) => {
+    const cluster = await createCluster(["review-a", "review-b"]);
+    await cluster.node("review-b").provision();
+    const namespaceId = "ahp-namespace:locators/foreign";
+    const hostIds = ["foreign-a", "foreign-b"] as const;
+    const ports = await Promise.all(hostIds.map(() => freePort()));
+    const endpoints = hostIds.map((hostId, index) => ({ hostId, endpoint: `ws://127.0.0.1:${String(ports[index])}/` }));
+    const membership = createExampleMembership(namespaceId, endpoints);
+    const { provider } = createExamplePersistence();
+    const storage = provider.durability;
+    if (storage === undefined) throw new Error("foreign durability missing");
+    const nodes = hostIds.map((hostId, index) => {
+      const port = ports[index];
+      const endpoint = endpoints[index]?.endpoint;
+      if (port === undefined || endpoint === undefined) throw new Error("foreign endpoint missing");
+      return createExampleNode({ hostId, mode: "distributed", namespaceId, membership,
+        storage, persistence: sharePersistence(provider), routing: { host: "127.0.0.1", port, endpoint } });
+    });
+    const publicUrls: string[] = [];
+    for (const node of nodes) {
+      onCleanup(() => node.stop());
+      const address = await node.host.start();
+      publicUrls.push(`ws://127.0.0.1:${String(address.port)}/`);
+    }
+    const foreignUrl = publicUrls[1];
+    if (foreignUrl === undefined) throw new Error("foreign public endpoint missing");
+    const foreign = await ExamplePeer.connect(foreignUrl, "senior");
+    onCleanup(() => foreign.close());
+    await foreign.initialize("foreign-owner");
+    const foreignUri = "ahp-session:/foreign-locator";
+    await foreign.call("createSession", { channel: foreignUri });
+    const resource = { kind: "session", id: foreignUri };
+    const scope = [{ resource, include: true }];
+    const { workId } = await foreign.call<{ workId: string }>("x-ahp/work/submit", { version: 1, kind: "code.review", requestKey: "foreign", input: {}, scope });
+    const localOwner = await cluster.peer("review-b", "senior");
+    const caller = await cluster.peer("review-a", shape === "scope" ? "pm" : "senior");
+    const localList = () => localOwner.call("x-ahp/work/list", { version: 1, session: { kind: "session", id: channel } });
+    const foreignList = () => foreign.call<{ items: { id: string }[] }>("x-ahp/work/list", { version: 1, session: resource });
+    const localBefore = await localList();
+    const foreignBefore = await foreignList();
+    expect(foreignBefore.items.map((item) => item.id)).toContain(workId);
+    const reply = shape === "session"
+      ? await caller.request("x-ahp/work/list", { version: 1, session: resource })
+      : shape === "scope"
+        ? await caller.request("x-ahp/work/submit", { version: 1, kind: "code.review", requestKey: "foreign-attempt", input: {}, scope })
+        : await caller.request("x-ahp/work/get", { version: 1, workId });
+    if (shape === "workId") expect(reply.result).toEqual({ version: 1, work: null });
+    else expect(reply.error).toEqual({ code: -32602, message: "Request rejected" });
+    expect(await localList()).toEqual(localBefore);
+    expect(await foreignList()).toEqual(foreignBefore);
   });
 
   it.each(["session", "scope", "workId"] as const)("refuses the retired %s locator without affecting live work", async (shape) => {
