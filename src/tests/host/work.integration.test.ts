@@ -24,9 +24,18 @@ describe("agents and work across hosts", () => {
     const result = await peer.call<{ items: unknown[] }>("x-ahp/work/subscribe", { version: 1, resource: { kind: child.kind, id: child.id, instanceId: child.instanceId } });
     expect(result.items).toEqual([]);
     expect(cluster.node("review-b").host.routingStats().links).toBe(1);
+    const ownerPeer = await cluster.peer("review-a", "senior");
+    const ownerSession = sessionUri("review");
+    const list = async (client: typeof peer, id: string): Promise<unknown[]> => (await client.call<{ items: unknown[] }>(
+      "x-ahp/work/list", { version: 1, session: { kind: "session", id } },
+    )).items;
+    const beforeOwner = await list(ownerPeer, ownerSession);
+    const beforeLocal = await list(peer, local);
     const reply = await peer.request("x-ahp/work/submit", { version: 1, kind: "code.review", requestKey: "mixed-owner", input: {},
       scope: [{ resource: { kind: child.kind, id: child.id }, include: true }, { resource: { kind: "session", id: local }, include: true }] });
     expect(reply.error).toEqual({ code: -32602, message: "Request rejected" });
+    expect(await list(ownerPeer, ownerSession)).toEqual(beforeOwner);
+    expect(await list(peer, local)).toEqual(beforeLocal);
   });
   it("H8-01 H8-04 H8-08 H5-01 lets a worker connected to one host claim and settle work owned by another", async () => {
     const cluster = await createCluster(["review-a", "review-b"]);
