@@ -248,11 +248,15 @@ export async function checkDeadline(host: DurableHost, peer: DurableWorkReposito
   assert.ok(original.status === "claimed" && original.row.lease);
   const fence = { id, session: f.ref, revision: original.row.revision, execution: original.row.lease, graphRevision: f.graph.session.graphRevision };
   await sql.query("UPDATE work_items SET lease_expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [id]);
+  const snapshot = async () => (await sql.query<{ row: unknown }>("SELECT row_to_json(w) AS row FROM work_items w WHERE id=$1", [id])).rows;
+  const before = await snapshot();
+  assert.equal(before.length, 1);
   await assert.rejects(blocked(sql, wait, (c) => c.query("SELECT id FROM work_items WHERE id=$1 FOR UPDATE", [id]),
     () => host.work.renewPrepared({ actor: f.actor, fence, leaseMs: 60000 }, yes), async () => {
       // Wait to the actual stored database deadline, including the time already spent reaching the lock barrier.
       await sql.query("SELECT pg_sleep(GREATEST(0,extract(epoch FROM lease_expires_at-clock_timestamp()))+0.01) FROM work_items WHERE id=$1", [id]);
     }), { code: "conflict" });
+  assert.deepEqual(await snapshot(), before);
   assert.equal((await host.work.get(f.ref.domainId, id))?.revision, original.row.revision);
   const candidates = (await host.work.scanCandidates(f.scan)).rows;
   const [takeover, stale] = await Promise.all([peer.claimPrepared(f.prepare(candidates, 1), yes),

@@ -253,6 +253,18 @@ export async function assertDistributedRouting(connectionString: string, schema:
       assert.deepEqual((await sql.query<{ id: string; owner_host_id: string }>(
         "SELECT w.id::text,s.owner_host_id FROM work_items w JOIN sessions s ON s.session_instance_id=w.session_instance_id WHERE w.request_key=$1", ["routing-child-scope"])).rows,
       [{ id: job.workId, owner_host_id: ownerConfig.hostId }]);
+      const getTrace = "trace:x-ahp/work/get";
+      const getFrom = events.length;
+      ingress.child.send(`hold ${getTrace}`);
+      await waitUntil(() => Promise.resolve(events.slice(getFrom).some((event) => event.event === "armed" && event.name === getTrace)), "work read trace armed");
+      await bothServing();
+      const detail = await senior.call<{ work: { id: string; status: string } | null }>("x-ahp/work/get", { version: 1, workId: job.workId });
+      assert.equal(detail.work?.id, job.workId);
+      assert.equal(detail.work.status, "queued");
+      assert.deepEqual(detail, await direct.call("x-ahp/work/get", { version: 1, workId: job.workId }));
+      ingress.child.send(`release ${getTrace}`);
+      await waitUntil(() => Promise.resolve(events.slice(getFrom).some((event) => event.event === "released" && event.name === getTrace)), "work read trace released");
+      assert.deepEqual(events.slice(getFrom).filter((event) => event.event === "forward" && event.name === getTrace).map((event) => event.hostId), [ownerConfig.hostId]);
       await direct.call("disposeSession", { channel: "ahp-session:/review" });
     });
     // DH03-10 T14: a routed snapshot precedes actions committed while its reply is held.
