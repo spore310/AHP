@@ -274,7 +274,9 @@ one additional coordination-store query per page; the PostgreSQL query can use t
 partial `sessions_owner_host_idx` but may scan non-retired session index entries.
 Each contributing host also checks its durable owned sessions against its local
 runtime catalogue and refuses the list while an owned session is missing. This
-uses pages of 64 durable rows, up to 4,096 rows per host. Root snapshots and
+uses pages of 64 durable rows, up to 4,096 rows per host. A host owning more
+than 4,096 sessions cannot serve a distributed list; the list returns JSON-RPC
+error `-32603` (`Routed request unavailable`). Root snapshots and
 count updates apply these checks too; each count refresh also requests an authorized
 complete page from each remote owner and resets the connection on failure. Routed
 lists and root snapshots read the namespace catalogue version before and after

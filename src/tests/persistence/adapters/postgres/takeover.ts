@@ -188,7 +188,20 @@ export async function assertTakeoverFencing(connectionString: string, schema: st
     assert.ok(terminated.rows.length > 0 && terminated.rows.every((row) => row.terminated), `${label} X backends terminated`);
     await until(async () => (await state()).phase === "stopped", "X host stopped after lease loss");
     assert.equal(x.child.exitCode, null, `${label} X process remains alive`);
+    await until(() => Promise.resolve(lossWriter.closed), "X closes existing connection");
+    const assertAdmissionClosed = async (stage: string): Promise<void> => {
+      await assert.rejects(ExamplePeer.connect(x.url, "senior"), (error: unknown) => {
+        // The listener can still be closing: it rejects upgrades with 503 before TCP stops listening.
+        return error instanceof Error && (error.message === "Upgrade refused with status 503"
+          || ("code" in error && error.code === "ECONNREFUSED"));
+      }, `${label} new connection refused ${stage}`);
+      const response = await lossWriter.request("ping", { channel: "ahp-root://" });
+      assert.deepEqual(response.error, { code: -1, message: "closed" }, `${label} existing connection request refused ${stage}`);
+      assert.equal(response.result, undefined);
+    };
+    await assertAdmissionClosed("before adoption");
     await until(async () => (await post(y.control, `/adopt?from=${encodeURIComponent(xConfig.hostId)}`)).status === 204, "Y adopts after lease loss");
+    await assertAdmissionClosed("after adoption");
     const adopted = await one(second);
     assert.equal(adopted.session_instance_id, prior.session_instance_id, `${label} adopted incarnation`);
     assert.equal(adopted.owner_host_id, yConfig.hostId, `${label} adopted owner`);

@@ -488,7 +488,8 @@ describe("single and replicated host lifecycle", () => {
     try {
       const [first, second] = await Promise.all([node.host.start(), node.host.start()]);
       expect(second).toEqual(first);
-      expect(await node.host.start()).toEqual(first);
+      expect(node.host.status().phase).toBe("active");
+      expect(await Promise.all([node.host.start(), node.host.start()])).toEqual([first, first]);
       const credential = timeouts.mock.calls.findIndex(([callback]) => typeof callback === "function" && callback.name === "watchCredential");
       const sweep = intervals.mock.calls.findIndex(([callback]) => typeof callback === "function" && String(callback).includes("reconcile"));
       expect(credential).toBeGreaterThanOrEqual(0);
@@ -500,6 +501,13 @@ describe("single and replicated host lifecycle", () => {
       expect(instrumented.control.workSubscriptions).toBe(1);
       expect(relayStarts).toBe(1);
       await node.host.stop();
+      await expect(node.host.start()).rejects.toThrow("AHP host cannot be started after shutdown has begun.");
+      expect(instrumented.control.acquisitions).toBe(1);
+      expect(instrumented.control.coordinationSubscriptions).toBe(1);
+      expect(instrumented.control.workSubscriptions).toBe(1);
+      expect(relayStarts).toBe(1);
+      expect(timeouts.mock.calls.filter(([callback]) => typeof callback === "function" && callback.name === "watchCredential")).toHaveLength(1);
+      expect(intervals.mock.calls.filter(([callback]) => typeof callback === "function" && String(callback).includes("reconcile"))).toHaveLength(1);
       expect(instrumented.control.releases).toBe(1);
       expect(instrumented.control.coordinationUnsubscriptions).toBe(1);
       expect(instrumented.control.workUnsubscriptions).toBe(1);

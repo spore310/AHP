@@ -277,49 +277,123 @@ describe("P10 public host protected native egress", () => {
       pending.resolve(undefined);
     }
   });
-  it("F16 retains the peer byte charge while the order gate holds protected frames", async () => {
+  it("DH06-05 bounds concurrent opens and retained output across callers", async () => {
     const diagnostics = vi.fn();
-    const f = await setup({ hostOptions: { onDiagnostic: diagnostics } });
-    const reader = await f.raw("reader");
-    await reader.initialize([channel]);
-    const record = [...f.contexts.values()].find((entry) => entry.context.actor.principal.subject === "reader");
-    const context = record === undefined ? undefined : contexts.get(record.context.connectionId);
-    if (context === undefined) throw new Error("Missing actual transport context");
-    const original = context.send.bind(context);
-    const confirmation = Promise.withResolvers<undefined>();
-    const gate = createOrderGate({ timeoutMs: 10_000, onStalled: () => {
-      context.close();
+    const f = await setup({ roles: { reader: ["discover"] }, hostOptions: {
+      transportLimits: { maxConnections: 2, maxPendingSetups: 2, maxRetainedBytes: 1_200_000 }, onDiagnostic: diagnostics,
     } });
-    context.onClose(() => {
-      gate.close();
-    });
-    let held = 0;
-    vi.spyOn(context, "send").mockImplementation((message, admission, settled) => {
-      if (!("method" in message) || message.method !== "action") return original(message, admission, settled);
-      held++;
-      gate.push("local", held, () => original(message, admission), [confirmation.promise], settled);
-      return true;
-    });
+    const attempts = await Promise.allSettled(Array.from({ length: 6 }, () => f.raw("reader")));
+    const readers = attempts.flatMap((attempt) => attempt.status === "fulfilled" ? [attempt.value] : []);
+    expect(readers).toHaveLength(2);
+    expect(attempts.filter((attempt) => attempt.status === "rejected")).toHaveLength(4);
+    for (const attempt of attempts) if (attempt.status === "rejected") expect(attempt.reason).toMatchObject({ message: "Unexpected server response: 503" });
+    expect(f.contexts.size).toBeLessThanOrEqual(2);
+    await Promise.all(readers.map((reader) => reader.initialize([channel])));
+    const pending = Promise.withResolvers<undefined>();
+    const gates: ReturnType<typeof createOrderGate>[] = [];
+    const byteSamples: number[] = [];
+    const connectionSamples: number[] = [];
+    const sample = () => {
+      byteSamples.push(f.host.status().retainedBytes);
+      connectionSamples.push(f.contexts.size);
+    };
+    for (const entry of f.contexts.values()) {
+      const context = contexts.get(entry.context.connectionId);
+      if (context === undefined) throw new Error("Missing actual transport context");
+      const original = context.send.bind(context);
+      const gate = createOrderGate({ timeoutMs: 10_000, onStalled: () => {
+        context.close();
+      } });
+      gates.push(gate);
+      context.onClose(() => {
+        gate.close();
+        sample();
+      });
+      vi.spyOn(context, "send").mockImplementation((message, admission, settled) => {
+        sample();
+        if (!("method" in message) || message.method !== "action") return original(message, admission, settled);
+        gate.push("local", 1, () => original(message, admission), [pending.promise], settled);
+        return true;
+      });
+    }
     try {
-      for (let index = 1; index <= 3; index++) {
-        await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: index,
-          action: { type: "session/titleChanged", title: `F16-${String(index)}-` + "x".repeat(900_000) } });
-        await new Promise<void>((resolve) => {
-          setImmediate(resolve);
-        });
-      }
+      await Promise.all([1, 2].map((clientSeq) => f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq,
+        action: { type: "session/titleChanged", title: `burst-${String(clientSeq)}-` + "x".repeat(450_000) } })));
       await vi.waitFor(() => {
-        expect(reader.socket.readyState).toBe(WebSocket.CLOSED);
-      }, { timeout: 1000 });
-      expect(held).toBeLessThan(3);
-      expect(reader.frames.frames.some(actionWithTitle("F16-"))).toBe(false);
-      expect(diagnostics).toHaveBeenCalledWith(expect.objectContaining({ event: "capacityExceeded", kind: "connection", limitBytes: 2 * 1024 * 1024, attemptedBytes: expect.any(Number) as number }));
+        expect(diagnostics).toHaveBeenCalledWith(expect.objectContaining({ event: "capacityExceeded", kind: "host", limitBytes: 1_200_000 }));
+      });
+      sample();
+      expect(Math.max(...byteSamples)).toBeLessThanOrEqual(1_200_000);
+      expect(Math.max(...connectionSamples)).toBeLessThanOrEqual(2);
+      expect(Math.max(...byteSamples)).toBeGreaterThan(0);
+      await vi.waitFor(() => {
+        expect(readers.some((reader) => reader.socket.readyState !== WebSocket.OPEN)).toBe(true);
+      });
+      pending.resolve(undefined);
+      for (const reader of readers) reader.socket.close();
       await vi.waitFor(() => {
         expect(f.host.status().retainedBytes).toBe(0);
+        expect(f.contexts.size).toBe(0);
       });
     } finally {
-      gate.close();
-      confirmation.resolve(undefined);
+      pending.resolve(undefined);
+      for (const gate of gates) gate.close();
+    }
+  });
+  it("F16 retains the peer byte charge while the order gate holds protected frames", async () => {
+    const unhandled: unknown[] = [];
+    const collect = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", collect);
+    try {
+      const diagnostics = vi.fn();
+      const f = await setup({ hostOptions: { onDiagnostic: diagnostics } });
+      const reader = await f.raw("reader");
+      await reader.initialize([channel]);
+      const record = [...f.contexts.values()].find((entry) => entry.context.actor.principal.subject === "reader");
+      const context = record === undefined ? undefined : contexts.get(record.context.connectionId);
+      if (context === undefined) throw new Error("Missing actual transport context");
+      const original = context.send.bind(context);
+      const confirmation = Promise.withResolvers<undefined>();
+      const gate = createOrderGate({ timeoutMs: 10_000, onStalled: () => {
+        context.close();
+      } });
+      context.onClose(() => {
+        gate.close();
+      });
+      let held = 0;
+      vi.spyOn(context, "send").mockImplementation((message, admission, settled) => {
+        if (!("method" in message) || message.method !== "action") return original(message, admission, settled);
+        held++;
+        gate.push("local", held, () => original(message, admission), [confirmation.promise], settled);
+        return true;
+      });
+      try {
+        for (let index = 1; index <= 3; index++) {
+          await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: index,
+            action: { type: "session/titleChanged", title: `F16-${String(index)}-` + "x".repeat(900_000) } });
+          await new Promise<void>((resolve) => {
+            setImmediate(resolve);
+          });
+        }
+        await vi.waitFor(() => {
+          expect(reader.socket.readyState).toBe(WebSocket.CLOSED);
+        }, { timeout: 1000 });
+        expect(held).toBeLessThan(3);
+        expect(reader.frames.frames.some(actionWithTitle("F16-"))).toBe(false);
+        expect(diagnostics).toHaveBeenCalledWith(expect.objectContaining({ event: "capacityExceeded", kind: "connection", limitBytes: 2 * 1024 * 1024, attemptedBytes: expect.any(Number) as number }));
+        await vi.waitFor(() => {
+          expect(f.host.status().retainedBytes).toBe(0);
+        });
+      } finally {
+        gate.close();
+        confirmation.resolve(undefined);
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.removeListener("unhandledRejection", collect);
     }
   });
   it.each([129, 300])("DH04-09 keeps root subscribers connected for %i visible sessions", async (count) => {

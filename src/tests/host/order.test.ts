@@ -15,6 +15,11 @@ const settle = async (): Promise<void> => {
 
 describe("order gate", () => {
   it.each(["deliver", "refuse", "timeout", "close", "overflow"] as const)("DH06-05/06 releases held bytes on %s once", async (path) => {
+    const unhandled: unknown[] = [];
+    const collect = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", collect);
     vi.useFakeTimers();
     try {
       const pending = deferred();
@@ -42,7 +47,13 @@ describe("order gate", () => {
       await settle();
       expect(settled).toHaveBeenCalledOnce();
       expect(gate.bytes()).toBe(0);
-    } finally { vi.useRealTimers(); }
+      vi.useRealTimers();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      process.removeListener("unhandledRejection", collect);
+    }
   });
   it("H6-05 releases actions from several owners in ascending order and never ahead of an unconfirmed lower value", async () => {
     const sent: (number | string)[] = [];

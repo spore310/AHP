@@ -465,10 +465,14 @@ export async function testHostCoordination(input: string): Promise<void> {
       }
       // H6-06: a lower identifier that commits late is never skipped, and arrives before the higher one.
       const late = await sql.connect();
+      let low: { seq: string; event_id: string } | undefined;
+      let high: { seq: string; event_id: string } | undefined;
       try {
         await late.query("BEGIN");
-        await late.query(insert, ["late-low", "w-3", 1]);
-        await sql.query(insert, ["early-high", "w-4", 1]);
+        low = (await late.query<{ seq: string; event_id: string }>(`${insert} RETURNING seq::text, event_id::text`, ["late-low", "w-3", 1])).rows[0];
+        high = (await sql.query<{ seq: string; event_id: string }>(`${insert} RETURNING seq::text, event_id::text`, ["early-high", "w-4", 1])).rows[0];
+        assert.ok(low && high);
+        assert.ok(BigInt(low.seq) < BigInt(high.seq), "late transaction allocated the lower event sequence");
         await sql.query("SELECT pg_notify('ahp_host_events', 'x')");
         await delay(300);
         assert.equal(marker("early-high")(seen.a).length + marker("early-high")(seen.b).length, 0);
@@ -478,6 +482,7 @@ export async function testHostCoordination(input: string): Promise<void> {
       }
       await until(() => marker("early-high")(seen.a).length === 1 && marker("early-high")(seen.b).length === 1, "held event delivered");
       for (const events of [seen.a, seen.b]) {
+        assert.deepEqual(events.filter((event) => event.kind === "late-low" || event.kind === "early-high").map((event) => event.eventId), [low.event_id, high.event_id]);
         assert.deepEqual(events.filter((event) => event.kind === "late-low" || event.kind === "early-high").map((event) => event.kind), ["late-low", "early-high"]);
         assert.equal(marker("rolled-back")(events).length, 0);
         // H6-03: stable identity per event, so a redelivery is recognisable.
