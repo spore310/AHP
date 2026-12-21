@@ -195,6 +195,35 @@ describe("P10 recipient view projections", () => {
     }
   });
 
+  it("retries a root row whose resource fence changes during authorization", async () => {
+    const entered = Promise.withResolvers<undefined>();
+    const resume = Promise.withResolvers<undefined>();
+    let hold = true;
+    const f = fixture({ resolve: async ({ resource }) => {
+      if (hold) {
+        hold = false;
+        entered.resolve(undefined);
+        await resume.promise;
+      }
+      return { route: { origin: resource, targets: [resource] } };
+    } });
+    f.add("one", true);
+    let generation = 0;
+    vi.spyOn(f.source, "captureResourceFence").mockImplementation(() => {
+      const captured = generation;
+      return () => captured === generation;
+    });
+    const catalogue = vi.spyOn(f.source, "catalogue");
+    const pending = f.views.snapshot(f.recipient, "ahp-root://");
+    await entered.promise;
+    generation++;
+    resume.resolve(undefined);
+    const proof = await pending;
+    expect(proof.current()).toBe(true);
+    expect(proof.value.state).toEqual({ agents: [], activeSessions: 1 });
+    expect(catalogue).toHaveBeenCalledTimes(2);
+  });
+
   it("F15 retries a root snapshot when a captured row is removed before its check", async () => {
     const entered = Promise.withResolvers<undefined>();
     const resume = Promise.withResolvers<undefined>();

@@ -123,7 +123,8 @@ describe("P10 public host protected native egress", () => {
     try {
       let races = 0;
       change = () => {
-        if (races++ < 3) f.registry.installPolicyExtensionEvaluator({ id: `race-${String(races)}`, revision: 1 }, () => Promise.resolve("allow"));
+        races++;
+        f.registry.installPolicyExtensionEvaluator({ id: `race-${String(races)}`, revision: 1 }, () => Promise.resolve("allow"));
       };
       route.mockClear();
       f.registry.invalidateExternal("start-race");
@@ -131,12 +132,101 @@ describe("P10 public host protected native egress", () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(route).toHaveBeenCalledTimes(3);
       expect(reader.socket.readyState).toBe(WebSocket.OPEN);
-      await vi.advanceTimersByTimeAsync(1);
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(route).toHaveBeenCalledTimes(4);
+      for (const delay of [10, 20, 40, 80, 160, 320, 640, 1000, 1000]) {
+        const before = route.mock.calls.length;
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(route).toHaveBeenCalledTimes(before);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(route).toHaveBeenCalledTimes(before + 3);
+      }
+      change = undefined;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(route).toHaveBeenCalledTimes(31);
       expect(reader.socket.readyState).toBe(WebSocket.OPEN);
       const result = await reader.request("listSessions", { channel: "ahp-root://" });
       expect(result).toMatchObject({ result: { items: [{ resource: channel }] } });
+      change = () => {
+        races++;
+        f.registry.installPolicyExtensionEvaluator({ id: `race-${String(races)}`, revision: 1 }, () => Promise.resolve("allow"));
+      };
+      f.registry.invalidateExternal("restart-race");
+      f.registry.drainInvalidations();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const before = route.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(9);
+      expect(route).toHaveBeenCalledTimes(before);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(route).toHaveBeenCalledTimes(before + 3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("keeps expiry and supersession retry timers independent", async () => {
+    let churn = false;
+    let races = 0;
+    const route = (resource: import("@authorization").ResourceRef) => {
+      if (churn) f.registry.installPolicyExtensionEvaluator({ id: `timer-race-${String(++races)}`, revision: 1 }, () => Promise.resolve("allow"));
+      return { route: { origin: resource, targets: [resource] } };
+    };
+    const f = await setup({ route });
+    const reader = await f.raw("reader");
+    await reader.initialize();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const scheduled = vi.spyOn(globalThis, "setTimeout");
+    const cleared = vi.spyOn(globalThis, "clearTimeout");
+    try {
+      await reader.request("subscribe", { channel: "ahp-root://" });
+      const expiryIndex = scheduled.mock.calls.findLastIndex((call) => typeof call[1] === "number" && call[1] > 50_000);
+      const expiry = scheduled.mock.results[expiryIndex]?.value as ReturnType<typeof setTimeout> | undefined;
+      expect(expiry).toBeDefined();
+      cleared.mockClear();
+      churn = true;
+      f.registry.invalidateExternal("start-timer-race");
+      f.registry.drainInvalidations();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(races).toBe(3);
+      expect(cleared).not.toHaveBeenCalledWith(expiry);
+      const retryIndex = scheduled.mock.calls.findLastIndex((call) => call[1] === 10);
+      const retry = scheduled.mock.results[retryIndex]?.value as ReturnType<typeof setTimeout> | undefined;
+      expect(retry).toBeDefined();
+      churn = false;
+      cleared.mockClear();
+      await reader.request("subscribe", { channel: "ahp-root://" });
+      expect(cleared).toHaveBeenCalledWith(expiry);
+      expect(cleared).not.toHaveBeenCalledWith(retry);
+    } finally {
+      scheduled.mockRestore();
+      cleared.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+  it("closes a root watcher after access is lost during repeated supersession", async () => {
+    let churn = false;
+    let races = 0;
+    const route = vi.fn((resource: import("@authorization").ResourceRef) => {
+      if (churn) f.registry.installPolicyExtensionEvaluator({ id: `lost-race-${String(++races)}`, revision: 1 }, () => Promise.resolve("allow"));
+      return { route: { origin: resource, targets: [resource] } };
+    });
+    const f = await setup({ route });
+    const reader = await f.raw("reader");
+    await reader.initialize(["ahp-root://"]);
+    const scope = f.host.sessions.authorization?.getResource(channel);
+    if (scope === undefined) throw new Error("Missing fixture resource");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      churn = true;
+      f.registry.invalidateExternal("start-lost-race");
+      f.registry.drainInvalidations();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(races).toBe(3);
+      expect(f.registry.removeBinding({ bindingId: "fixture-grant-reader", scope, revision: 1 })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(reader.socket.readyState).toBe(WebSocket.OPEN);
+      churn = false;
+      await vi.advanceTimersByTimeAsync(20);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(reader.socket.readyState).not.toBe(WebSocket.OPEN);
     } finally {
       vi.useRealTimers();
     }

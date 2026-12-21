@@ -188,9 +188,11 @@ export function createResourceViews(options: ResourceViewOptions, source: Resour
         const cached = previous?.get(key);
         let rowProof = cached?.fingerprint === fingerprint && cached.proof.current() ? cached.proof : undefined;
         if (rowProof === undefined) {
+          const owned = source.captureResourceFence(row.resource);
           const stamp = await authorize(recipient, row);
           if (!pending()) return deny();
-          if (stamp !== undefined) rowProof = makeProof(recipient, null, [stamp], () => true, source.captureResourceFence(row.resource), [row.resource]);
+          if (!owned()) throw new SupersededCatalogue();
+          if (stamp !== undefined) rowProof = makeProof(recipient, null, [stamp], () => true, owned, [row.resource]);
         }
         if (rowProof !== undefined) {
           if (rows.length >= 1024) throw new ResourceViewListError("budget");
