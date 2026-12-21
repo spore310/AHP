@@ -1,7 +1,7 @@
 import { ACTION_TYPE_SESSION_READY, ACTION_TYPE_SESSION_META_CHANGED, ACTION_TYPE_SESSION_SERVER_TOOLS_CHANGED, ACTION_TYPE_SESSION_ACTIVE_CLIENT_SET, ACTION_TYPE_SESSION_ACTIVE_CLIENT_REMOVED, ACTION_TYPE_SESSION_TITLE_CHANGED, ACTION_TYPE_SESSION_IS_READ_CHANGED, ACTION_TYPE_SESSION_IS_ARCHIVED_CHANGED, ACTION_TYPE_SESSION_CREATION_FAILED } from "@sessions/constants";
 import { describe, expect, it, vi } from "vitest";
 import { sessionReducer, rootReducer, type SessionAction, type SessionState } from "@microsoft/agent-host-protocol";
-import { ACTION_TYPE_ROOT_ACTIVE_SESSIONS_CHANGED, SESSION_LIFECYCLE_CREATING, SESSION_STATUS_IDLE } from "@sessions/constants";
+import { ACTION_TYPE_ROOT_ACTIVE_SESSIONS_CHANGED, SESSION_LIFECYCLE_CREATING, SESSION_STATUS_IDLE, idleSessionStatus } from "@sessions/constants";
 import { createReferenceAuthorizer, type ResourceRef } from "@authorization";
 import { createPolicyFactory } from "@authorization/policies";
 import { createResourceViews, projectSessionView, projectSessionViewAction, type ResourceViewRecipient, type ResourceViewOptions } from "@sessions/views";
@@ -21,8 +21,8 @@ const fixture = (options: { reveal?: boolean; challenge?: boolean; admitted?: bo
   registry.installAdmission({ sessionType, providerId: "provider-canary" });
   const records = new Map<string, { resource: ResourceRef; sessionType: typeof sessionType; providerId: string; state: SessionState }>();
   let revision = 0;
-  const add = (id: string, granted: boolean) => {
-    const resource = { domainId: "local", kind: "session", id: "ahp-session:/" + id, instanceId: String(++revision) };
+  const add = (id: string, granted: boolean, kind = "session") => {
+    const resource = { domainId: "local", kind, id: "ahp-session:/" + id, instanceId: String(++revision) };
     const route = { origin: resource, targets: [resource] };
     registry.installResource({ resource, route, owner: actor.principal, externalAuthority: "none", admission: { sessionType, providerId: "provider-canary" } });
     if (granted) registry.installBinding({ id, actor, scope: resource, policies: [policy], roles: [], revision: 1, authority: { kind: "host-policy", policy } });
@@ -41,7 +41,7 @@ const fixture = (options: { reveal?: boolean; challenge?: boolean; admitted?: bo
     catalogue: () => {
       const captured = revision;
       return { fromSeq: captured, current: () => captured === revision, rows: [...records.values()].map((record) => ({ ...record,
-        summary: { resource: record.resource.id, provider: record.providerId, title: record.state.title, status: SESSION_STATUS_IDLE, createdAt: "2026-01-01T00:00:00Z", modifiedAt: "2026-01-01T00:00:00Z" } })) };
+        summary: { resource: record.resource.id, provider: record.providerId, title: record.state.title, status: record.state.status, createdAt: "2026-01-01T00:00:00Z", modifiedAt: "2026-01-01T00:00:00Z" } })) };
     },
   };
   const recipient: ResourceViewRecipient = { actor: context, signal: new AbortController().signal, current: () => true, fence: () => true };
@@ -55,10 +55,193 @@ const fixture = (options: { reveal?: boolean; challenge?: boolean; admitted?: bo
     records.delete(id);
     revision++;
   };
-  return { registry, views, recipient, source, records, add, remove, evaluate, actor, policy };
+  return { registry, views, recipient, source, records, add, remove, evaluate, actor, policy, policies, sessionType };
 };
 
 describe("P10 recipient view projections", () => {
+  it("equally refuses expiry pruning in cached and fresh catalogues", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const cached = fixture();
+    const fresh = fixture();
+    try {
+      for (const f of [cached, fresh]) {
+        f.add("visible", true);
+        const expiring = f.add("expiring", false);
+        f.registry.installBinding({ id: "expiring", actor: f.actor, scope: expiring.resource, policies: [f.policy], roles: [], revision: 1,
+          authority: { kind: "host-policy", policy: f.policy }, expiresAt: new Date(Date.now() + 1000).toISOString() });
+      }
+      await cached.views.snapshot(cached.recipient, "ahp-root://");
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(cached.views.catalogue(cached.recipient)).rejects.toThrow("Protected view unavailable");
+      await expect(fresh.views.catalogue(fresh.recipient)).rejects.toThrow("Protected view unavailable");
+      const cachedSnapshot = await cached.views.snapshot(cached.recipient, "ahp-root://");
+      const freshSnapshot = await fresh.views.snapshot(fresh.recipient, "ahp-root://");
+      expect(cachedSnapshot.value.state).toEqual({ agents: [], activeSessions: 1 });
+      expect(cachedSnapshot.stamps.map((stamp) => stamp.authority.route.origin.id)).toEqual(["ahp-session:/visible"]);
+      expect(freshSnapshot.value.state).toEqual(cachedSnapshot.value.state);
+      expect(freshSnapshot.stamps.map((stamp) => stamp.authority.route.origin.id)).toEqual(["ahp-session:/visible"]);
+    } finally {
+      cached.views.forget(cached.recipient);
+      fresh.views.forget(fresh.recipient);
+      cached.views.dispose();
+      fresh.views.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([0x5eed1234, 0x12345678, 0xc0ffee])("differentially checks randomized cached root rows (seed %i)", async (initialSeed) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const f = fixture({ measure: true });
+    const oracle = createResourceViews({ registry: f.registry, policies: f.policies, admitted: [f.policy],
+      resolve: ({ resource }) => ({ route: { origin: resource, targets: [resource] } }) }, f.source);
+    const recipients = ["reader", "reader-two", "reader-three"].map((subject) => ({ ...f.recipient,
+      actor: { ...f.recipient.actor, connectionId: subject, actor: { ...f.actor, principal: { ...f.actor.principal, subject } } } }));
+    let seed = initialSeed;
+    const next = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+    const choose = <T>(values: readonly T[]): T => {
+      const value = values[(next() >>> 8) % values.length];
+      if (value === undefined) throw new Error("Empty random choice");
+      return value;
+    };
+    let cachedCalls = 0;
+    let oracleCalls = 0;
+    let refreshes = 0;
+    let refusals = 0;
+    let directRemovals = 0;
+    let parentRemovals = 0;
+    let expiries = 0;
+    let parentIndex = 0;
+    let serial = 0;
+    const parentActor = { kind: "user" as const, principal: { domainId: "local", subject: "delegator" } };
+    const parents = ["parent-a", "parent-b"].map((id) => {
+      const resource = { domainId: "local", kind: "session", id: `ahp-session:/${id}`, instanceId: id };
+      f.registry.installResource({ resource, route: { origin: resource, targets: [resource] }, owner: f.actor.principal, externalAuthority: "none" });
+      return resource;
+    });
+    try {
+      for (let i = 0; i < 39; i++) f.add(`random-${String(i)}`, i % 2 === 0);
+      const moving = f.add("moving", true, "document");
+      if (f.evaluate === undefined) throw new Error("Missing authorization spy");
+      for (let step = 0; step < 320; step++) {
+        const record = choose([...f.records.values()].filter((entry) => entry !== moving));
+        const recipient = choose(recipients);
+        switch (step % 10) {
+          case 0: {
+            const id = `direct-${String(serial++)}`;
+            f.registry.installBinding({ id, actor: recipient.actor.actor, scope: record.resource, policies: [f.policy], roles: [], revision: 1,
+              authority: { kind: "host-policy", policy: f.policy }, expiresAt: new Date(Date.now() + 2000).toISOString() });
+            break;
+          }
+          case 1: {
+            const existing = [...f.records.values()].filter((entry) => entry !== moving)
+              .flatMap((entry) => recipients.flatMap((target) => f.registry.readBindings({ actor: target.actor.actor, scope: entry.resource }).bindings))
+              .filter((binding) => binding.authority.kind === "host-policy");
+            if (existing.length > 0) {
+              const binding = choose(existing);
+              expect(f.registry.removeBinding({ bindingId: binding.id, scope: binding.scope, revision: binding.revision })).toBe(true);
+              directRemovals++;
+            }
+            break;
+          }
+          case 2: {
+            const id = `delegated-${String(serial++)}`;
+            f.registry.installBinding({ id, actor: parentActor, scope: record.resource, policies: [f.policy], roles: [], revision: 1, authority: { kind: "host-policy", policy: f.policy } });
+            f.registry.installBinding({ id: `${id}-child`, actor: recipient.actor.actor, scope: record.resource, policies: [f.policy], roles: [], revision: 1,
+              authority: { kind: "delegation", issuer: parentActor, parentGrantId: id } });
+            break;
+          }
+          case 3: {
+            const existing = [...f.records.values()].flatMap((entry) => f.registry.readBindings({ actor: parentActor, scope: entry.resource }).bindings);
+            if (existing.length > 0) {
+              const parent = choose(existing);
+              expect(f.registry.removeBinding({ bindingId: parent.id, scope: parent.scope, revision: parent.revision })).toBe(true);
+              parentRemovals++;
+            }
+            break;
+          }
+          case 4:
+            if (step === 304) f.registry.installPolicyExtensionEvaluator(f.policy, () => "allow");
+            else f.registry.installAdmission({ sessionType: f.sessionType, providerId: "provider-canary" });
+            break;
+          case 5:
+            record.state.title = `updated-${String(serial++)}`;
+            record.state.status = idleSessionStatus(((next() >>> 8) & 1) === 0, false);
+            break;
+          case 6:
+            f.remove(record.resource.id);
+            f.add(`created-${String(serial++)}`, false);
+            break;
+          case 7:
+            parentIndex = 1 - parentIndex;
+            f.registry.installResource({ resource: moving.resource, route: { origin: moving.resource, targets: [moving.resource] }, owner: f.actor.principal,
+              externalAuthority: "none", admission: { sessionType: f.sessionType, providerId: "provider-canary" }, grantParent: parents[parentIndex] });
+            break;
+          case 8:
+            expiries += [...f.records.values()].flatMap((entry) => recipients.flatMap((target) => f.registry.readBindings({ actor: target.actor.actor, scope: entry.resource }).bindings))
+              .filter((binding) => binding.expiresAt !== undefined && Date.parse(binding.expiresAt) <= Date.now() + 1000).length;
+            await vi.advanceTimersByTimeAsync(1000);
+            // Expiry pruning mutates the registry on its first read. Settle it once
+            // before comparing both views against the same authority state.
+            f.registry.readBindings({ actor: recipient.actor.actor, scope: record.resource });
+            break;
+          case 9:
+            break;
+        }
+        const first = next() % recipients.length;
+        for (const target of [...recipients.slice(first), ...recipients.slice(0, first)]) {
+          const context = `seed=${String(initialSeed)} step=${String(step)} operation=${String(step % 10)} recipient=${target.actor.connectionId}`;
+          oracle.clearRows(target);
+          const stable = f.registry.captureFence();
+          const run = async (view: typeof f.views) => {
+            f.evaluate?.mockClear();
+            const outcome = await view.snapshot(target, "ahp-root://").then((proof) => ({ proof }), (error: unknown) => ({ error }));
+            return { outcome, calls: f.evaluate?.mock.calls.length ?? 0 };
+          };
+          const firstRun = await run(step % 2 === 0 ? f.views : oracle);
+          const secondRun = await run(step % 2 === 0 ? oracle : f.views);
+          const { outcome: cached, calls: cachedCount } = step % 2 === 0 ? firstRun : secondRun;
+          const { outcome: fresh, calls: freshCount } = step % 2 === 0 ? secondRun : firstRun;
+          expect(stable(), context).toBe(true);
+          if ("error" in fresh || "error" in cached) {
+            expect(cached, context).toHaveProperty("error");
+            expect(fresh, context).toHaveProperty("error");
+            if (!("error" in cached) || !("error" in fresh)) throw new Error(context);
+            expect(String(cached.error), context).toBe(String(fresh.error));
+            refusals++;
+          } else {
+            expect(cached.proof.value.state, context).toEqual(fresh.proof.value.state);
+            const cachedRows = cached.proof.stamps.map((stamp) => stamp.authority.route.origin.id).sort();
+            expect(cachedRows, context).toEqual(fresh.proof.stamps.map((stamp) => stamp.authority.route.origin.id).sort());
+            if (target.actor.connectionId === "reader") expect(cachedRows, context).toContain(moving.resource.id);
+          }
+          expect(cachedCount, context).toBeLessThanOrEqual(freshCount);
+          cachedCalls += cachedCount;
+          oracleCalls += freshCount;
+          refreshes++;
+        }
+      }
+      expect(directRemovals).toBeGreaterThan(0);
+      expect(parentRemovals).toBeGreaterThan(0);
+      expect(expiries).toBeGreaterThan(0);
+      expect(cachedCalls).toBeLessThan(oracleCalls);
+      console.log(`root cache differential seed=${String(initialSeed)} steps=320 mismatches=0 refusals=${String(refusals)} refreshes=${String(refreshes)} avg cached=${(cachedCalls / refreshes).toFixed(2)} uncached=${(oracleCalls / refreshes).toFixed(2)}`);
+    } finally {
+      for (const recipient of recipients) {
+        f.views.forget(recipient);
+        oracle.forget(recipient);
+      }
+      f.views.dispose();
+      oracle.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+      vi.useRealTimers();
+    }
+  }, 180_000);
   it.each([300, 1000])("F18 measures root refresh for %i visible sessions", async (count) => {
     const f = fixture({ measure: true });
     for (let i = 0; i < count; i++) f.add(`measure-${String(i)}`, true);
