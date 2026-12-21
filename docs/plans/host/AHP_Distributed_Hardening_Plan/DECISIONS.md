@@ -75,6 +75,16 @@ The independent P00 reviewer requested explicit initial/promotion acknowledgemen
 - **P05 sample authorization (user).** "for the sake of testing you may construct a sample project to test code in a temp folder". The sample was built in `.temp/dh05-sample` and ported to committed fixtures.
 - **P05 carry (user).** "Close 03, 05, 08, 09 now; 07 goes to P06". DH05-07 remains open for fresh grant and stale-writer refusal (T40).
 
+## P06 decisions
+
+- User: "Add a database counter now (migration 0006)". Protocol 3 requires stopping old hosts, then migrating 0006.
+- User: "Optimise now (cache unchanged rows)".
+- User: "Do the per-session freshness redesign now". This reverses the P04 rejection of Design B; unrelated scoped authorization stamps remain valid.
+- User: "Never cache them (recommended)" — external-check denials.
+- User: "Retry, then schedule another refresh (recommended)" — repeated refresh races.
+- User: "make a note to close the specific gaps now but carry over the rest in the relavant remaining slices in a docs or odds so that we can continue this later". P06 follow-up closes the identified single-case gaps; remaining proof and F21 go to P07/P08/P09 as mapped in the [P06 handoff](handoffs/P06.md).
+- **Sequence allocation, plan default (CONTRACTS §8):** distributed mode refuses all custom allocation; no verifiable shared capability exists. The approved shared allocator case is out of scope by design. DH06-07 stays OPEN because its acceptance proof explicitly requires that case.
+
 ## Rejected shortcuts
 
 - One namespace secret shared as every host identity, wildcard admission or client-selected owner addresses.

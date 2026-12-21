@@ -1,6 +1,6 @@
 # Agent Hosting Protocol — distributed hardening plan
 
-**P01 verified. P02 partial. P03 partial (DH03-03, 05, 06, 07, 09 open). P04 is partial: DH04-01, 03, 04 and 07 pass; DH04-02, 05, 06, 08, 09 and 10 retain proof gaps despite process and router-level evidence. The open P03 and P04 gaps are carried to P09 by user decision. DH02-07 root-catalogue cursors are covered; P05 is PARTIAL only because DH05-07 remains open and is carried to P06; all other DH05 rows pass. P06 is next.** [Execution handoff](HANDOFF.md) and [acceptance ledger](ACCEPTANCE.md). The original delivery manifest describes the package as received.
+**P01 verified. P02 partial. P03 partial (DH03-03, 05, 06, 07, 09 open). P04 is partial: DH04-01, 03, 04 and 07 pass; DH04-02, 05, 06, 08, 09 and 10 retain proof gaps despite process and router-level evidence. The open P03 and P04 gaps are carried to P09 by user decision. DH02-07 root-catalogue cursors are covered; P05 is PARTIAL only because DH05-07 remains open and is carried to P06; all other DH05 rows pass. P06 is done-partial: all DH06 rows remain OPEN, with the P06 follow-up pending and remaining elements carried to P07/P08/P09; P07 is next.** [Execution handoff](HANDOFF.md) and [acceptance ledger](ACCEPTANCE.md). The original delivery manifest describes the package as received.
 
 **Reviewed repository:** [spore310/AHP](https://github.com/spore310/AHP).  
 **Branch:** `feature/ahp-v1`. **Pinned source:** [`6e9aab27a6ebc315b017558954d0c59eb533ea0f`](https://github.com/spore310/AHP/commit/6e9aab27a6ebc315b017558954d0c59eb533ea0f).  
