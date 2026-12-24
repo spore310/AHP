@@ -5,6 +5,44 @@ import { channel, clientTool, demoProof, selector } from "../../../examples/adva
 import { createCluster, eventually, onCleanup } from "./cluster";
 
 describe("tools across hosts", () => {
+  it("DH07-05 retains remote execution accounting after the caller disconnects", async () => {
+    const cluster = await createCluster(["review-a", "review-b"]);
+    const owner = cluster.node("review-b");
+    await owner.provision();
+    const connect = async (hostId: string, subject: string): Promise<ToolClient> => {
+      const transport = await WebSocketTransport.connect(cluster.url(hostId), { protocols: `demo-${subject}` });
+      const client = await connectToolClient({ transport, ownership: "owned" }, { clientId: `${subject}@${hostId}`, protocolVersions: ["1.0.0"] });
+      onCleanup(() => client.shutdown());
+      return client;
+    };
+    const executor = await connect("review-a", "junior");
+    const caller = await connect("review-a", "senior");
+    await executor.connection.protocol.subscribe(channel);
+    owner.allowClientExecutor("junior", clientTool);
+    const started = Promise.withResolvers<undefined>();
+    const finish = Promise.withResolvers<{ value: string }>();
+    await executor.joinSession(channel, [{ definition: clientTool, execute: () => {
+      started.resolve(undefined);
+      return finish.promise;
+    } }]);
+    await caller.connection.protocol.subscribe(channel);
+    const receipt = await caller.dispatchTool(channel, selector(clientTool), {});
+    if (receipt.status !== "challenge-required") throw new Error("expected a challenge");
+    const resumed = await caller.resumeTool(receipt.continuationId, demoProof);
+    expect(resumed.status).toBe("accepted");
+    try {
+      await started.promise;
+      expect(owner.host.toolExecutionStats().active).toBe(1);
+      await caller.shutdown();
+      await eventually(() => owner.host.toolExecutionStats().draining > 0 ? true : undefined, "remote execution draining", 1_000);
+      expect(owner.host.toolExecutionStats()).toMatchObject({ active: 1, draining: 1 });
+      const failure = await owner.host.stop().then(() => undefined, (error: unknown) => error);
+      expect(failure).toBeInstanceOf(AggregateError);
+      expect(String((failure as AggregateError).errors)).toContain("1 unresolved provider or remote tool execution(s).");
+    } finally {
+      finish.resolve({ value: "late result" });
+    }
+  }, 20_000);
   it("H8-06 H8-07 H6-11 runs a client-executed tool whose caller, executor and session owner are on different hosts", async () => {
     const cluster = await createCluster(["review-a", "review-b", "review-c"]);
     const owner = cluster.node("review-a");

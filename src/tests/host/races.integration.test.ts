@@ -854,6 +854,72 @@ describe("delivery races", () => {
     refresh?.release();
   }, 15_000);
 
+  it.each(["control", "withdrawn"] as const)("DH07-05 remote held executor completion hint: %s", async (scenario) => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const { gates, armed } = gatesFor();
+    const owner = await cluster.start("review-b");
+    const ingress = await cluster.start("review-a", { routing: routingFor(cluster, "review-a", { connect: gatedLinks(gates) }) });
+    armed();
+    onCleanup(() => {
+      refreshBarrier.wait = undefined;
+      refreshBarrier.subject = "observer";
+      return Promise.resolve();
+    });
+    await owner.provision();
+    const beta = sessionUri("completion-gate");
+    const local = await cluster.peer("review-a", "senior", "completion-local");
+    await local.call("createSession", { channel: beta });
+    await local.call("subscribe", { channel: beta });
+    const writer = await cluster.peer("review-b", "senior", "completion-writer");
+    await writer.call("subscribe", { channel });
+    const worker = await cluster.peer("review-b", "junior", "completion-worker");
+    const { agentId } = await worker.call<{ agentId: string }>("x-ahp/agents/register", { version: 1, agentKey: reviewWorkerKey });
+    const watcher = await cluster.peer("review-a", "senior", "completion-watcher");
+    await watcher.call("subscribe", { channel });
+    await watcher.call("subscribe", { channel: beta });
+    const resource = { kind: "session", id: channel };
+    await watcher.call("x-ahp/work/subscribe", { version: 1, resource });
+    const work = owner.host.work;
+    if (!work) throw new Error("Work service unavailable");
+    const caller = { context: owner.connection("senior").context, signal: new AbortController().signal, isCurrent: () => true };
+    const job = await work.submit(caller, { kind: "code.review", requestKey: "held-executor-completion", input: {}, targetAgentId: agentId,
+      scope: [{ resource, include: true }], announce: [{ resource, include: true }] });
+    const claimed = await worker.call<{ status: string; lease: { workId: string; attempt: number; leaseToken: string } }>("x-ahp/work/claim", { version: 1, session: resource });
+    expect(claimed.status).toBe("claimed");
+    expect(claimed.lease.workId).toBe(job.id);
+    const hints = () => watcher.frames.filter((frame) => frame.method === "x-ahp/work/changed" && frame.params?.workId === job.id);
+    await eventually(() => hints().length >= 2 ? true : undefined, "initial work hints");
+    const initialHints = hints().length;
+    const hold = gates.hold("reply:x-ahp-host/sync");
+    local.notify("dispatchAction", title(beta, "Hold completion ingress"));
+    await hold.reached;
+    writer.notify("dispatchAction", title(channel, "Hold completion stream"));
+    await sawTitle(writer, channel, "Hold completion stream");
+    await eventually(() => ingress.host.routingStats().held > 1 ? true : undefined, "remote stream held");
+    const { workId, attempt, leaseToken } = claimed.lease;
+    expect(await worker.call("x-ahp/work/complete", { version: 1, workId, attempt, leaseToken, result: { value: "completion-output-canary" } })).toBeNull();
+    await eventually(() => ingress.host.routingStats().held > 2 ? true : undefined, "completion hint held");
+    expect(hints()).toHaveLength(initialHints);
+    let refresh: ReturnType<typeof gates.hold> | undefined;
+    if (scenario === "withdrawn") {
+      refresh = gates.hold("completion-refresh");
+      refreshBarrier.subject = "senior";
+      refreshBarrier.wait = () => gates.pass("completion-refresh");
+      expect(owner.registry.removeBinding({ bindingId: "demo-senior", scope: owner.origin(), revision: 1 })).toBe(true);
+      await refresh.reached;
+    }
+    hold.release();
+    await eventually(() => ingress.host.routingStats().held === 0 ? true : undefined, "completion gate settled");
+    if (scenario === "control") await eventually(() => hints().length === initialHints + 1 ? true : undefined, "completion hint delivered");
+    expect(hints()).toHaveLength(initialHints + (scenario === "control" ? 1 : 0));
+    refreshBarrier.wait = undefined;
+    refresh?.release();
+    const detail = await watcher.request("x-ahp/work/get", { version: 1, workId: job.id });
+    if (scenario === "control") expect(detail.result).toMatchObject({ work: { status: "completed", result: { value: "completion-output-canary" } } });
+    else if (detail.result === undefined) expect(detail.error).toBeDefined();
+    else expect(detail.result).toMatchObject({ work: null });
+  }, 15_000);
+
   it("DH02-05 sends a local subscribe reply before an action committed while its snapshot is held", async () => {
     const cluster = await phase("create cluster", createCluster(["review-a"], {}, false));
     const { gates, armed } = gatesFor();
