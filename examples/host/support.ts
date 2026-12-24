@@ -75,6 +75,8 @@ export interface ExampleNodeOptions {
   readonly provider?: import("@sessions").SessionProvider;
   readonly onDiagnostic?: (event: string) => void;
   readonly authzCaps?: number;
+  /** Enable the example's existing backup worker registration for multi-agent tests. */
+  readonly secondAgent?: boolean;
 }
 
 /** One example review host configured for a multi-host topology. */
@@ -87,6 +89,7 @@ export const createExampleNode = (options: ExampleNodeOptions) => {
     ...(options.reviewSubjects && { reviewSubjects: options.reviewSubjects }),
     ...(options.onDiagnostic && { onDiagnostic: options.onDiagnostic }),
     ...(options.authzCaps === undefined ? {} : { authzCaps: options.authzCaps }),
+    ...(options.secondAgent ? { capacityDemo: { leaseMs: 60_000, configuration: {} } } : {}),
     provider: options.provider ?? mockProvider,
     persistence: options.persistence,
     autoGrant: true,
