@@ -10,6 +10,20 @@ import { createGates, gatedLinks, instrumentStorage } from "./instrument";
 // Keep the real view service and pause only the observer's refresh snapshot when a test arms it.
 const refreshBarrier = vi.hoisted(() => ({ wait: undefined as (() => Promise<void>) | undefined, after: undefined as (() => Promise<void>) | undefined, listAfter: undefined as (() => Promise<void>) | undefined, subject: "observer" }));
 const workReceipts = vi.hoisted(() => ({ target: "", releases: 0 }));
+const toolStatusBarrier = vi.hoisted(() => ({ wait: undefined as (() => Promise<void>) | undefined }));
+vi.mock("@websocket/helpers/ahp/helpers/toolProtocol", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@websocket/helpers/ahp/helpers/toolProtocol")>();
+  return { ...original, createPrivateToolProtocol: (...args: Parameters<typeof original.createPrivateToolProtocol>) => {
+    const protocol = original.createPrivateToolProtocol(...args);
+    const status = protocol.handlers["x-ahp/tools/status"];
+    if (!status) throw new Error("Missing tool status handler");
+    return { ...protocol, handlers: { ...protocol.handlers, "x-ahp/tools/status": async (...input: Parameters<typeof status>) => {
+      const result = await status(...input);
+      if (typeof result === "object" && result !== null && "status" in result && result.status === "completed") await toolStatusBarrier.wait?.();
+      return result;
+    } } };
+  } };
+});
 const staleCatalogue = vi.hoisted(() => ({ enabled: false, attempts: 0, recovered: 0, view: undefined as object | undefined }));
 vi.mock("@work/helpers/views", async (importOriginal) => {
   const original = await importOriginal<typeof import("@work/helpers/views")>();
@@ -918,6 +932,68 @@ describe("delivery races", () => {
     if (scenario === "control") expect(detail.result).toMatchObject({ work: { status: "completed", result: { value: "completion-output-canary" } } });
     else if (detail.result === undefined) expect(detail.error).toBeDefined();
     else expect(detail.result).toMatchObject({ work: null });
+  }, 15_000);
+
+  it.each(["before-admission", "after-admission"] as const)("DH07-05 tool result withdrawal %s", async (ordering) => {
+    const cluster = await createCluster(["review-a", "review-b"], {}, false);
+    const { gates, armed } = gatesFor();
+    const owner = await cluster.start("review-b");
+    await cluster.start("review-a", { routing: routingFor(cluster, "review-a", { connect: gatedLinks(gates) }) });
+    armed();
+    onCleanup(() => {
+      refreshBarrier.wait = undefined;
+      refreshBarrier.subject = "observer";
+      toolStatusBarrier.wait = undefined;
+      return Promise.resolve();
+    });
+    await owner.provision();
+    const caller = await cluster.peer("review-a", "senior", "status-caller");
+    const executor = await cluster.peer("review-b", "junior", "status-executor");
+    owner.allowClientExecutor("junior", clientTool);
+    for (const peer of [caller, executor]) {
+      await peer.call("x-ahp/tools/capabilities", { version: 1 });
+      await peer.call("subscribe", { channel });
+    }
+    const assigned = await executor.call<{ viewRevision: string }>("x-ahp/tools/assigned", { version: 1, channel });
+    await executor.call("x-ahp/tools/advertise", { version: 1, channel, viewRevision: assigned.viewRevision, contracts: [selector(clientTool)] });
+    const receipt = await caller.call<{ status: string; callId: string; continuationId: string }>("x-ahp/tools/dispatch", { version: 1, channel, contract: selector(clientTool), input: {} });
+    expect(receipt.status).toBe("challenge-required");
+    expect(await caller.call("x-ahp/tools/resume", { version: 1, continuationId: receipt.continuationId, proofRef: demoProof })).toMatchObject({ status: "accepted" });
+    await eventually(() => executor.frames.some((frame) => frame.method === "x-ahp/tools/invoke") ? true : undefined, "tool invocation");
+    const params = executor.frames.find((frame) => frame.method === "x-ahp/tools/invoke")?.params;
+    if (!params) throw new Error("Missing invocation");
+    const { input, ...correlation } = params;
+    expect(input).toEqual({});
+    executor.notify("x-ahp/tools/complete", { ...correlation, output: { value: "admitted-result-canary" } });
+    await eventually(async () => {
+      const reply = await caller.call<{ status: string }>("x-ahp/tools/status", { version: 1, callId: receipt.callId });
+      return reply.status === "completed" ? true : undefined;
+    }, "tool completed");
+    const hold = gates.hold(ordering === "before-admission" ? "status-before-admission" : "reply:x-ahp/tools/status");
+    if (ordering === "before-admission") toolStatusBarrier.wait = () => gates.pass("status-before-admission");
+    const pending = caller.request("x-ahp/tools/status", { version: 1, callId: receipt.callId });
+    await hold.reached;
+    const refresh = gates.hold("status-refresh");
+    refreshBarrier.subject = "senior";
+    refreshBarrier.wait = () => gates.pass("status-refresh");
+    expect(owner.registry.removeBinding({ bindingId: "demo-senior", scope: owner.origin(), revision: 1 })).toBe(true);
+    await refresh.reached;
+    hold.release();
+    const reply = await pending;
+    if (ordering === "after-admission") {
+      expect(reply.result).toMatchObject({ status: "completed", output: { value: "admitted-result-canary" } });
+      expect(caller.frames.filter((frame) => frame.id === reply.id && JSON.stringify(frame).includes("admitted-result-canary"))).toHaveLength(1);
+    } else {
+      expect(reply.result).toBeUndefined();
+      expect(reply.error).toBeDefined();
+      expect(caller.frames.filter((frame) => frame.id === reply.id && JSON.stringify(frame).includes("admitted-result-canary"))).toHaveLength(0);
+    }
+    toolStatusBarrier.wait = undefined;
+    refreshBarrier.wait = undefined;
+    refresh.release();
+    const next = await caller.request("x-ahp/tools/status", { version: 1, callId: receipt.callId });
+    if (next.result === undefined) expect(next.error).toBeDefined();
+    else expect(next.result).toEqual({ version: 1, status: "unavailable" });
   }, 15_000);
 
   it("DH02-05 sends a local subscribe reply before an action committed while its snapshot is held", async () => {
