@@ -21,6 +21,7 @@ import { assertDistributedRouting } from "./routing";
 import { assertHorizontalScaling, assertReplicatedScaling, assertScaleSequence } from "./scaling";
 import { assertCredentialRotation, assertDroppedMembershipHints } from "./rotation";
 import { assertTakeoverFencing } from "./takeover";
+import { assertWorkAuthorityFencing, assertWorkClaims } from "./workClaims";
 
 const migrations = ["0001_session_tool_baseline", "0002_agent_work", "0003_durable_session_resources", "0004_work_policy_scheduling", "0005_host_coordination", "0006_catalogue_version"];
 const namespaceId = "ahp-namespace:conformance/sql";
@@ -72,6 +73,8 @@ export async function testHostCoordination(input: string): Promise<void> {
     await assertDroppedMembershipHints(base.href, await createSchema(), namespaceId);
     await assertCredentialRotation(base.href, await createSchema(), namespaceId);
     await assertTakeoverFencing(base.href, await createSchema(), namespaceId);
+    await assertWorkClaims(base.href, await createSchema(), namespaceId);
+    await assertWorkAuthorityFencing(base.href, await createSchema(), namespaceId, await createSchema());
     // Application-owned grants and registrations live beyond any one sender database connection.
     {
       const schema = await createSchema();
