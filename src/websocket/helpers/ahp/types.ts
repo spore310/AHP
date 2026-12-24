@@ -1,12 +1,14 @@
-import type { ServerToolBrokerOptions } from "@toolExecution/server";
+import type { ServerToolBrokerOptions } from "@tool/server";
 import type { Snapshot } from "@microsoft/agent-host-protocol";
 import { z } from "zod";
+import type { ResourceRef, TrustedRequestContext } from "@authorization";
+import type { ParsedClientSessionAction } from "@sessions/helpers/actions";
 
 import type { AgentDirectory } from "@agents";
-import type { ClientToolBrokerOptions } from "@toolExecution/helpers/client/helpers/broker";
-import type { ResourceViewOptions } from "@toolExecution/helpers/views";
+import type { ClientToolBrokerOptions } from "@tool/helpers/execution/helpers/remote";
+import type { ResourceViewOptions } from "@sessions/views";
 import type { JsonRpcMessage } from "@jsonrpc";
-import type { SessionOwnerLookup, SessionOwnerRegistry, WorkService } from "@work";
+import type { SessionOwnerRegistry, WorkReadPort } from "@work";
 import type { WebSocketConnectionContext } from "../../types";
 import { CLIENT_SESSION_ACTION_NAMES } from "./constants";
 
@@ -58,11 +60,17 @@ export const dispatchActionParamsSchema = z.object({
 
 export type DispatchActionParams = z.infer<typeof dispatchActionParamsSchema>;
 
-export interface AHPDiagnostic {
-  readonly event: "malformedNotification" | "publicationFailed";
-  readonly method?: string;
-  readonly connectionId?: string;
+/** Host policy for durable native commands. The callback runs synchronously at admission. */
+export interface NativeSessionWrites {
+  admit(input: {
+    readonly context: TrustedRequestContext;
+    readonly session: ResourceRef<"session">;
+    readonly command: Extract<ParsedClientSessionAction, { type: "session/titleChanged" | "session/isReadChanged" | "session/isArchivedChanged" }> | { readonly type: "disposeSession" };
+  }): boolean;
 }
+
+export type AHPDiagnostic = { readonly event: "malformedNotification" | "publicationFailed"; readonly method?: string; readonly connectionId?: string }
+  | { readonly event: "capacityExceeded"; readonly kind: "connection" | "host"; readonly limitBytes: number; readonly attemptedBytes: number };
 
 export interface AHPConnectionModuleOptions {
   readonly onDiagnostic?: (diagnostic: AHPDiagnostic) => void;
@@ -70,12 +78,16 @@ export interface AHPConnectionModuleOptions {
 
 /** Optional authenticated agent/work extension wiring for an AHP binding. */
 export interface AHPBindingOptions {
+  readonly retainedCapacity?: ReturnType<typeof import("@websocket/helpers/capacity").createRetainedCapacity>;
+  readonly protectedWork?: import("./agentWork").ProtectedWorkBinding;
+  readonly nativeWrites?: NativeSessionWrites;
   readonly protectedViews?: ResourceViewOptions;
   readonly toolExecution?: ClientToolBrokerOptions;
   readonly serverToolExecution?: ServerToolBrokerOptions;
+  readonly prepareToolWork?: (context: WebSocketConnectionContext, ...args: Parameters<import("@tool/execution").ToolWorkPreparation>)
+  => ReturnType<import("@tool/execution").ToolWorkPreparation>;
   readonly maxInitialSubscriptions?: number;
   readonly agents?: AgentDirectory;
-  readonly work?: WorkService;
+  readonly work?: WorkReadPort;
   readonly sessionOwners?: SessionOwnerRegistry;
-  readonly ownerLookup?: SessionOwnerLookup;
 }

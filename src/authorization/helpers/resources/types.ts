@@ -33,10 +33,12 @@ export interface RegisteredResource {
 /** A registered owner must validate payloads and invoke admission immediately before mutation. */
 export interface ResourceOperation {
   readonly name: string;
-  readonly purpose: import("@toolPolicy").ToolOperation;
+  readonly purpose: import("@authorization/policies").PolicyOperation;
   readonly policies: readonly PolicyRef[];
   validate?(payload: unknown): boolean;
   commit?(payload: unknown, context: ResourceOperationRequest, admission: () => boolean): boolean;
+  /** The durable owner invokes admission synchronously at its first write, then awaits commit. */
+  commitDurable?(payload: unknown, context: ResourceOperationRequest, admission: () => boolean): Promise<boolean>;
 }
 export interface ResourceKindAdapter {
   readonly kind: string;
@@ -51,6 +53,14 @@ export interface ResourceTypeRegistration {
   readonly type: { readonly key: string; readonly version: number };
   readonly providerId: string;
   readonly operations: readonly ResourceOperation[];
+}
+/** Host-owned restrictive authority. The fence samples only local owned state. */
+export interface WorkOperationGuard { current(): boolean; fence(): boolean; release(): void }
+export type PrepareWorkOperation = (caller: import("../../types").TrustedRequestContext, work: import("@work").WorkExecutionRef,
+  route: ResourceRoute, input: unknown, signal: AbortSignal) => Promise<WorkOperationGuard>;
+export interface WorkOperationRestriction {
+  readonly work?: import("@work").WorkExecutionRef;
+  readonly prepareWork?: PrepareWorkOperation;
 }
 export interface ResourceOperationRequest {
   readonly actor: import("../../types").TrustedRequestContext;
@@ -71,8 +81,9 @@ export interface ResourceOperationHandle {
   readonly settled: Promise<undefined>;
 }
 export interface ResourceOperationsOptions {
+  readonly prepareWork?: PrepareWorkOperation;
   readonly registry: import("../evaluate/types").ReferenceAuthorizer;
-  readonly policies: import("@toolPolicy").ToolPolicyFactory;
+  readonly policies: import("@authorization/policies").PolicyFactory;
   readonly kinds: readonly ResourceKindAdapter[];
   readonly types: readonly ResourceTypeRegistration[];
   readonly maxPending?: number;
@@ -80,9 +91,11 @@ export interface ResourceOperationsOptions {
 }
 export interface ResourceOperations {
   install(registration: ResourceRegistration): void;
-  authorize(request: ResourceOperationRequest): ResourceOperationHandle;
+  authorize(request: ResourceOperationRequest & Pick<WorkOperationRestriction, "work">): ResourceOperationHandle;
   /** The trusted guard must aggregate original invocation proofs with these operation proofs. */
   commit(ticket: ResourceOperationTicket, admission: (authority: ResourceOperationAuthority) => boolean): boolean;
+  /** Waits for the registered owner's mutation, retaining its capacity slot until settlement. */
+  commitDurable(ticket: ResourceOperationTicket, admission: (authority: ResourceOperationAuthority) => boolean): Promise<boolean>;
   cancel(ticket: ResourceOperationTicket): void;
   dispose(): void;
   stats(): { readonly active: number };

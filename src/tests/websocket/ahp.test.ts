@@ -229,7 +229,7 @@ describe("AHP connection lifetime", () => {
     ]);
     send(subscriber.socket, { jsonrpc: "2.0", id: 4, method: "x-ahp/tools/call",
       params: { channel, key: "read_file", version: 1, input: {} } });
-    expect(await subscriber.frames.waitFor(responseWithId(4))).toMatchObject({ error: { code: JsonRpcErrorCodes.InvalidParams } });
+    expect(await subscriber.frames.waitFor(responseWithId(4))).toMatchObject({ error: { code: JsonRpcErrorCodes.MethodNotFound } });
     expect(subscriber.frames.frames.filter(methodFrame("x-ahp/tools/invoke"))).toEqual([]);
     expect(outsider.frames.frames.slice(beforeOutsider).filter(methodFrame("action"))).toEqual([]);
   });
@@ -717,6 +717,7 @@ describe("AHP snapshot reply barrier", () => {
     const inner = createSessionsFactory({ providers: [mockProvider] });
     const channel = `${SESSION_URI_PREFIX}t19-barrier`;
     let injected = false;
+    let pending: ReturnType<SessionsFactory["dispatchAction"]> | undefined;
     const factory: SessionsFactory = {
       createSession: (params) => inner.createSession(params),
       getSessionToolManifest: (sessionUri) => inner.getSessionToolManifest(sessionUri),
@@ -724,7 +725,7 @@ describe("AHP snapshot reply barrier", () => {
         const snapshot = inner.getSessionSnapshot(sessionUri);
         if (!injected && sessionUri === channel && snapshot !== undefined) {
           injected = true;
-          inner.dispatchAction({
+          pending = inner.dispatchAction({
             channel,
             clientSeq: 1,
             action: { type: "session/titleChanged", title: "After snapshot" },
@@ -769,6 +770,7 @@ describe("AHP snapshot reply barrier", () => {
       params: { channel },
     });
     const reply = await frames.waitFor(responseWithId(2));
+    await pending;
     expect(reply).toMatchObject({
       id: 2,
       result: {

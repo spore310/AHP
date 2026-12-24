@@ -8,7 +8,7 @@ import { createAHPBinding, createAHPServer, createWebSocketServer, type WebSocke
 import { FrameLog, responseWithId } from "./helpers";
 import { createLegacyConnectionIdentityAdapter, createStaticTokenAuthenticator } from "@agents";
 import { createReferenceAuthorizer, type SecurityComposition, type ActorResolutionRequest } from "@authorization";
-import { createToolPolicyFactory } from "@toolPolicy";
+import { createPolicyFactory } from "@authorization/policies";
 import type { AHPServerSecurityOptions, ConnectionFence, PreparedInitialScopes, WebSocketConnectionContext } from "@websocket";
 import { createMemoryPersistenceFixture } from "../persistence/conformance/helpers";
 
@@ -74,7 +74,7 @@ const setupFixture = () => {
   const policy = { id: "read", revision: 1 };
   const actor = { kind: "user" as const, principal };
   const binding = { id: "existing", actor, scope, roles: [], policies: [policy], revision: 1, authority: { kind: "host-policy" as const, policy } };
-  const reference = createReferenceAuthorizer({ policies: createToolPolicyFactory({ policies: [{
+  const reference = createReferenceAuthorizer({ policies: createPolicyFactory({ policies: [{
     ...policy, operations: { invoke: { actor: { mode: "direct-grant", actors: ["user"] } } }, challenge: { required: false },
   }] }), now: Date.now });
   reference.installResource({ resource: scope, owner: principal, route: { origin: scope, targets: [scope] }, externalAuthority: "none" });
@@ -174,7 +174,7 @@ describe("P04 explicit global sequence permission", () => {
     });
     expect(await first.rpc("ping", { channel: "ahp-root://" })).toMatchObject({ result: null });
     expect(await first.rpc("subscribe", { channel: "ahp-root://" })).toMatchObject({ error: { code: -32600 } });
-    expect(await first.rpc("x-ahp/tools/call", {})).toMatchObject({ error: { code: -32600 } });
+    expect(await first.rpc("x-ahp/tools/call", {})).toMatchObject({ error: { code: -32601 } });
     await host.sessions.createSession({ channel: "ahp-session:/hidden-two" });
     const advanced = host.sessions.getCurrentServerSeq();
     expect(advanced).toBeGreaterThan(initial);
@@ -237,7 +237,7 @@ describe("P04 public initialization boundary", () => {
     const client = await connect(host);
     expect(await client.rpc("initialize", { ...initialize, allowGlobalSequence: true })).toMatchObject({ error: { code: -32600 } });
     expect(await client.rpc("ping", { channel: "ahp-root://" })).toMatchObject({ error: { code: -32600 } });
-    for (const method of ["subscribe", "subscribe", "listSessions", "createSession", "disposeSession", "x-ahp/tools/call"]) {
+    for (const method of ["subscribe", "subscribe", "listSessions", "createSession", "disposeSession"]) {
       expect(await client.rpc(method, { channel: "ahp-root://" })).toMatchObject({ error: { code: -32600 } });
     }
     expect(host.sessions.listSessionSnapshots()).toHaveLength(1);
@@ -281,7 +281,7 @@ describe("P04 public initialization boundary", () => {
     expect(r.read).toHaveBeenCalledExactlyOnceWith({ actor: r.binding.actor, scope: r.binding.scope, grantRevision: 8 });
     expect(r.grantPrepare).not.toHaveBeenCalled();
     expect(r.grantCommit).not.toHaveBeenCalled();
-    for (const method of ["subscribe", "subscribe", "listSessions", "createSession", "disposeSession", "x-ahp/tools/call"]) {
+    for (const method of ["subscribe", "subscribe", "listSessions", "createSession", "disposeSession"]) {
       expect(await client.rpc(method, { channel: "ahp-session:/secret" })).toMatchObject({ error: { code: -32600 } });
     }
     client.socket.send(JSON.stringify({ jsonrpc: "2.0", method: "dispatchAction", params: { channel: "ahp-session:/secret", clientSeq: 1, action: { type: "session/titleChanged", title: "forged" } } }));
@@ -476,7 +476,7 @@ describe("P04 public initialization boundary", () => {
     });
   }
 
-  it("I04 real public host invokes one exact legacy bridge and preserves work principals despite spoofed client labels", async () => {
+  it("I04 real public host authenticates each principal once and denies work without a canonical policy", async () => {
     const r = setupFixture();
     const memory = createMemoryPersistenceFixture();
     const base = createStaticTokenAuthenticator(new Map([["ada-token", "ada"], ["bob-token", "bob"]]));
@@ -492,38 +492,36 @@ describe("P04 public initialization boundary", () => {
       const client = await connect(host, `${subject}-token`);
       expect(await client.rpc("initialize", { ...initialize, clientId: "same-admin", kind: "user", role: "admin" })).toMatchObject({ result: { snapshots: [] } });
       expect(await client.rpc("x-ahp/work/get", { version: 1, workId: "11111111-1111-4111-8111-111111111111" })).toMatchObject({ result: { version: 1, work: null } });
-      expect(get).toHaveBeenLastCalledWith({ workId: "11111111-1111-4111-8111-111111111111", principalSubject: subject });
+      expect(get).not.toHaveBeenCalled();
     }
     expect(authenticate).toHaveBeenCalledTimes(2);
     const bad = await connect(host, "bad-token");
     await onClosed(bad.socket);
-    expect(get).toHaveBeenCalledTimes(2);
+    expect(get).not.toHaveBeenCalled();
   });
 
   it("I05 revocation during a real deferred work read prevents protected result egress at the final send", async () => {
     const r = setupFixture();
-    const memory = createMemoryPersistenceFixture();
-    const authenticator = createStaticTokenAuthenticator(new Map([["token", "ada"]]));
-    const identity = createLegacyConnectionIdentityAdapter({ authenticator, domainId: "domain" });
-    const created = await memory.provider.work.submit({ session: {
-      sessionUri: "ahp-session:/owned", ownerPrincipalSubject: "ada", providerId: "mock",
-      createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString(), lastServerSeq: 0, durableState: {},
-    }, requestKey: "private", kind: "test.kind", input: { secret: "private-sentinel" } });
-    const host = createAHPServer({ host: "127.0.0.1", port: 0, sessions: { providers: [mockProvider] },
-      security: { ...r.options, composition: { ...r.composition, identity }, workDomainId: "domain" },
-      agentWork: { authenticator, registrations: memory.provider.registrations, work: memory.provider.work, allowedKinds: new Set(["test.kind"]), dispose: () => memory.provider.dispose() },
-    });
-    const client = await connect(host, "token");
-    expect(await client.rpc("initialize", initialize)).toMatchObject({ result: { snapshots: [] } });
-    expect(await client.rpc("x-ahp/work/get", { version: 1, workId: created.id })).toMatchObject({ result: { work: { input: { secret: "private-sentinel" } } } });
+    const { createAgentWorkExtension } = await import("@websocket/helpers/ahp/agentWork");
+    const { createConnectionSetupAdapter } = await import("@websocket/helpers/security");
     const entered = signal();
     const parked = signal();
-    const original = memory.provider.work.get.bind(memory.provider.work);
-    vi.spyOn(memory.provider.work, "get").mockImplementation(async (query) => {
-      entered.resolve();
-      await parked.promise;
-      return original(query);
-    });
+    const id = "11111111-1111-4111-8111-111111111111";
+    let delayed = false;
+    const extension = createAgentWorkExtension({ protectedWork: { agentKey: () => undefined,
+      async get(caller) {
+        caller.retainReply?.({ isCurrent: caller.isCurrent.bind(caller), release() {} });
+        if (delayed) {
+          entered.resolve();
+          await parked.promise;
+        }
+        return { id, session: { ...r.binding.scope, kind: "session" }, kind: "test.kind", status: "queued", revision: "1",
+          priority: 0, createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString(), input: { secret: "private-sentinel" } };
+      } } });
+    const client = await connect(createWebSocketServer({ host: "127.0.0.1", port: 0,
+      connectionSetup: createConnectionSetupAdapter(r.options), handlers: extension.handlers, onConnection() {} }));
+    expect(await client.rpc("x-ahp/work/get", { version: 1, workId: id })).toMatchObject({ result: { work: { input: { secret: "private-sentinel" } } } });
+    delayed = true;
     const outcome = Promise.race([
       onClosed(client.socket).then(() => "closed"),
       new Promise<string>((resolve) => {
@@ -532,7 +530,7 @@ describe("P04 public initialization boundary", () => {
         });
       }),
     ]);
-    client.socket.send(JSON.stringify({ jsonrpc: "2.0", id: 99, method: "x-ahp/work/get", params: { version: 1, workId: created.id } }));
+    client.socket.send(JSON.stringify({ jsonrpc: "2.0", id: 99, method: "x-ahp/work/get", params: { version: 1, workId: id } }));
     await entered.promise;
     r.revoke();
     parked.resolve();
@@ -582,7 +580,7 @@ const publicCreationFixture = (options: { cursor?: boolean | "missing"; deny?: b
   const creator = { id: "session.creator", revision: 1 };
   const reader = { id: "session.reader", revision: 1 };
   const rules = { admitted: { policies: [creator, reader], namespaces: [] }, mandatory: [] };
-  const policies = createToolPolicyFactory({ policies: [
+  const policies = createPolicyFactory({ policies: [
     { ...creator, operations: { invoke: { actor: { mode: "roles", actors: { user: { anyOf: ["senior"] } } } } }, challenge: { required: false } },
     { ...reader, operations: { invoke: { actor: { mode: "roles", actors: { user: { anyOf: ["junior"] } } } } }, challenge: { required: false } },
   ], bindings: [{ sessionType: { key: "review", version: 1 }, providerId: "mock", ...rules }] });
@@ -634,7 +632,7 @@ describe("P05 real public create-only boundary", () => {
     expect(f.registry.owner(ref)).toEqual({ domainId: "domain", subject: "ada" });
     expect(f.installed.mock.calls[0]?.[0]).toMatchObject({ actor: { kind: "user", principal: { subject: "ada" } }, roles: ["senior"], scope: ref });
     expect(f.start).toHaveBeenCalledOnce();
-    for (const method of ["subscribe", "listSessions", "disposeSession", "x-ahp/tools/call"]) expect(await client.rpc(method, { channel: ref.id })).toMatchObject({ error: { code: -32600 } });
+    for (const method of ["subscribe", "listSessions", "disposeSession"]) expect(await client.rpc(method, { channel: ref.id })).toMatchObject({ error: { code: -32600 } });
     expect(client.frames.frames.some((frame) => typeof frame === "object" && frame !== null && "method" in frame && frame.method === "action")).toBe(false);
   });
 
@@ -670,7 +668,7 @@ describe("P05 real public create-only boundary", () => {
     expect(f.host.sessions.listSessionSnapshots()).toEqual([]);
   });
 
-  it("S01 canonical owner projection keeps junior work identity distinct from the creator", async () => {
+  it("S01 canonical owner and authorized participant both encounter the closed work mutation boundary", async () => {
     const f = publicCreationFixture();
     const alice = await connect(f.host, "ada-token");
     expect(await alice.rpc("initialize", initialize)).toMatchObject({ result: { snapshots: [] } });
@@ -685,10 +683,27 @@ describe("P05 real public create-only boundary", () => {
     const junior = await connect(f.host, "bob-token");
     expect(await junior.rpc("initialize", { ...initialize, clientId: "ada", role: "senior" })).toMatchObject({ result: { snapshots: [] } });
     const submit = vi.spyOn(f.memory.provider.work, "submit");
-    expect(await junior.rpc("x-ahp/work/submit", { version: 1, sessionUri: uri, requestKey: "bob-request", kind: "test.kind", input: {} })).toMatchObject({ error: { code: -32602 } });
+    expect(await junior.rpc("x-ahp/work/submit", { version: 1, sessionUri: uri, requestKey: "bob-request", kind: "test.kind", input: {} })).toMatchObject({ error: { code: -32601 } });
     expect(submit).not.toHaveBeenCalled();
-    expect(await alice.rpc("x-ahp/work/submit", { version: 1, sessionUri: uri, requestKey: "ada-request", kind: "test.kind", input: {} })).toMatchObject({ result: { version: 1 } });
-    expect(submit.mock.calls[0]?.[0].session.ownerPrincipalSubject).toBe("ada");
+    expect(await alice.rpc("x-ahp/work/submit", { version: 1, sessionUri: uri, requestKey: "ada-request", kind: "test.kind", input: {} })).toMatchObject({ error: { code: -32601 } });
+    expect(submit).not.toHaveBeenCalled();
+    const register = vi.spyOn(f.memory.provider.registrations, "register");
+    expect(await alice.rpc("x-ahp/agents/register", { version: 1, agentKey: "owner-worker" })).toMatchObject({ error: { code: -32602 } });
+    expect(register).not.toHaveBeenCalled();
+    const workId = "11111111-1111-4111-8111-111111111111";
+    const lease = { workId, leaseToken: "22222222-2222-4222-8222-222222222222" };
+    const commands = [
+      ["claim", { sessionUri: uri }],
+      ["renew", lease],
+      ["complete", { ...lease, result: {} }],
+      ["fail", { ...lease, retryable: true, message: "transient" }],
+      ["cancel", { workId }],
+    ] as const;
+    for (const [method, params] of commands) {
+      const mutation = vi.spyOn(f.memory.provider.work, method);
+      expect(await alice.rpc(`x-ahp/work/${method}`, { version: 1, ...params })).toMatchObject({ error: { code: -32601 } });
+      expect(mutation).not.toHaveBeenCalled();
+    }
     expect(f.registry.owner(ref)?.subject).toBe("ada");
   });
 
@@ -799,7 +814,7 @@ describe("P05 real public create-only boundary", () => {
     if (ref === undefined) throw new Error("Missing other-domain resource");
     expect(f.registry.owner(ref)).toEqual({ domainId: "other", subject: "ada" });
     const submit = vi.spyOn(f.memory.provider.work, "submit");
-    expect(await client.rpc("x-ahp/work/submit", { version: 1, sessionUri: uri, requestKey: "domain-collision", kind: "test.kind", input: {} })).toMatchObject({ error: { code: -32602 } });
+    expect(await client.rpc("x-ahp/work/submit", { version: 1, sessionUri: uri, requestKey: "domain-collision", kind: "test.kind", input: {} })).toMatchObject({ error: { code: -32601 } });
     expect(submit).not.toHaveBeenCalled();
   });
 });

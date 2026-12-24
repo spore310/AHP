@@ -7,8 +7,9 @@ import { CREATION_INPUT_BYTES } from "@sessions/helpers/creation/constants";
 import { ACTION_TYPE_SESSION_CREATION_FAILED } from "@sessions/constants";
 import { mockProvider } from "@sessions/mock";
 import type { SessionCreationApproval, SessionCreationContext, SessionCreationFacts, SessionTypePolicyRegistration } from "@sessions/helpers/creation/types";
-import { createToolPolicyFactory } from "@toolPolicy";
-import { SESSION_TYPE_SELECTOR_KEY, type ToolCatalogue } from "@tools";
+import { createPolicyFactory } from "@authorization/policies";
+import { SESSION_TYPE_SELECTOR_KEY, type ToolCatalogue } from "@tool";
+import { observableStorage } from "./durableFixture";
 
 const factories: SessionsFactory[] = [];
 afterEach(async () => {
@@ -35,7 +36,7 @@ const compiler = (namespace = false, resolve = () => [creator, reader], mandator
     { ...reader, operations: { invoke: { actor: { mode: "roles" as const, actors: { user: { anyOf: ["junior"] } } } } }, challenge: { required: false } },
   ];
   if (mandatory) definitions.push({ ...constraint, operations: { invoke: { actor: { mode: "roles", actors: { user: { anyOf: ["must"] } } } } }, challenge: { required: false } });
-  return createToolPolicyFactory({ ...(namespace ? { namespaces: [{ name: "review.namespace", revision: 1, policies: definitions, resolve }] } : { policies: definitions }),
+  return createPolicyFactory({ ...(namespace ? { namespaces: [{ name: "review.namespace", revision: 1, policies: definitions, resolve }] } : { policies: definitions }),
     bindings: [{ sessionType: type, providerId: "finite", ...(namespace ? namespaceRules : rules), mandatory: mandatory ? [constraint] : [] }],
   });
 };
@@ -106,11 +107,45 @@ const installedFor = (f: ReturnType<typeof fixture>, ref: ResourceRef) => {
   if (grant === undefined) throw new Error("Missing genuine materialized bootstrap");
   return grant;
 };
+it("resolves hosted work through the protected factory's captured type catalogue", () => {
+  const f = fixture();
+  const exact = f.registration.definition;
+  vi.spyOn(f.catalogue, "resolveExisting").mockImplementation(() => {
+    throw new Error("Caller replaced catalogue");
+  });
+  expect(f.auth.resolveWorkType(exact).definition).toEqual(exact);
+  expect(() => f.auth.resolveWorkType({ ...exact, id: crypto.randomUUID() })).toThrow();
+});
 const evaluate = (registry: ReferenceAuthorizer, scope: ResourceRef, bindingId: string, subject = "alice", policyRef = creator) => registry.evaluate({
   actor: caller(subject).context, operation: "invoke", scope, route: { origin: scope, targets: [scope] }, bindingId, policyRef,
 });
 
 describe("P05 protected creation", () => {
+  it("reserves the exact work descriptor manifest and fences a changed manifest on recovery", async () => {
+    const { policies, registration, provider } = fixture({ template: false });
+    const db = observableStorage();
+    const createHost = (maxAttempts: number) => {
+      const catalogue = createSessionTypeCatalogue({ tools, types: [{ ...registration,
+        work: [{ kind: "review", maxAttempts, data: { parse: () => ({ accepted: true }) } }],
+        policy: { ...registration.policy, restoration: { prepare: () => Promise.resolve({ bindings: [], isCurrent: () => true }) } } }] });
+      const factory = createSessionsFactory({ providers: [{ ...mockProvider, ...provider }], application: { catalogue, defaultType: type },
+        durability: { storage: db.storage, hostId: "review" }, creationSecurity: { registry: createReferenceAuthorizer({ policies, now: Date.now }), policies } });
+      factories.push(factory);
+      return factory;
+    };
+    const first = createHost(5);
+    await first.durability?.start();
+    const channel = "ahp-session:/work-manifest";
+    await capability(first).createSession({ channel }, caller());
+    const ref = capability(first).getResource(channel);
+    if (!ref) throw new Error("Missing session");
+    expect((await db.current().sessions.get(ref))?.type.workManifest).toEqual([{ kind: "review", maxAttempts: 5 }]);
+    await first.dispose();
+    const changed = createHost(6);
+    await changed.durability?.start();
+    expect(capability(changed).isReady(ref)).toBe(false);
+    expect((await db.current().sessions.get(ref))?.lifecycle).toBe("suspended");
+  });
   it("S02 exact capability approval commits immutable actual owner/bootstrap without native cursor permission", async () => {
     const f = fixture();
     await f.auth.createSession({ channel: "ahp-session:/approved", owner: "mallory", role: "admin" }, caller());
@@ -257,7 +292,7 @@ describe("P05 protected creation", () => {
     expect(before.decision.effect).toBe("allow");
     const allocate = vi.fn(createInMemorySessionRegistry);
     const admissions = vi.spyOn(f.registry, "installAdmission");
-    const other = createToolPolicyFactory({ policies: [creator, reader].map((policy) => ({ ...policy,
+    const other = createPolicyFactory({ policies: [creator, reader].map((policy) => ({ ...policy,
       operations: { invoke: { actor: { mode: "direct-grant" as const, actors: ["agent" as const] } } }, challenge: { required: false },
     })), bindings: [{ sessionType: type, providerId: "finite", ...rules }] });
     for (const policies of [compiler(), other]) expect(() => createSessionsFactory({ providers: [f.provider], registryFactory: allocate,
@@ -892,7 +927,7 @@ describe("P05 correction atomic constructor admissions", () => {
   for (const remaining of ["review", "second"] as const) {
     it(`P2 cap1/two types leaves the valid old stamp and slot for ${remaining} intact`, async () => {
       const entries = [type, { key: "second", version: 1 }];
-      const policies = createToolPolicyFactory({ policies: [creator, reader].map((ref) => ({ ...ref,
+      const policies = createPolicyFactory({ policies: [creator, reader].map((ref) => ({ ...ref,
         operations: { invoke: { actor: { mode: "roles" as const, actors: { user: { anyOf: ["senior"] } } } } }, challenge: { required: false },
       })), bindings: entries.map((sessionType) => ({ sessionType, providerId: "finite", ...rules })) });
       const registry = createReferenceAuthorizer({ policies, now: Date.now, caps: { maxAdmissions: 1 } });

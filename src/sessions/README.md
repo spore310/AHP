@@ -11,11 +11,33 @@ action envelopes, and snapshots, but imports no network transport. A
 client-connection adapter; see
 [`docs/plans/ProvidersPlan.md`](../../docs/plans/ProvidersPlan.md).
 
+On a protected typed host, `sessions.durability` binds the live registry to a `DurableStorage` and stable `hostId`. Host startup acquires ownership and recovers exact session incarnations before listening. The provider supplies a versioned recovery codec, idempotent provisioning, restoration and retirement. A session type supplies fresh restoration approval and bindings. Inspect `host.sessions.durability.inspect()` for unavailable sessions. Shutdown releases process handles. Explicit retirement destroys provider resources in reverse dependency order, and trusted purge applies a retention cutoff.
+
+Consumer data belongs to each canonical resource, including the session root. The provider's scoped `resources` capability reads or replaces a bounded object using its decimal `dataRevision`. Concurrent replacements with one expected revision have one winner. Title, read/archive flags and approved working directories survive restart. Connections, activity, advertisements and grants are rebuilt from current inputs.
+
+During provisioning, a driver may await creation of a nested child. The host
+reserves its exact identity immediately. It starts the child driver and installs
+its authority once both non-root parents are installed. Recovery reuses the
+original identity and operation key. A failed or pending parent keeps its
+descendants unavailable. Once retirement is committed, recovery can finish
+destruction without requesting permission to restore the session.
+
+Typed application registrations may include `work`. Each kind has a stable
+name, an optional retry budget and optional input, result, and data schemas.
+The catalogue lists the serializable descriptors and retains bound parser
+methods for exact revision lookup. Durable creation records those descriptors
+with the session type. Recovery verifies them against the current registration
+before restoring an incarnation.
+
 ## Files
 
 | File | Responsibility |
 | ---- | -------------- |
 | `types.ts` | The contracts: `SessionProvider`, `SessionConfigContract`, `SessionBackend`, `SessionRegistry`, `SessionsFactory(Options)`, diagnostics, and snapshots. |
+| `helpers/durability/types.ts` | Versioned stable native state contract. |
+| `helpers/durability/helpers.ts` | Encode stable fields and reconstruct idle native state. |
+| `helpers/resources/types.ts` | Provider driver, handle and scoped resource capability. |
+| `helpers/recovery/helpers.ts` | Reserve, activate, recover, retire and release exact instances. |
 | `constants.ts` | Channel URIs, the default title, mirrored protocol literals, and the generic start-failure payload. |
 | `index.ts` | Public surface for the sessions capability. |
 | `createSession/types.ts` | See [`createSession/README.md`](createSession/README.md). |
@@ -86,7 +108,7 @@ throw after installing. See [authorization](../authorization/README.md).
 - `listSessionSnapshots(): SessionSnapshot[]`
 - `getCurrentServerSeq(): number`
 - `listAgents(): AgentInfo[]`
-- `dispatchAction({ channel, clientSeq, action, clientId }): ActionEnvelope` —
+- `dispatchAction({ channel, clientSeq, action, clientId }): Promise<ActionEnvelope>` —
   validate the client action, then apply a supported baseline mutation through
   the protocol reducer. Missing targets throw `SessionsError` with
   `SessionNotFound`. Valid-but-unsupported pinned actions are not reduced and
@@ -124,8 +146,12 @@ or host acquisition. Separate equivalent compilers reject. All captured type
 admissions are installed as one canonical `installAdmissions` cohort, including
 aggregate new-entry capacity, conflict and per-call input validation before mutation.
 A failed construction cannot leave a partial admission cohort or stale prior stamps. Each trusted type has
-an optional private `policy` registration: exact rules, creation capability/callback
-and fixed creator-bootstrap template. Catalogue definitions/manifests contain none
+an optional private `policy` registration containing exact rules, a creation capability
+and callback, a fixed creator-bootstrap template, and optional restoration and work policies.
+`policy.work.operations` assigns a purpose and exact policy references to each enabled
+work operation. The factory validates them against the same compiler and rejects
+unknown references and statically required challenges. A captured `policy.work.prepare`
+callback can further restrict a canonically permitted operation. Catalogue definitions/manifests contain none
 of that executable policy/template inventory. Policy-bearing types without security,
 and protected global `role`/`authorizedTools` configurations, reject at construction.
 Provider, parser, schema, registration and callback properties are captured once.
@@ -288,7 +314,7 @@ const factory = createSessionsFactory({
 
 Share one sequence stream across channels, and observe envelopes for broadcast.
 Inject the same allocator into anything else that publishes to the connection's
-action stream so sequence numbers stay monotonic and gap-free:
+action stream. Committed publications stay ordered and failed durable operations can leave sequence gaps.
 
 ```ts
 import {
@@ -378,7 +404,7 @@ returned canonical envelopes and do not reduce state.
 | [`src/tests/sessions/configuration.test.ts`](../tests/sessions/configuration.test.ts) | `createSessionConfig` descriptor protection, parser defaults, required/type/enum/unknown-key rejection, and sanitized unexpected parser failures. |
 | [`src/tests/sessions/factory.test.ts`](../tests/sessions/factory.test.ts) | Construction guards, queries, listener unsubscribe, snapshot/observer isolation, and the full disposal lifecycle including late backends and reused URIs. |
 | [`src/tests/sessions/dispatch.test.ts`](../tests/sessions/dispatch.test.ts) | Missing-target errors, malformed title/read/archive payloads, `clientSeq` non-coercion, unsupported actions, sequence cursor, and summary/count projections. |
-| [`src/tests/sessions/compliance.test.ts`](../tests/sessions/compliance.test.ts) | Protocol-literal mirrors against the package runtime enums, catalogue/state conformance through the protocol reducer, and the single gap-free action sequence. |
+| [`src/tests/sessions/compliance.test.ts`](../tests/sessions/compliance.test.ts) | Protocol-literal mirrors against the package runtime enums, catalogue/state conformance through the protocol reducer, and the shared host action sequence. |
 | [`src/tests/sessions/createSession.test.ts`](../tests/sessions/createSession.test.ts) | See [`createSession/README.md`](createSession/README.md). |
 | [`src/tests/sessions/sessionTypes.test.ts`](../tests/sessions/sessionTypes.test.ts) | Exact type resolution, disabled-type lookup, and missing tool rejection. |
 | [`src/tests/sessions/typedCreation.test.ts`](../tests/sessions/typedCreation.test.ts) | String header binding and untyped-host rejection. |
@@ -398,3 +424,55 @@ returned canonical envelopes and do not reduce state.
   — session lifecycle and disposal semantics.
 - [`docs/plans/ProvidersPlan.md`](../../docs/plans/ProvidersPlan.md) — the
   intended backend/AHP wiring (target state).
+
+## Protected resource views
+
+`createResourceViews` is the policy-aware embedding service. `ResourceViewOptions`
+requires the canonical registry/compiler, explicit admitted resource-read policy
+refs and trusted full-route resolution. Selected discover/reveal with an actual
+binding authorizes resource content, including authored text.
+Tool assignments alone do not authorize this seam. Mandatory route constraints
+remain canonical. All native metadata requires separate global-sequence consent
+from the transport recipient adapter.
+
+`ResourceViewSource` supplies canonical records, snapshots and catalogue rows.
+Its captured resource/catalogue fences and the recipient's final fence are pure
+owned-state checks: no clocks, resolvers or user hooks may run inside them. Ordinary
+source and setup callbacks run before the final aggregate canonical clock check.
+Proofs retain issued stamps, exact incarnation and local mutation fences.
+
+Shared application metadata is empty; active-client/server tool arrays and
+customizations are empty. Supported native action projections match the pinned
+SDK reducer; unsupported transitions close the transport view. This is structured
+metadata privacy, not text redaction. Root agents are empty without independent
+provider-catalogue authority. Views authorize catalogue rows in batches of 128,
+with at most 1,024 visible rows, 64 active preparations, 2 MiB captured values,
+and a 5-second caller deadline. A scan stops authorizing further rows after its
+deadline, including when none of 10,000 rows is visible; an unsettled authorization
+keeps its admission slot until it settles. Dispose/forget
+release retained cursor ownership; already transmitted data cannot be recalled.
+
+**Cursor contract (protected owner).** Lists filter before pagination and order by
+modified time descending, then public URI ascending. An explicit limit is capped
+at 100; without one, the owner returns all authorized rows within its budget.
+Pages use opaque, single-use cursors bound to the connection, actor, query and
+current catalogue and authority basis. Cursors expire after 30 seconds, are cleared
+on disconnect, and are limited to 128 per connection; eviction resets a traversal.
+A stale, foreign, unknown, expired or replayed cursor returns `-32602`, `Cursor expired`;
+restart without a cursor. More than 1,024 visible rows fails explicitly with
+`-32602`, `List budget exceeded; use an explicit limit`, rather than truncating.
+A host using the reference authorizer can list at most as many sessions as it can
+authorize: its stored resource and binding caps each default to 128, and the host
+can configure `caps.maxResources` and `caps.maxBindings` when calling
+`createReferenceAuthorizer`, up to 1,024 each. Other resources and bindings also
+consume those caps, so the actual session count may be lower. Listing larger
+catalogues requires an authorizer without that registry cap; the per-owner visible
+list budget of 1,024 still applies. List publication rechecks liveness and proof freshness after awaits; disposed or
+timed-out work cannot recreate cursor ownership when its resolver settles later.
+
+
+| File | Responsibility |
+| --- | --- |
+| `helpers/views/index.ts` | Neutral resource-view exports. |
+| `helpers/views/types.ts` | Explicit resource-read policy consent, trusted source and recipient fences, issued view proofs. |
+| `helpers/views/helpers.ts` | Canonical read decisions, structured metadata projection, aggregate freshness and bounded opaque pagination. |

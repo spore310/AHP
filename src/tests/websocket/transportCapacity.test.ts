@@ -23,6 +23,13 @@ const socketFixture = () => {
 };
 
 describe("WebSocket transport capacity", () => {
+  it("validates the host retained-byte limit", () => {
+    expect(captureTransportLimits().maxRetainedBytes).toBe(64 * 1024 * 1024);
+    expect(captureTransportLimits({ maxRetainedBytes: 123 }).maxRetainedBytes).toBe(123);
+    for (const value of [0, -1, 1.5, Number.POSITIVE_INFINITY]) {
+      expect(() => captureTransportLimits({ maxRetainedBytes: value })).toThrow("Invalid WebSocket transport limits.");
+    }
+  });
   it("publishes transport shutdown before cancelling pending setup", async () => {
     const entered = Promise.withResolvers<undefined>();
     const setup = Promise.withResolvers<undefined>();

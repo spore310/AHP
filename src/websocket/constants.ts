@@ -16,6 +16,7 @@ export const DEFAULT_WEBSOCKET_TRANSPORT_LIMITS: WebSocketTransportLimits = Obje
   maxQueuedInputBytes: 2 * 1024 * 1024,
   maxBufferedOutputBytes: 4 * 1024 * 1024,
   maxPendingDeferredRequests: 64,
+  maxRetainedBytes: 64 * 1024 * 1024,
 });
 
 /** Close code sent when a client sends an unsupported (binary) frame. */

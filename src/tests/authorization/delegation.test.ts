@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { createReferenceAuthorizer, type ResourceRef, type ScopedPolicyBinding } from "@authorization";
-import { createToolPolicyFactory } from "@toolPolicy";
+import { createPolicyFactory } from "@authorization/policies";
 
 const scope: ResourceRef = { domainId: "local", kind: "session", id: "ahp-session:/delegation", instanceId: "instance" };
 const actor = { kind: "user" as const, principal: { domainId: "local", subject: "alice" } };
@@ -12,7 +12,7 @@ const registration = { resource: scope, owner: actor.principal, route, externalA
 const grant = (): ScopedPolicyBinding => ({ id: "bootstrap", actor, scope, roles: [], policies: [policy], revision: 1, authority: { kind: "host-policy", policy } });
 const invocation = { actor: caller, operation: "invoke" as const, bindingId: "bootstrap", policyRef: policy, scope, route };
 const fixture = (capacity = 1, now = () => 1000, maxInvalidationListeners = 16, maxGrantResourceDepth = 8) => createReferenceAuthorizer({
-  policies: createToolPolicyFactory({ policies: [{ ...policy, operations: { invoke: { actor: { mode: "direct-grant", actors: ["user"] } } }, challenge: { required: false } }] }),
+  policies: createPolicyFactory({ policies: [{ ...policy, operations: { invoke: { actor: { mode: "direct-grant", actors: ["user"] } } }, challenge: { required: false } }] }),
   now,
   maxInvalidationListeners,
   maxGrantResourceDepth,
@@ -126,6 +126,40 @@ describe("P06 bounded invalidation hints", () => {
 });
 
 describe("P06 canonical lineage and scoped reads", () => {
+  it("prunes a surviving direct binding only after its new ancestor is torn down", async () => {
+    const registry = fixture(5);
+    const other = { ...scope, id: "ahp-session:/other", instanceId: "other" };
+    const document = { ...scope, kind: "document", id: "document:/moving", instanceId: "document" };
+    const documentRoute = { origin: document, targets: [document] };
+    registry.installResource(registration);
+    registry.installResource({ resource: other, owner: actor.principal, route: { origin: other, targets: [other] }, externalAuthority: "none" });
+    const documentRegistration = { resource: document, owner: actor.principal, route: documentRoute, externalAuthority: "none" as const };
+    registry.installResource({ ...documentRegistration, grantParent: scope });
+    registry.installBinding({ ...grant(), id: "moving-root", scope: document });
+    const request = { ...invocation, bindingId: "moving-root", scope: document, route: documentRoute };
+    const initial = await registry.evaluate(request);
+    expect(initial.decision.effect).toBe("allow");
+    registry.installResource({ ...documentRegistration, grantParent: other });
+    const moved = await registry.evaluate(request);
+    expect(moved.decision.effect).toBe("allow");
+    expect(moved.stamp.epoch).toBe(initial.stamp.epoch + 1);
+    registry.teardown(other);
+    const afterTeardown = registry.captureFence();
+    expect(afterTeardown()).toBe(true);
+    const afterPrune = await registry.evaluate(request);
+    expect(afterPrune.decision.effect).toBe("deny");
+    expect(afterPrune.stamp.epoch).toBe(moved.stamp.epoch + 2);
+    expect(afterPrune.stamp.grantRevision).toBe(moved.stamp.grantRevision + 2);
+    expect(afterTeardown()).toBe(false);
+    registry.installBinding({ ...grant(), id: "moving-root", scope: document });
+    const afterInstallation = registry.captureFence();
+    const invalidInstallation = await registry.evaluate(request);
+    expect(invalidInstallation.decision.effect).toBe("deny");
+    expect(invalidInstallation.stamp.epoch).toBe(afterPrune.stamp.epoch + 2);
+    expect(invalidInstallation.stamp.grantRevision).toBe(afterPrune.stamp.grantRevision + 2);
+    expect(afterInstallation()).toBe(false);
+  });
+
   it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 33])("rejects invalid resource depth %s", (depth) => {
     expect(() => fixture(4, () => 1000, 16, depth)).toThrow();
   });

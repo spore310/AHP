@@ -18,7 +18,6 @@ import {
   type JsonRpcParams,
 } from "@jsonrpc";
 import type { SessionsFactory } from "@sessions/types";
-import type { SessionOwnerRegistry } from "@work";
 import type {
   JsonRpcHandler,
   JsonRpcHandlers,
@@ -33,13 +32,13 @@ import {
   PENDING_DELIVERY_LIMIT,
   ROOT_SCHEME,
   SESSION_SCHEME,
-  TOOL_CALL_METHOD,
   TOOL_COMPLETE_METHOD,
 } from "@websocket/helpers/ahp/constants";
 import { createAgentWorkExtension, mapWorkError } from "@websocket/helpers/ahp/agentWork";
 import { createToolInvocationBroker } from "@websocket/helpers/ahp/toolInvocation";
 import { createProtectedViewDelivery } from "@websocket/helpers/ahp/helpers/views/helpers";
-import type { ResourceViewProof } from "@toolExecution/helpers/views";
+import { createWorkViewHandlers } from "@websocket/helpers/ahp/helpers/views/work";
+import type { ResourceViewProof } from "@sessions/views";
 import { isSettlingSession } from "@websocket/helpers/settling";
 import {
   channelParamsSchema,
@@ -87,27 +86,22 @@ const assertBaselinePayload = (action: Record<string, unknown>): void => {
 
 export interface AHPBinding {
   readonly handlers: JsonRpcHandlers;
-  isToolCompletion(params: unknown, context: WebSocketConnectionContext): boolean;
   onConnection(context: WebSocketConnectionContext): void;
   beforeDispatch(dispatch: WebSocketDispatchContext): void;
   dispose(): void;
   drainTools(): Promise<{ readonly draining: number }>;
   toolStats(): { readonly active: number; readonly draining: number; readonly retainedOutputBytes: number };
+  /** Resolves once every notification already queued for that connection has been sent or dropped. */
+  settle(connectionId: string): Promise<void>;
+  discardListCursor(connectionId: string, cursor: string): void;
 }
-
-const NOOP_SESSION_OWNERS: SessionOwnerRegistry = {
-  bind: (): void => undefined,
-  owner: (): string | undefined => undefined,
-  unbind: (): void => undefined,
-  clear: (): void => undefined,
-};
 
 /** Internal canonical compatibility kernel; never exported by supported barrels. */
 export const createAHPKernel = (
   factory: SessionsFactory,
   reportDiagnostic: (diagnostic: AHPDiagnostic) => void = () => undefined,
   options?: AHPBindingOptions,
-): AHPBinding => {
+): AHPBinding & { initializedClientId(context: WebSocketConnectionContext): string | undefined } => {
   const peers = new Map<string, AHPPeer>();
   const adapters: ChannelAdapter[] = [];
   let disposed = false;
@@ -116,8 +110,8 @@ export const createAHPKernel = (
     ? undefined
     : createAgentWorkExtension({
         agents: options.agents,
+        protectedWork: options.protectedWork,
         work: options.work,
-        sessionOwners: options.ownerLookup ?? options.sessionOwners ?? NOOP_SESSION_OWNERS,
       });
 
   const registerAdapter = (adapter: ChannelAdapter): void => {
@@ -227,8 +221,11 @@ export const createAHPKernel = (
     return peer;
   };
 
-  const toolInvocations = createToolInvocationBroker(factory, peers, requirePeer, options?.toolExecution, options?.serverToolExecution);
-  const protectedDelivery = options?.protectedViews === undefined ? undefined : createProtectedViewDelivery(factory, options.protectedViews, failPeer);
+  const toolInvocations = createToolInvocationBroker(factory, peers, requirePeer, options?.toolExecution, options?.serverToolExecution, options?.prepareToolWork);
+  const protectedDelivery = options?.protectedViews === undefined ? undefined : createProtectedViewDelivery(factory, options.protectedViews, failPeer, options.retainedCapacity, reportDiagnostic);
+  const workViews = options?.protectedWork?.projections && createWorkViewHandlers(options.protectedWork, factory, protectedDelivery,
+    requirePeer, failPeer, () => { reportDiagnostic({ event: "publicationFailed" }); });
+  const stopWorkInvalidation = workViews && options.protectedViews?.registry.onInvalidate(workViews.invalidate.bind(workViews));
 
   const beginPending = (peer: AHPPeer, uri: string): void => {
     if (!peer.pending.has(uri)) {
@@ -238,6 +235,7 @@ export const createAHPKernel = (
 
   const discardPending = (peer: AHPPeer, uris: readonly string[]): void => {
     for (const uri of uris) {
+      protectedDelivery?.discardBuffered(peer, peer.pending.get(uri) ?? []);
       peer.pending.delete(uri);
     }
   };
@@ -261,6 +259,7 @@ export const createAHPKernel = (
       return;
     }
     const session = notification.params.session;
+    workViews?.retire(session);
     toolInvocations.removeSession(session);
     for (const peer of peers.values()) {
       const subscribedToSession = peer.subscriptions.has(session) || peer.pending.has(session);
@@ -388,6 +387,7 @@ export const createAHPKernel = (
       const peer = requirePeer(context);
       const parsed = channelParamsSchema.parse(params);
       peer.subscriptions.delete(parsed.channel);
+      protectedDelivery?.discardBuffered(peer, peer.pending.get(parsed.channel) ?? []);
       peer.pending.delete(parsed.channel);
       protectedDelivery?.unsubscribe(peer, parsed.channel);
       toolInvocations.unsubscribe(peer, parsed.channel);
@@ -480,8 +480,6 @@ export const createAHPKernel = (
       return factory.listSessions(params);
     },
 
-    [TOOL_CALL_METHOD]: (params: unknown, context: WebSocketConnectionContext, invocation: JsonRpcInvocation): Promise<unknown> => toolInvocations.call(params, context, invocation),
-
     [TOOL_COMPLETE_METHOD]: (params: unknown, context: WebSocketConnectionContext): null => toolInvocations.complete(params, context),
 
     dispatchAction: async (params: unknown, context: WebSocketConnectionContext): Promise<null> => {
@@ -497,28 +495,13 @@ export const createAHPKernel = (
       if (peer.clientId === undefined) {
         throw new RpcError(JsonRpcErrorCodes.InvalidRequest, "Connection not initialized");
       }
-      const advertisement = await toolInvocations.prepareAdvertisement(peer, parsed.channel, parsed.action);
-      try {
-        const envelope = factory.dispatchAction({
-          channel: parsed.channel,
-          clientSeq: parsed.clientSeq,
-          action: parsed.action,
-          clientId: peer.clientId,
-          ...(advertisement === undefined ? {} : { admission: advertisement.current.bind(advertisement) }),
-        });
-        if (envelope.rejectionReason !== undefined) {
-          sendToPeer(peer, actionNotification(envelope));
-        } else {
-          advertisement?.activate(envelope.serverSeq);
-        }
-        return null;
-      } finally {
-        advertisement?.release();
-      }
+      const envelope = await factory.dispatchAction({ channel: parsed.channel, clientSeq: parsed.clientSeq, action: parsed.action, clientId: peer.clientId });
+      if (envelope.rejectionReason !== undefined) sendToPeer(peer, actionNotification(envelope));
+      return null;
     },
   };
 
-  const handlers: Record<string, JsonRpcHandler> = { ...baselineHandlers, ...toolInvocations.privateHandlers };
+  const handlers: Record<string, JsonRpcHandler> = { ...baselineHandlers, ...toolInvocations.privateHandlers, ...workViews?.handlers };
   if (protectedDelivery !== undefined) {
     handlers.initialize = async (params, context, invocation): Promise<InitializeResult> => {
       const peer = requirePeer(context);
@@ -600,11 +583,20 @@ export const createAHPKernel = (
 
   return {
     handlers,
+    discardListCursor(connectionId, cursor) {
+      const peer = peers.get(connectionId);
+      if (peer !== undefined) protectedDelivery?.discardCursor(peer, cursor);
+    },
+    settle(connectionId) {
+      const peer = peers.get(connectionId);
+      return peer === undefined || protectedDelivery === undefined ? Promise.resolve() : protectedDelivery.settle(peer);
+    },
+    initializedClientId(context) {
+      const peer = peers.get(context.connectionId);
+      return peer?.phase === "ready" && peer.context === context ? peer.clientId : undefined;
+    },
     drainTools: toolInvocations.drain,
     toolStats: toolInvocations.stats,
-    isToolCompletion: (params: unknown, context: WebSocketConnectionContext): boolean => (
-      toolInvocations.isCompletion(params, context)
-    ),
     onConnection: (context: WebSocketConnectionContext): void => {
       if (disposed) {
         context.close();
@@ -624,6 +616,7 @@ export const createAHPKernel = (
         }
         peer.closeNotified = true;
         peer.phase = "closed";
+        workViews?.remove(peer);
         protectedDelivery?.remove(peer);
         toolInvocations.removeConnection(context.connectionId);
         extension?.onConnectionClose(context.connectionId);
@@ -637,7 +630,7 @@ export const createAHPKernel = (
       if (peer === undefined || peer.phase === "closed" || peer.phase === "closing") {
         throw new RpcError(JsonRpcErrorCodes.InvalidRequest, "Connection is closing");
       }
-      if (peer.phase !== "ready" && dispatch.method !== "initialize") {
+      if (peer.phase !== "ready" && dispatch.method !== "initialize" && !workViews?.supportsRestricted(peer, dispatch.method)) {
         throw new RpcError(JsonRpcErrorCodes.InvalidRequest, "Connection not initialized");
       }
       if (AHP_REQUEST_METHODS.has(dispatch.method) && dispatch.kind !== "request") {
@@ -668,6 +661,8 @@ export const createAHPKernel = (
 
       }
       toolInvocations.dispose();
+      stopWorkInvalidation?.();
+      workViews?.dispose();
       protectedDelivery?.dispose();
       for (const peer of [...peers.values()]) {
         extension?.onConnectionClose(peer.context.connectionId);

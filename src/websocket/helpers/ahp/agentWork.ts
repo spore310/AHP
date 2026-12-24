@@ -1,38 +1,41 @@
 import { AhpErrorCodes, JsonRpcErrorCodes } from "@microsoft/agent-host-protocol";
 import { z } from "zod";
+import { workRequestSchemas } from "@work/helpers/protocol/schemas";
 
 import { AgentDirectoryError, type AgentDirectory, type AuthenticatedPrincipal, type PresenceBinding } from "@agents";
 import { RpcError } from "@jsonrpc";
-import { hasPortableTextTree, isPortableText, RepositoryError } from "@persistence";
-import { sessionUriSchema } from "@sessions/types";
-import {
-  WorkError,
-  WORK_MAX_INPUT_BYTES,
-  WORK_MAX_REQUEST_KEY_LENGTH,
-  WORK_MAX_RESULT_BYTES,
-  type AuthorizedAgentContext,
-  type SessionOwnerLookup,
-  type WorkService,
-} from "@work";
+import { isPortableText, RepositoryError } from "@persistence";
+import { WorkError, type WorkReadPort, type AuthorizedWorkView, type WorkRequestContext, type WorkApproval } from "@work";
+import { workConnection } from "./workContext";
+import { createWorkMutationHandlers, type ProtectedWorkMutations } from "./workMutations";
 
 import type { JsonRpcHandler, JsonRpcHandlers, WebSocketConnectionContext } from "../../types";
 import {
   AGENT_REGISTER_METHOD,
   AGENT_RENEW_METHOD,
   AGENT_UNREGISTER_METHOD,
-  WORK_CANCEL_METHOD,
-  WORK_CLAIM_METHOD,
-  WORK_COMPLETE_METHOD,
-  WORK_FAIL_METHOD,
   WORK_GET_METHOD,
-  WORK_RENEW_METHOD,
-  WORK_SUBMIT_METHOD,
 } from "./constants";
 
 export interface AgentWorkExtensionOptions {
   readonly agents?: AgentDirectory;
-  readonly work?: WorkService;
-  readonly sessionOwners: SessionOwnerLookup;
+  readonly work?: Pick<WorkReadPort, "get">;
+  readonly protectedWork?: ProtectedWorkBinding;
+}
+
+export interface ProtectedWorkBinding {
+  readonly projections?: {
+    readonly views: import("@work/helpers/views/types").WorkViews;
+    readonly events: Pick<import("@work").WorkEventPublisher, "subscribe">;
+    readonly chatProjection?: import("@work/helpers/chatProjection/types").WorkChatPresentation;
+    streamEpoch(): string;
+  };
+  bindingFailed?(error: unknown): void;
+  service?: ProtectedWorkMutations["service"];
+  worker?: ProtectedWorkMutations["worker"];
+  agentKey(context: WebSocketConnectionContext): string | undefined;
+  get(caller: WorkRequestContext, id: string): Promise<AuthorizedWorkView | null>;
+  changed?(): void;
 }
 
 export interface AgentWorkExtension {
@@ -57,60 +60,6 @@ const displayName = z.string().min(1).max(128).refine(
 ).refine(requiresPortableText, {
   message: "Display name contains unsupported characters",
 });
-const requestKey = z.string().min(1).max(WORK_MAX_REQUEST_KEY_LENGTH).refine(
-  (value) => value.trim().length > 0,
-  { message: "Request key must not be blank" },
-).refine(requiresPortableText, {
-  message: "Request key contains unsupported characters",
-});
-const workKind = z.string().min(1).max(128).refine(
-  (value) => value.trim().length > 0,
-  { message: "Work kind must not be blank" },
-);
-const workId = z.uuid();
-const leaseToken = z.uuid();
-const failureMessage = z.string().min(1).max(512).refine(
-  (value) => value.trim().length > 0,
-  { message: "Failure message must not be blank" },
-);
-
-const isPayloadInvalid = (value: unknown): boolean => (
-  value === undefined
-  || typeof value === "function"
-  || typeof value === "symbol"
-  || !hasPortableTextTree(value)
-);
-
-const isBoundedInput = (value: unknown): boolean => {
-  if (isPayloadInvalid(value)) {
-    return false;
-  }
-  try {
-    return Buffer.byteLength(JSON.stringify(value)) <= WORK_MAX_INPUT_BYTES;
-  } catch {
-    return false;
-  }
-};
-
-const isBoundedResult = (value: unknown): boolean => {
-  if (isPayloadInvalid(value)) {
-    return false;
-  }
-  try {
-    return Buffer.byteLength(JSON.stringify(value)) <= WORK_MAX_RESULT_BYTES;
-  } catch {
-    return false;
-  }
-};
-
-const boundedObject = z.record(z.string(), z.unknown()).refine(isBoundedInput, {
-  message: "Payload must be bounded JSON",
-});
-
-const boundedResult = z.record(z.string(), z.unknown()).refine(isBoundedResult, {
-  message: "Payload must be bounded JSON",
-});
-
 const registerSchema = z.object({
   version,
   agentKey,
@@ -119,50 +68,7 @@ const registerSchema = z.object({
 
 const renewSchema = z.object({ version }).strict();
 
-const boundedSessionUri = sessionUriSchema.max(2_048).refine(
-  (value) => isPortableText(value),
-  { message: "Session URI contains unsupported characters" },
-);
-
-const submitSchema = z.object({
-  version,
-  sessionUri: boundedSessionUri,
-  requestKey,
-  kind: workKind,
-  input: boundedObject,
-  targetAgentId: z.uuid().optional(),
-}).strict();
-
-const claimSchema = z.object({
-  version,
-  sessionUri: boundedSessionUri,
-}).strict();
-
-const leaseSchema = z.object({
-  version,
-  workId,
-  leaseToken,
-}).strict();
-
-const completeSchema = z.object({
-  version,
-  workId,
-  leaseToken,
-  result: boundedResult,
-}).strict();
-
-const failSchema = z.object({
-  version,
-  workId,
-  leaseToken,
-  retryable: z.boolean(),
-  message: failureMessage,
-}).strict();
-
-const cancelOrGetSchema = z.object({
-  version,
-  workId,
-}).strict();
+const getSchema = workRequestSchemas.get;
 
 const invalid = (): never => {
   throw new RpcError(JsonRpcErrorCodes.InvalidParams, "Request rejected");
@@ -186,6 +92,8 @@ const notConfigured = (): never => {
 
 const mapRepositoryError = (error: RepositoryError): never => {
   switch (error.code) {
+    case "outcome_unknown":
+      throw new RpcError(JsonRpcErrorCodes.InternalError, "Internal error", { version: 1, kind: "outcome_unknown", correlationId: error.correlationId });
     case "conflict":
       return conflict();
     case "not_found":
@@ -243,6 +151,10 @@ export const createAgentWorkExtension = (
   options: AgentWorkExtensionOptions,
 ): AgentWorkExtension => {
   const requirePrincipal = (context: WebSocketConnectionContext): AuthenticatedPrincipal => {
+    if (context.security) {
+      if (context.isSecurityCurrent?.() !== true) return authRequired();
+      return context.security.context.actor.principal;
+    }
     const { principal } = context;
     if (principal === undefined) {
       return authRequired();
@@ -257,7 +169,7 @@ export const createAgentWorkExtension = (
     return options.agents;
   };
 
-  const requireWork = (): WorkService => {
+  const requireWork = (): Pick<WorkReadPort, "get"> => {
     if (options.work === undefined) {
       return notConfigured();
     }
@@ -276,65 +188,32 @@ export const createAgentWorkExtension = (
     return binding;
   };
 
-  const authorizedAgentContext = (
-    context: WebSocketConnectionContext,
-  ): AuthorizedAgentContext => {
-    const principal = requirePrincipal(context);
-    const agents = requireAgents();
-    const binding = requireBinding(agents, principal, context);
-    return {
-      principal,
-      agentId: binding.agentId,
-      connectionId: context.connectionId,
-      generation: binding.generation,
-    };
-  };
-
-  const assertOwnedSession = (
-    sessionUri: string,
-    principal: AuthenticatedPrincipal,
-  ): void => {
-    const owner = options.sessionOwners.owner(sessionUri);
-    if (owner !== undefined && owner !== principal.subject) {
-      invalid();
-    }
-  };
-
   const handlers: Record<string, JsonRpcHandler> = {
+    ...(options.protectedWork?.service && options.protectedWork.worker
+      ? createWorkMutationHandlers({ service: options.protectedWork.service, worker: options.protectedWork.worker.bind(options.protectedWork) }, mapWorkError)
+      : {}),
     [AGENT_REGISTER_METHOD]: async (params, context) => {
       const principal = requirePrincipal(context);
       const agents = requireAgents();
       const parsed = registerSchema.parse(params);
-      // A connection holding another live agent can never bind a new one, so
-      // refuse before a durable registration row is created; there is no delete
-      // path to clean a stranded row up later. Re-registering the connection's
-      // own agent key stays allowed (the binding is idempotent).
-      const connected = agents.getByConnection(context.connectionId);
-      if (connected !== undefined) {
-        const bound = await agents.getRegistration(connected.agentId);
-        if (bound === undefined
-          || bound.principalSubject !== principal.subject
-          || bound.agentKey !== parsed.agentKey) {
-          conflict();
-        }
+      if (context.security) {
+        const actor = context.security.context.actor;
+        const key = options.protectedWork ? options.protectedWork.agentKey(context) : actor.kind === "agent" ? actor.agentId : undefined;
+        if (actor.kind !== "agent" || key !== parsed.agentKey) return invalid();
       }
       try {
-        const registration = await agents.register(
-          principal,
-          parsed.agentKey,
-          parsed.displayName,
-        );
-        const binding = agents.bindPresence(
-          registration.id,
-          principal,
-          context.connectionId,
-        );
+        const binding = await agents.registerPresence(principal, parsed.agentKey, context.connectionId, {
+          ...(parsed.displayName === undefined ? {} : { displayName: parsed.displayName }),
+          ...(context.security && { current: () => context.isSecurityCurrent?.() === true }),
+          requireExecutionEpoch: options.protectedWork !== undefined,
+        });
         return {
           version: 1,
-          agentId: registration.id,
+          agentId: binding.agentId,
           presenceExpiresAt: toIso(binding.expiresAt),
         };
       } catch (error) {
+        options.protectedWork?.bindingFailed?.(error);
         return mapAgentError(error);
       }
     },
@@ -362,116 +241,33 @@ export const createAgentWorkExtension = (
       const binding = agents.getByConnection(context.connectionId);
       if (binding !== undefined && binding.principalSubject === principal.subject) {
         agents.releasePresence(binding);
+        options.protectedWork?.changed?.();
       }
       return null;
     },
 
-    [WORK_SUBMIT_METHOD]: async (params, context) => {
+    [WORK_GET_METHOD]: async (params, context, invocation) => {
       const principal = requirePrincipal(context);
-      const work = requireWork();
-      const parsed = submitSchema.parse(params);
-      assertOwnedSession(parsed.sessionUri, principal);
+      const parsed = getSchema.parse(params);
       try {
-        const submitted = await work.submit(principal, {
-          sessionUri: parsed.sessionUri,
-          requestKey: parsed.requestKey,
-          kind: parsed.kind,
-          input: parsed.input,
-          ...(parsed.targetAgentId !== undefined
-            ? { targetAgentId: parsed.targetAgentId }
-            : {}),
-        });
-        return { version: 1, workId: submitted.id };
-      } catch (error) {
-        return mapWorkError(error);
-      }
-    },
-
-    [WORK_CLAIM_METHOD]: async (params, context) => {
-      const work = requireWork();
-      const agent = authorizedAgentContext(context);
-      const parsed = claimSchema.parse(params);
-      assertOwnedSession(parsed.sessionUri, agent.principal);
-      try {
-        const lease = await work.claim(agent, parsed.sessionUri);
-        if (lease === null) {
-          return { version: 1, work: null };
+        if (context.security) {
+          if (!invocation.guardReply || invocation.kind !== "request") return invalid();
+          const caller = workConnection(context);
+          let receipt: WorkApproval | undefined;
+          const retainReply = (approval: WorkApproval) => {
+            if (receipt) return invalid();
+            receipt = approval;
+            invocation.onReplySettled(() => {
+              approval.release();
+            });
+          };
+          const view = await options.protectedWork?.get({ ...caller, retainReply }, parsed.workId) ?? null;
+          const check = () => caller.isCurrent() && (view === null || receipt?.isCurrent() === true);
+          if (!check()) return invalid();
+          invocation.guardReply(check);
+          return { version: 1, work: view };
         }
-        return {
-          version: 1,
-          work: {
-            workId: lease.workId,
-            sessionUri: lease.sessionUri,
-            kind: lease.kind,
-            input: lease.input,
-            leaseToken: lease.leaseToken,
-            leaseExpiresAt: lease.leaseExpiresAt,
-            attempt: lease.attempt,
-          },
-        };
-      } catch (error) {
-        return mapWorkError(error);
-      }
-    },
-
-    [WORK_RENEW_METHOD]: async (params, context) => {
-      const work = requireWork();
-      const agent = authorizedAgentContext(context);
-      const parsed = leaseSchema.parse(params);
-      try {
-        const renewed = await work.renew(agent, parsed.workId, parsed.leaseToken);
-        return { version: 1, leaseExpiresAt: renewed.leaseExpiresAt };
-      } catch (error) {
-        return mapWorkError(error);
-      }
-    },
-
-    [WORK_COMPLETE_METHOD]: async (params, context) => {
-      const work = requireWork();
-      const agent = authorizedAgentContext(context);
-      const parsed = completeSchema.parse(params);
-      try {
-        await work.complete(agent, parsed.workId, parsed.leaseToken, parsed.result);
-        return null;
-      } catch (error) {
-        return mapWorkError(error);
-      }
-    },
-
-    [WORK_FAIL_METHOD]: async (params, context) => {
-      const work = requireWork();
-      const agent = authorizedAgentContext(context);
-      const parsed = failSchema.parse(params);
-      try {
-        const failed = await work.fail(agent, parsed.workId, parsed.leaseToken, {
-          retryable: parsed.retryable,
-          message: parsed.message,
-        });
-        return { version: 1, status: failed.status };
-      } catch (error) {
-        return mapWorkError(error);
-      }
-    },
-
-    [WORK_CANCEL_METHOD]: async (params, context) => {
-      const principal = requirePrincipal(context);
-      const work = requireWork();
-      const parsed = cancelOrGetSchema.parse(params);
-      try {
-        await work.cancel(principal, parsed.workId);
-        return null;
-      } catch (error) {
-        return mapWorkError(error);
-      }
-    },
-
-    [WORK_GET_METHOD]: async (params, context) => {
-      const principal = requirePrincipal(context);
-      const work = requireWork();
-      const parsed = cancelOrGetSchema.parse(params);
-      try {
-        const view = await work.get(principal, parsed.workId);
-        return { version: 1, work: view };
+        return { version: 1, work: await requireWork().get(principal, parsed.workId) };
       } catch (error) {
         return mapWorkError(error);
       }
@@ -482,6 +278,7 @@ export const createAgentWorkExtension = (
     handlers,
     onConnectionClose(connectionId: string): void {
       options.agents?.releaseConnection(connectionId);
+      options.protectedWork?.changed?.();
     },
     dispose(): void {
       // Presence is connection-scoped and released by the binding owner.

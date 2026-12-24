@@ -1,5 +1,5 @@
 import type { BindingInstallationToken, ResourceInstallationToken, PolicyRef, PolicyScopeRules, ReferenceAuthorizer, ResourceRef, TrustedRequestContext } from "@authorization";
-import type { ToolPolicyFactory } from "@toolPolicy";
+import type { PolicyFactory } from "@authorization/policies";
 
 export interface SessionCreationCapabilityRef { readonly key: string; readonly revision: number }
 export interface CreatorBindingTemplate {
@@ -12,6 +12,11 @@ export interface CreatorBindingTemplate {
 }
 export interface CreatorBootstrapTemplate { readonly id: string; readonly revision: number; readonly bindings: readonly CreatorBindingTemplate[] }
 export interface SessionTypePolicyRegistration {
+  readonly work?: import("@work/helpers/authorization/types").SessionWorkPolicyRegistration;
+  readonly restoration?: {
+    prepare(input: { readonly session: import("@persistence/helpers/durability/types").StoredSession; readonly signal: AbortSignal }):
+    Promise<{ readonly bindings: readonly import("@authorization").ScopedPolicyBinding[]; isCurrent(): boolean } | undefined>;
+  };
   readonly rules: PolicyScopeRules;
   readonly creatorBootstrap?: CreatorBootstrapTemplate;
   readonly creation: {
@@ -53,7 +58,7 @@ export type SessionCreationApproval = { readonly effect: "deny"; release(): void
 };
 export interface SessionCreationSecurityOptions {
   readonly registry: ReferenceAuthorizer;
-  readonly policies: ToolPolicyFactory;
+  readonly policies: PolicyFactory;
   readonly prepareDeadlineMs?: number;
   readonly maxPendingCreates?: number;
   readonly maxSettlingSessions?: number;
@@ -68,9 +73,10 @@ export interface SessionRecordOwnership {
 }
 export interface SessionFactoryAuthorization {
   usesRegistry(registry: ReferenceAuthorizer): boolean;
+  resolveWorkType(type: import("@persistence").StoredSession["type"]): import("../sessionTypes/types").ResolvedSessionType;
   isReady(expected: ResourceRef<"session">): boolean;
   createSession(params: unknown, caller: SessionCreationContext): Promise<void>;
   getResource(sessionUri: string): ResourceRef<"session"> | undefined;
-  disposeSession(expected: ResourceRef<"session">): Promise<boolean>;
+  disposeSession(expected: ResourceRef<"session">, admission?: () => boolean): Promise<boolean>;
   isSettling(sessionUri: string): boolean;
 }

@@ -1,0 +1,909 @@
+{
+  "title": "Agent Hosting Protocol — distributed hardening plan",
+  "status": "PLAN READY",
+  "implementation_status": "NOT STARTED",
+  "source": {
+    "repository": "spore310/AHP",
+    "branch": "feature/ahp-v1",
+    "commit": "6e9aab27a6ebc315b017558954d0c59eb533ea0f"
+  },
+  "date": "2026-11-28",
+  "timezone": "America/New_York",
+  "install_path": "docs/plans/host/AHP_Distributed_Hardening_Plan",
+  "entrypoint": "PROMPT.md",
+  "packets": [
+    {
+      "id": "P00",
+      "file": "packets/P00_Baseline_Reconciliation.md",
+      "depends_on": [],
+      "handoff": "handoffs/P00.md",
+      "criteria": [
+        {
+          "id": "DH00-01",
+          "status": "NOT RUN",
+          "test_cases": "T01"
+        },
+        {
+          "id": "DH00-02",
+          "status": "NOT RUN",
+          "test_cases": "T01"
+        },
+        {
+          "id": "DH00-03",
+          "status": "NOT RUN",
+          "test_cases": "T01"
+        },
+        {
+          "id": "DH00-04",
+          "status": "NOT RUN",
+          "test_cases": "T53"
+        },
+        {
+          "id": "DH00-05",
+          "status": "NOT RUN",
+          "test_cases": "T53"
+        },
+        {
+          "id": "DH00-06",
+          "status": "NOT RUN",
+          "test_cases": "T50"
+        },
+        {
+          "id": "DH00-07",
+          "status": "NOT RUN",
+          "test_cases": "T54"
+        },
+        {
+          "id": "DH00-08",
+          "status": "NOT RUN",
+          "test_cases": "T53"
+        }
+      ]
+    },
+    {
+      "id": "P01",
+      "file": "packets/P01_Authority_Freshness.md",
+      "depends_on": [
+        "P00"
+      ],
+      "handoff": "handoffs/P01.md",
+      "criteria": [
+        {
+          "id": "DH01-01",
+          "status": "NOT RUN",
+          "test_cases": "T02"
+        },
+        {
+          "id": "DH01-02",
+          "status": "NOT RUN",
+          "test_cases": "T03"
+        },
+        {
+          "id": "DH01-03",
+          "status": "NOT RUN",
+          "test_cases": "T04"
+        },
+        {
+          "id": "DH01-04",
+          "status": "NOT RUN",
+          "test_cases": "T05"
+        },
+        {
+          "id": "DH01-05",
+          "status": "NOT RUN",
+          "test_cases": "T06"
+        },
+        {
+          "id": "DH01-06",
+          "status": "NOT RUN",
+          "test_cases": "T07"
+        },
+        {
+          "id": "DH01-07",
+          "status": "NOT RUN",
+          "test_cases": "T08"
+        },
+        {
+          "id": "DH01-08",
+          "status": "NOT RUN",
+          "test_cases": "T09"
+        },
+        {
+          "id": "DH01-09",
+          "status": "NOT RUN",
+          "test_cases": "T02, T03, T53"
+        },
+        {
+          "id": "DH01-10",
+          "status": "NOT RUN",
+          "test_cases": "T07, T08"
+        }
+      ]
+    },
+    {
+      "id": "P02",
+      "file": "packets/P02_Buffered_Delivery.md",
+      "depends_on": [
+        "P01"
+      ],
+      "handoff": "handoffs/P02.md",
+      "criteria": [
+        {
+          "id": "DH02-01",
+          "status": "NOT RUN",
+          "test_cases": "T10"
+        },
+        {
+          "id": "DH02-02",
+          "status": "NOT RUN",
+          "test_cases": "T11"
+        },
+        {
+          "id": "DH02-03",
+          "status": "NOT RUN",
+          "test_cases": "T12"
+        },
+        {
+          "id": "DH02-04",
+          "status": "NOT RUN",
+          "test_cases": "T13, T55"
+        },
+        {
+          "id": "DH02-05",
+          "status": "NOT RUN",
+          "test_cases": "T14"
+        },
+        {
+          "id": "DH02-06",
+          "status": "NOT RUN",
+          "test_cases": "T15"
+        },
+        {
+          "id": "DH02-07",
+          "status": "NOT RUN",
+          "test_cases": "T28"
+        },
+        {
+          "id": "DH02-08",
+          "status": "NOT RUN",
+          "test_cases": "T16"
+        },
+        {
+          "id": "DH02-09",
+          "status": "NOT RUN",
+          "test_cases": "T12, T16, T39"
+        },
+        {
+          "id": "DH02-10",
+          "status": "NOT RUN",
+          "test_cases": "T12, T14"
+        }
+      ]
+    },
+    {
+      "id": "P03",
+      "file": "packets/P03_Routing_Subscriptions.md",
+      "depends_on": [
+        "P01",
+        "P02"
+      ],
+      "handoff": "handoffs/P03.md",
+      "criteria": [
+        {
+          "id": "DH03-01",
+          "status": "NOT RUN",
+          "test_cases": "T17"
+        },
+        {
+          "id": "DH03-02",
+          "status": "NOT RUN",
+          "test_cases": "T11, T17"
+        },
+        {
+          "id": "DH03-03",
+          "status": "NOT RUN",
+          "test_cases": "T19"
+        },
+        {
+          "id": "DH03-04",
+          "status": "NOT RUN",
+          "test_cases": "T18"
+        },
+        {
+          "id": "DH03-05",
+          "status": "NOT RUN",
+          "test_cases": "T20"
+        },
+        {
+          "id": "DH03-06",
+          "status": "NOT RUN",
+          "test_cases": "T20"
+        },
+        {
+          "id": "DH03-07",
+          "status": "NOT RUN",
+          "test_cases": "T22"
+        },
+        {
+          "id": "DH03-08",
+          "status": "NOT RUN",
+          "test_cases": "T21"
+        },
+        {
+          "id": "DH03-09",
+          "status": "NOT RUN",
+          "test_cases": "T07, T33"
+        },
+        {
+          "id": "DH03-10",
+          "status": "NOT RUN",
+          "test_cases": "T14"
+        }
+      ]
+    },
+    {
+      "id": "P04",
+      "file": "packets/P04_Authorized_Pagination.md",
+      "depends_on": [
+        "P01",
+        "P02",
+        "P03"
+      ],
+      "handoff": "handoffs/P04.md",
+      "criteria": [
+        {
+          "id": "DH04-01",
+          "status": "NOT RUN",
+          "test_cases": "T23"
+        },
+        {
+          "id": "DH04-02",
+          "status": "NOT RUN",
+          "test_cases": "T24"
+        },
+        {
+          "id": "DH04-03",
+          "status": "NOT RUN",
+          "test_cases": "T24, T28"
+        },
+        {
+          "id": "DH04-04",
+          "status": "NOT RUN",
+          "test_cases": "T27"
+        },
+        {
+          "id": "DH04-05",
+          "status": "NOT RUN",
+          "test_cases": "T25"
+        },
+        {
+          "id": "DH04-06",
+          "status": "NOT RUN",
+          "test_cases": "T28, T55"
+        },
+        {
+          "id": "DH04-07",
+          "status": "NOT RUN",
+          "test_cases": "T18, T29"
+        },
+        {
+          "id": "DH04-08",
+          "status": "NOT RUN",
+          "test_cases": "T29, T52"
+        },
+        {
+          "id": "DH04-09",
+          "status": "NOT RUN",
+          "test_cases": "T19, T24"
+        },
+        {
+          "id": "DH04-10",
+          "status": "NOT RUN",
+          "test_cases": "T24, T27"
+        }
+      ]
+    },
+    {
+      "id": "P05",
+      "file": "packets/P05_Horizontal_Scaling.md",
+      "depends_on": [
+        "P03",
+        "P04"
+      ],
+      "handoff": "handoffs/P05.md",
+      "criteria": [
+        {
+          "id": "DH05-01",
+          "status": "NOT RUN",
+          "test_cases": "T30, T31"
+        },
+        {
+          "id": "DH05-02",
+          "status": "NOT RUN",
+          "test_cases": "T32"
+        },
+        {
+          "id": "DH05-03",
+          "status": "NOT RUN",
+          "test_cases": "T33"
+        },
+        {
+          "id": "DH05-04",
+          "status": "NOT RUN",
+          "test_cases": "T30"
+        },
+        {
+          "id": "DH05-05",
+          "status": "NOT RUN",
+          "test_cases": "T19"
+        },
+        {
+          "id": "DH05-06",
+          "status": "NOT RUN",
+          "test_cases": "T30"
+        },
+        {
+          "id": "DH05-07",
+          "status": "NOT RUN",
+          "test_cases": "T31, T40"
+        },
+        {
+          "id": "DH05-08",
+          "status": "NOT RUN",
+          "test_cases": "T09, T31"
+        },
+        {
+          "id": "DH05-09",
+          "status": "NOT RUN",
+          "test_cases": "T32, T33"
+        }
+      ]
+    },
+    {
+      "id": "P06",
+      "file": "packets/P06_Lifecycle_Capacity_Ordering.md",
+      "depends_on": [
+        "P01",
+        "P02",
+        "P03"
+      ],
+      "handoff": "handoffs/P06.md",
+      "criteria": [
+        {
+          "id": "DH06-01",
+          "status": "NOT RUN",
+          "test_cases": "T34"
+        },
+        {
+          "id": "DH06-02",
+          "status": "NOT RUN",
+          "test_cases": "T35"
+        },
+        {
+          "id": "DH06-03",
+          "status": "NOT RUN",
+          "test_cases": "T36"
+        },
+        {
+          "id": "DH06-04",
+          "status": "NOT RUN",
+          "test_cases": "T16, T35, T46"
+        },
+        {
+          "id": "DH06-05",
+          "status": "NOT RUN",
+          "test_cases": "T37"
+        },
+        {
+          "id": "DH06-06",
+          "status": "NOT RUN",
+          "test_cases": "T16"
+        },
+        {
+          "id": "DH06-07",
+          "status": "NOT RUN",
+          "test_cases": "T38"
+        },
+        {
+          "id": "DH06-08",
+          "status": "NOT RUN",
+          "test_cases": "T39"
+        },
+        {
+          "id": "DH06-09",
+          "status": "NOT RUN",
+          "test_cases": "T40"
+        },
+        {
+          "id": "DH06-10",
+          "status": "NOT RUN",
+          "test_cases": "T41, T45"
+        }
+      ]
+    },
+    {
+      "id": "P07",
+      "file": "packets/P07_Work_Tools_Recovery.md",
+      "depends_on": [
+        "P01",
+        "P02",
+        "P03",
+        "P06"
+      ],
+      "handoff": "handoffs/P07.md",
+      "criteria": [
+        {
+          "id": "DH07-01",
+          "status": "NOT RUN",
+          "test_cases": "T20"
+        },
+        {
+          "id": "DH07-02",
+          "status": "NOT RUN",
+          "test_cases": "T42"
+        },
+        {
+          "id": "DH07-03",
+          "status": "NOT RUN",
+          "test_cases": "T43, T44"
+        },
+        {
+          "id": "DH07-04",
+          "status": "NOT RUN",
+          "test_cases": "T44"
+        },
+        {
+          "id": "DH07-05",
+          "status": "NOT RUN",
+          "test_cases": "T15, T46"
+        },
+        {
+          "id": "DH07-06",
+          "status": "NOT RUN",
+          "test_cases": "T45"
+        },
+        {
+          "id": "DH07-07",
+          "status": "NOT RUN",
+          "test_cases": "T46"
+        },
+        {
+          "id": "DH07-08",
+          "status": "NOT RUN",
+          "test_cases": "T44, T53"
+        }
+      ]
+    },
+    {
+      "id": "P08",
+      "file": "packets/P08_Production_Deployment.md",
+      "depends_on": [
+        "P04",
+        "P05",
+        "P06",
+        "P07"
+      ],
+      "handoff": "handoffs/P08.md",
+      "criteria": [
+        {
+          "id": "DH08-01",
+          "status": "NOT RUN",
+          "test_cases": "T47"
+        },
+        {
+          "id": "DH08-02",
+          "status": "NOT RUN",
+          "test_cases": "T48, T51"
+        },
+        {
+          "id": "DH08-03",
+          "status": "NOT RUN",
+          "test_cases": "T37, T49, T52"
+        },
+        {
+          "id": "DH08-04",
+          "status": "NOT RUN",
+          "test_cases": "T31, T49"
+        },
+        {
+          "id": "DH08-05",
+          "status": "NOT RUN",
+          "test_cases": "T48"
+        },
+        {
+          "id": "DH08-06",
+          "status": "NOT RUN",
+          "test_cases": "T53"
+        },
+        {
+          "id": "DH08-07",
+          "status": "NOT RUN",
+          "test_cases": "T51"
+        },
+        {
+          "id": "DH08-08",
+          "status": "NOT RUN",
+          "test_cases": "T50"
+        },
+        {
+          "id": "DH08-09",
+          "status": "NOT RUN",
+          "test_cases": "T50"
+        },
+        {
+          "id": "DH08-10",
+          "status": "NOT RUN",
+          "test_cases": "T52, T53"
+        }
+      ]
+    },
+    {
+      "id": "P09",
+      "file": "packets/P09_Conformance_Review.md",
+      "depends_on": [
+        "P01",
+        "P02",
+        "P03",
+        "P04",
+        "P05",
+        "P06",
+        "P07",
+        "P08"
+      ],
+      "handoff": "handoffs/P09.md",
+      "criteria": [
+        {
+          "id": "DH09-01",
+          "status": "NOT RUN",
+          "test_cases": "T01–T55"
+        },
+        {
+          "id": "DH09-02",
+          "status": "NOT RUN",
+          "test_cases": "T01, T10–T18, T23–T29"
+        },
+        {
+          "id": "DH09-03",
+          "status": "NOT RUN",
+          "test_cases": "T02–T09, T40–T43, T50"
+        },
+        {
+          "id": "DH09-04",
+          "status": "NOT RUN",
+          "test_cases": "T30, T32, T33, T40"
+        },
+        {
+          "id": "DH09-05",
+          "status": "NOT RUN",
+          "test_cases": "T31, T47–T49"
+        },
+        {
+          "id": "DH09-06",
+          "status": "NOT RUN",
+          "test_cases": "T52"
+        },
+        {
+          "id": "DH09-07",
+          "status": "NOT RUN",
+          "test_cases": "T53"
+        },
+        {
+          "id": "DH09-08",
+          "status": "NOT RUN",
+          "test_cases": "T53"
+        },
+        {
+          "id": "DH09-09",
+          "status": "NOT RUN",
+          "test_cases": "T53"
+        }
+      ]
+    },
+    {
+      "id": "P10",
+      "file": "packets/P10_Archive_Final_Handoff.md",
+      "depends_on": [
+        "P09"
+      ],
+      "handoff": "handoffs/P10.md",
+      "criteria": [
+        {
+          "id": "DH10-01",
+          "status": "NOT RUN",
+          "test_cases": "T53"
+        },
+        {
+          "id": "DH10-02",
+          "status": "NOT RUN",
+          "test_cases": "T54"
+        },
+        {
+          "id": "DH10-03",
+          "status": "NOT RUN",
+          "test_cases": "T54"
+        },
+        {
+          "id": "DH10-04",
+          "status": "NOT RUN",
+          "test_cases": "T54"
+        },
+        {
+          "id": "DH10-05",
+          "status": "NOT RUN",
+          "test_cases": "T53"
+        },
+        {
+          "id": "DH10-06",
+          "status": "NOT RUN",
+          "test_cases": "T54"
+        },
+        {
+          "id": "DH10-07",
+          "status": "NOT RUN",
+          "test_cases": "T54"
+        },
+        {
+          "id": "DH10-08",
+          "status": "NOT RUN",
+          "test_cases": "T54"
+        }
+      ]
+    }
+  ],
+  "acceptance_count": 102,
+  "test_scenario_count": 55,
+  "plan_review": "PASS after two targeted corrections",
+  "executed_evidence": [
+    "Four focused baseline router diagnostic outcomes"
+  ],
+  "not_executed": [
+    "Feature implementation",
+    "Full repository validation",
+    "Real PostgreSQL conformance",
+    "Compose acceptance",
+    "Kubernetes acceptance"
+  ],
+  "package_validation": {
+    "status": "PASS",
+    "markdown_files": 45,
+    "packets": 11,
+    "handoffs": 11,
+    "acceptance_criteria": 102,
+    "test_scenarios": 55,
+    "local_links": 205,
+    "pinned_repository_links": 45
+  },
+  "files": [
+    {
+      "path": "ACCEPTANCE.md",
+      "bytes": 25094,
+      "sha256": "ade758b2e40602fd5769c4e17cb529332310cb5eec4b8eee41dbc8db349d68da"
+    },
+    {
+      "path": "ARCHIVE.md",
+      "bytes": 4876,
+      "sha256": "a8811d9b773bcf24ce2f49f18c3d85a054eb4a04859eb304b0666bf295e96c91"
+    },
+    {
+      "path": "CONTRACTS.md",
+      "bytes": 17016,
+      "sha256": "e9dee68a61e62e93937ccb794b1db48a0a7d4cc2cfee241e00b7867fdda9683c"
+    },
+    {
+      "path": "CURRENT_STATE.md",
+      "bytes": 5453,
+      "sha256": "9268de8645c0259ff8252058313c0dfe247312bca0baafa6e8b3a10c2d49c7a3"
+    },
+    {
+      "path": "DECISIONS.md",
+      "bytes": 6225,
+      "sha256": "89ea2ec759c3ac43564b612fac66f5e5b3fe65e6596f5105d22fdaafcfedf779"
+    },
+    {
+      "path": "DELIVERY_VALIDATION.md",
+      "bytes": 2412,
+      "sha256": "f6c62fe293cd9d21c9326c83232c3ff22e635ba57758b0adfbf563c5167f2f81"
+    },
+    {
+      "path": "FINAL_CHAT_TEMPLATE.md",
+      "bytes": 3829,
+      "sha256": "15318d3b7468548143bee5395debf8337b1e466a9faa9c2de7261443268ea4ce"
+    },
+    {
+      "path": "HANDOFF.md",
+      "bytes": 2202,
+      "sha256": "f28e3d13603f817594bbbdf317e4790e0e4f9c0577929502073a1edea3d65f58"
+    },
+    {
+      "path": "LEDGER.md",
+      "bytes": 4125,
+      "sha256": "6a104562e42589f36310a413fb5c3bc02dc10712644ca87112965819a22a06e0"
+    },
+    {
+      "path": "NOTEPAD.md",
+      "bytes": 1816,
+      "sha256": "1cf2b7b1a546d1c96b66c04fb5a61d73af1832aefd39bfe56b772de6ed8b24a1"
+    },
+    {
+      "path": "PLAN_REVIEW.md",
+      "bytes": 2142,
+      "sha256": "db353a67df38049097f0050872a84cf12926db47044e977de1f1541d354a0405"
+    },
+    {
+      "path": "PREFLIGHT.md",
+      "bytes": 2059,
+      "sha256": "7ee69f9e8985f75b683b7c33328d1c8852008ec43cba2a4a54def879168df534"
+    },
+    {
+      "path": "PRODUCTION_BASELINE.md",
+      "bytes": 5091,
+      "sha256": "7bb4965505d09f38fcfa475b4bb905271002c5e5698f8b43d9ae9474b3f3560d"
+    },
+    {
+      "path": "PROMPT.md",
+      "bytes": 9121,
+      "sha256": "46cefea4742cf60f2018c0265efaa0e37abf7bee8ea7e2984ca7b95dba7dbc2e"
+    },
+    {
+      "path": "README.md",
+      "bytes": 5561,
+      "sha256": "993f2f399a56d067b97ca2bae33cd46e424e950763fea40d4aacc54008aa8942"
+    },
+    {
+      "path": "REVIEW.md",
+      "bytes": 7333,
+      "sha256": "c151e25f0fb55731bf697782655ba50cd540e0eaa4d2bae84775b8994afa36f5"
+    },
+    {
+      "path": "SOURCES.md",
+      "bytes": 9655,
+      "sha256": "8672f028a4f7c8c93a60476637c237aa50ac9a2ab89fed70d7f017528f058819"
+    },
+    {
+      "path": "TEST_MATRIX.md",
+      "bytes": 12020,
+      "sha256": "72531bda1ed8a850aa8b561655a33b3431c4605db6e75b34ca7fe47f8b925895"
+    },
+    {
+      "path": "VERIFICATION.md",
+      "bytes": 8988,
+      "sha256": "cac328d1e99c719e99670bafa2b3edf1fa884ad89fc049b0fb5e6f17cda75673"
+    },
+    {
+      "path": "evidence/BASELINE.md",
+      "bytes": 3026,
+      "sha256": "bf0ad99b285656d449adcb843c96a6748ff49a3425b442737f3bea8c101b4593"
+    },
+    {
+      "path": "evidence/README.md",
+      "bytes": 682,
+      "sha256": "181ad04b2ca3aaf418d5cf6b55f84506e250ea7f65d8e208e794ba6399d16eb6"
+    },
+    {
+      "path": "evidence/router-review-probes.mjs",
+      "bytes": 7582,
+      "sha256": "a4ba468f4015dc12ae044bbdd2e2213844360e275b349ecac27a78bff57fb99f"
+    },
+    {
+      "path": "handoffs/P00.md",
+      "bytes": 1642,
+      "sha256": "2c18cbf3154a6c965d554acf4b460545176a2f8533ab7af7f97f4f7b935488d0"
+    },
+    {
+      "path": "handoffs/P01.md",
+      "bytes": 1807,
+      "sha256": "1e2f538494f02080d5b0e70edfac2f83040cba13eabddbb40ff290e3aee967c0"
+    },
+    {
+      "path": "handoffs/P02.md",
+      "bytes": 1769,
+      "sha256": "d834f7ad9edc798bcf18fd5ee75db3ed2bc2fab0fb9ec76595793056ebe1d97a"
+    },
+    {
+      "path": "handoffs/P03.md",
+      "bytes": 1801,
+      "sha256": "3f9baf76f43021ced3a61480c4de1cb05911ebae142c21b5cacc0e325b2b1ccf"
+    },
+    {
+      "path": "handoffs/P04.md",
+      "bytes": 1774,
+      "sha256": "67e342b74abd8481097089d3c68e2e92549cb0886e6453ba6ad75d4ae7e20822"
+    },
+    {
+      "path": "handoffs/P05.md",
+      "bytes": 1747,
+      "sha256": "b26ea0bd2bfdd71ee0ca04136f5370b0a747fee551e4aed457744eb5f1d08d49"
+    },
+    {
+      "path": "handoffs/P06.md",
+      "bytes": 1786,
+      "sha256": "fcabcc5aaec6c2de1a105f6b8929b7e4481b2daebe1decd04e44fb081794dceb"
+    },
+    {
+      "path": "handoffs/P07.md",
+      "bytes": 1708,
+      "sha256": "6628bb8acc36142c3168dd7e9514bb818b7ed31cbb2aa2c31d6d33db203af165"
+    },
+    {
+      "path": "handoffs/P08.md",
+      "bytes": 1811,
+      "sha256": "baecd64ef0438a8c7de1eac7bfa70523ed0f346898fa3856f4c956c0195e310b"
+    },
+    {
+      "path": "handoffs/P09.md",
+      "bytes": 1765,
+      "sha256": "2bcdcd622415a461f5a7921346cf1a52b3be0f57d9566cb77c7088aa7e23a779"
+    },
+    {
+      "path": "handoffs/P10.md",
+      "bytes": 1666,
+      "sha256": "47e2aa7993c2e303dfcc1a1009ce850d4d66adf1f85cc7b45c193237944c9569"
+    },
+    {
+      "path": "handoffs/README.md",
+      "bytes": 1128,
+      "sha256": "19aed01ed30c0fecf43bc4959317fc1313fbbe3793580f5094bc297b890a7f56"
+    },
+    {
+      "path": "packets/P00_Baseline_Reconciliation.md",
+      "bytes": 6085,
+      "sha256": "f92b5031c8c5a93abbff10e39e71c05d2020db1db12b37da5d58fdc9c73b8964"
+    },
+    {
+      "path": "packets/P01_Authority_Freshness.md",
+      "bytes": 7203,
+      "sha256": "d13883d736a3d7f4fb2c0b5a652c3a0e317a759497012c6bed6a83a7abdb21ce"
+    },
+    {
+      "path": "packets/P02_Buffered_Delivery.md",
+      "bytes": 7110,
+      "sha256": "41da6fa39f9405fbe76015a133cf8a4b2bae2c504ea53a75b4cb14aa4fd512d6"
+    },
+    {
+      "path": "packets/P03_Routing_Subscriptions.md",
+      "bytes": 6440,
+      "sha256": "d1175e5c771d2aecc2c82335587d98712fb7e68a86212b782ee1d8e652997775"
+    },
+    {
+      "path": "packets/P04_Authorized_Pagination.md",
+      "bytes": 6458,
+      "sha256": "2f5209eed60743f2324149a87561a11f1a12a1cf72230d93c5cd6c2da6d75d91"
+    },
+    {
+      "path": "packets/P05_Horizontal_Scaling.md",
+      "bytes": 6446,
+      "sha256": "e949cc46db3b0eda768cad64f85e3d3402df8abccfd441311584be5eb99b8528"
+    },
+    {
+      "path": "packets/P06_Lifecycle_Capacity_Ordering.md",
+      "bytes": 6627,
+      "sha256": "3b65e68c897d78895e9bbb40c7bcd379276ea792f12b3c9d007dfd3918219f5a"
+    },
+    {
+      "path": "packets/P07_Work_Tools_Recovery.md",
+      "bytes": 5951,
+      "sha256": "e40d30494bd4d1c8a762b92cd9119d4e473c3d67eb8a419cd817c6816dc26acf"
+    },
+    {
+      "path": "packets/P08_Production_Deployment.md",
+      "bytes": 7116,
+      "sha256": "edf7dafd7f2c8a4ef92d477c5259a8e5c9bbff25c6e5c16e0a21728bdb92eefb"
+    },
+    {
+      "path": "packets/P09_Conformance_Review.md",
+      "bytes": 6430,
+      "sha256": "d4714481b0797baa6f6de4a1e291826aac4c053f5aad1f0e97c2aefafbc603a0"
+    },
+    {
+      "path": "packets/P10_Archive_Final_Handoff.md",
+      "bytes": 5463,
+      "sha256": "a7e02cacc23ed5c4863a96e69284a7f11d3574687ddac47b769008ca31304986"
+    },
+    {
+      "path": "packets/README.md",
+      "bytes": 2568,
+      "sha256": "1d8d34d99a6077a5d0dc98b56f2ceba6b172594cd9fd43dc87dd3cd63fb75b92"
+    }
+  ],
+  "hash_scope": "Every payload file except manifest.json itself"
+}

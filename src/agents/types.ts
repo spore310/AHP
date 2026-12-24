@@ -1,7 +1,23 @@
 import type { AgentRegistrationRecord, AgentRegistrationRepository } from "@persistence/types";
+import type { RegisteredAgentIdentity } from "@work/types";
+
+export interface AgentWorkConfig {
+  readonly defaultMaxActiveClaims?: number;
+  readonly identities?: readonly {
+    readonly identity: { readonly domainId: string; readonly subject: string; readonly agentKey: string; readonly actorAgentId?: string };
+    readonly maxActiveClaims?: number;
+    readonly allowedKinds?: readonly string[];
+  }[];
+}
+
+export interface AgentWorkConfiguration {
+  resolve(identity: RegisteredAgentIdentity): { readonly revision: string; readonly maxActiveClaims: number; readonly allowedKinds?: readonly string[] };
+  replace(input: AgentWorkConfig): void;
+}
 
 /** A trusted subject derived from the transport handshake, never `clientId`. */
 export interface AuthenticatedPrincipal {
+  readonly domainId?: string;
   readonly subject: string;
 }
 
@@ -18,6 +34,7 @@ export interface ConnectionAuthenticator {
 
 /** An ephemeral binding between a durable agent and one live connection. */
 export interface PresenceBinding {
+  readonly executionEpoch?: string;
   readonly agentId: string;
   readonly principalSubject: string;
   readonly connectionId: string;
@@ -31,6 +48,8 @@ export interface AgentDirectoryRegistrationLimits {
 }
 
 export interface AgentDirectoryOptions {
+  readonly changed?: () => void;
+  readonly domainId?: string;
   readonly registrations: AgentRegistrationRepository;
   readonly registrationLimits?: Partial<AgentDirectoryRegistrationLimits>;
   /** Monotonic milliseconds used for presence deadlines. */
@@ -39,6 +58,16 @@ export interface AgentDirectoryOptions {
 }
 
 export interface AgentDirectory {
+  registerPresence(principal: AuthenticatedPrincipal, key: string, connectionId: string,
+    options?: { readonly displayName?: string; readonly current?: () => boolean; readonly requireExecutionEpoch?: boolean }): Promise<PresenceBinding>;
+  setEnabled(agentId: string, enabled: boolean): Promise<AgentRegistrationRecord>;
+  /**
+   * Binds presence for a connection that another host relays on behalf of the
+   * socket's owning host. It never allocates an execution epoch: the claimed
+   * epoch must equal the durable registration's current one, so a copied or
+   * superseded epoch confers nothing.
+   */
+  attachPresence?(principal: AuthenticatedPrincipal, key: string, connectionId: string, executionEpoch: string): Promise<PresenceBinding>;
   register(
     principal: AuthenticatedPrincipal,
     agentKey: string,
@@ -56,6 +85,7 @@ export interface AgentDirectory {
   /** Clears only bindings owned by that exact connection. */
   releaseConnection(connectionId: string): void;
   getOnline(agentId: string): PresenceBinding | undefined;
+  capturePresenceFence?(binding: PresenceBinding, epoch: string): () => boolean;
   getByConnection(connectionId: string): PresenceBinding | undefined;
   getRegistration(agentId: string): Promise<AgentRegistrationRecord | undefined>;
 }

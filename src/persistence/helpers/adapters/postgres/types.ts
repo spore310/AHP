@@ -14,6 +14,16 @@ import type { WorkStatus } from "@persistence/types";
 export interface PostgresOptions {
   readonly connectionString: string;
   readonly maxConnections?: number;
+  /**
+   * PostgreSQL schema holding this namespace's logical store. Trusted
+   * configuration only: it is validated as a plain lowercase identifier and
+   * never derived from request input. Defaults to the connection's search path.
+   */
+  readonly schema?: string;
+  /** Fallback interval for reading durable namespace events when a wakeup is missed. */
+  readonly eventPollMs?: number;
+  /** How long durable namespace events are kept. A reader further behind receives a reset. Defaults to 15 minutes. */
+  readonly eventRetentionMs?: number;
 }
 
 /**
@@ -32,6 +42,8 @@ export interface QueryableClient {
 
 /** Raw `agent_registrations` row shape (snake_case as returned by pg). */
 export interface AgentRegistrationRow extends QueryResultRow {
+  readonly domain_id: string;
+  readonly execution_epoch: string;
   readonly id: string;
   readonly principal_subject: string;
   readonly agent_key: string;
@@ -85,3 +97,8 @@ export interface WorkRow extends QueryResultRow {
 export interface PostgresWorkRepositoryOptions {
   readonly leaseTtlSeconds?: number;
 }
+
+/** Columns selected by the owner/domain-scoped P0 work read. */
+export type VisibleWorkRow = Pick<WorkRow, "id" | "session_uri" | "request_key" | "kind" | "input" | "status"
+  | "result" | "target_agent_id" | "lease_expires_at" | "attempt_count" | "max_attempts" | "created_at" | "updated_at">
+  & { readonly session_instance_id: string };

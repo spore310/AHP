@@ -12,10 +12,31 @@ minimal initialize returns the genuine current sequence and empty snapshots, and
 then ping works. Contextual native create requires separate explicit
 registered creation approval and a `null` reply. Explicit `protectedViews` opens
 projected initial/repeated subscriptions, root counts and lists through canonical
-resource-read policy. Native disposal/actions and legacy tool delivery remain
-unavailable. Authentication/setup is not disclosure
-permission. The generic transport still accepts arbitrary trusted application
+resource-read policy. Durable protected hosts can also provide `nativeWrites.admit`
+for title, read and archive changes and exact-session retirement. The generic
+transport still accepts arbitrary trusted application
 handlers; it does not sandbox application JavaScript.
+
+## Private work subscriptions
+
+The protected durable host exposes its enabled V1 work RPC names in
+`host.workMethods`. A session list filters each row through the registered work
+read policy. Listing by announcement target and subscribing also require
+canonical read access to that exact resource. Subscriptions require coherent
+`protectedViews` and an acquired store with work event support.
+
+`x-ahp/work/subscribe` returns an initial page, a connection-owned ID and an
+opaque stream epoch. Changes arriving during the page query share the native
+delivery queue's 256-entry and 2 MiB limits. They become eligible for delivery
+only after the socket accepts the guarded reply. Changes disclose one authorized
+work ID, revision and change kind. A reset discloses only the subscription ID
+and epoch. Applications reconcile with bounded list sweeps.
+
+A verified connection without global-sequence permission can issue the private
+list, get, subscribe and unsubscribe requests directly. It receives no `serverSeq`
+on its hints. Native initialization still requires permission to read its
+mandatory global cursor, and the private subscription grants no native or
+scheduling permissions. [Public socket regressions](../tests/websocket/workEvents.integration.test.ts)
 
 ## Protected session creation and canonical work ownership
 
@@ -31,9 +52,9 @@ creation and whole bootstrap-template approval remain separate requirements.
 
 Success returns native `null` only. There is no legacy factory-create fallback,
 no implicit snapshot/subscription/count/tool permission and no raw kernel export. Protected
-binding rejects a competing mutable owner registry. Work consumes a read-only lookup
-of current full resource ref -> canonical owner -> subject in the configured domain;
-private kernel mutable hooks remain legacy/internal only. Exact-instance disposal
+binding rejects a competing mutable owner registry. Protected work reads use the
+current actor, captured session policy, scoped bindings and the acquired durable store.
+Exact-instance disposal
 captures before work awaits; protected lifecycle exclusion uses the factory's separate
 owner-free settle marker, not an owner-cache heuristic. Protected host stop cancels
 in-process preparations synchronously as well as closing network requests; terminal
@@ -52,20 +73,20 @@ host fences prevent reuse even though standalone factories may be reused.
 | `helpers/ahp/helpers/kernel/helpers.ts` | Private canonical AHP mechanics: sequencing, subscriptions, reply commit, broker correlation, owner attach and cleanup. Not exported by any supported barrel. |
 | `helpers/ahp/helpers/views/types.ts` | Bounded delivery intent and per-peer view ownership. |
 | `helpers/ahp/helpers/views/helpers.ts` | Canonical view-source adapter, final delivery guards, ordered queues and invalidation cleanup. |
+| `helpers/ahp/helpers/views/work.ts` | Connection-owned work subscriptions, guarded initial pages, buffered changes, resets and optional chat presentation. |
 | `helpers/security/types.ts` | P04-local setup options, scoped seeds, immutable connection fences/snapshots and adapter contracts. |
 | `helpers/security/constants.ts` | Independent initial setup count defaults/absolute ceilings. |
 | `helpers/security/helpers.ts` | Captured limits, scoped read preparation, identity/actor/resource/binding validation, bounded snapshot freshness and release. |
 | `helpers/security/index.ts` | Internal security orchestration and type exports. |
 | `helpers/ahp/agentWork.ts` | Authenticated agent registration/presence and work request handlers, schemas, and error mapping. |
+| `helpers/ahp/workMutations.ts` | Strict V1 work commands with host-derived agent identity and response checks through final send. |
+| `helpers/ahp/workContext.ts` | Captures a protected caller with its connection lifetime and current setup. |
 | `helpers/ahp/toolInvocation.ts` | Namespaced client-executed tool calls, accepted executor ownership, contract validation, and settlement. |
 | `helpers/ahp/types.ts` | AHP peer, adapter, parameter schemas, and `AHPBindingOptions`. |
 | `helpers/ahp/constants.ts` | Method kinds, authenticated extension method inventory, baseline action inventory, and pending-delivery limit. |
-| `helpers/host/index.ts` | Public composed-host exports. |
-| `helpers/host/helpers.ts` | `createAHPServer`: owns sequence injection, sessions, binding, transport, and shutdown. |
-| `helpers/host/types.ts` | `AHPServerOptions` and `AHPServerHandle`. |
 | `helpers/settling.ts` | Legacy/internal settle-window probe: an owner binding without a live record means a disposal is still settling, so creates stay denied for every principal until the settlement releases the binding. |
 | `constants.ts` | Default path, heartbeat interval, payload limit, close codes, shutdown deadline, and the `426` status. |
-| `index.ts` | Public surface: `createAHPConnectionModule`, `createAHPServer`, `createWebSocketServer`, option/handle types, and constants. |
+| `index.ts` | Public surface: `createAHPConnectionModule`, `createWebSocketServer`, option/handle types, and constants. It re-exports `createAHPServer` and its types from [`@host`](../host/README.md) for existing imports; new code imports them from `@host`. |
 
 ## API
 
@@ -92,11 +113,8 @@ host fences prevent reuse even though standalone factories may be reused.
 - `createAHPConnectionModule(factory, reportDiagnostic?, options?)` — wire-only
   handlers plus `onConnection`, `beforeDispatch`, and `dispose`. Cleanup is not
   an RPC method. The optional third argument enables the agent/work extension
-  with `agents`, `work`, and either legacy mutable `sessionOwners` or read-only
-  `ownerLookup`. Protected SDK factories reject `sessionOwners`; the composed
-  protected host supplies `ownerLookup` from its canonical full-ref/domain owner
-  projection. The lookup has no bind/unbind/clear mutators and grants no new work
-  authority.
+  with `agents` and `work`. Legacy unprotected factories may also receive mutable
+  `sessionOwners`. The extension exposes agent presence and authorized work reads.
 - `createAHPServer({ host, port, path, sessions, agentWork?, security?, transportLimits? })` — composed host.
   `agentWork` optionally adds the static-token authenticator, shared
   registration/work ports, allowed kinds, presence TTL, directory registration
@@ -117,6 +135,7 @@ host fences prevent reuse even though standalone factories may be reused.
 | `maxQueuedInputBytes` | 2 MiB | Queued input per connection, measured in UTF-8 bytes |
 | `maxBufferedOutputBytes` | 4 MiB | Local pending WebSocket output per connection, including framing and close headroom |
 | `maxPendingDeferredRequests` | 64 | Unsettled deferred requests per listener |
+| `maxRetainedBytes` | 64 MiB | Host-wide protected view and routing gate retained bytes |
 
 An incoming message can carry up to 1 MiB and must also fit the input queue
 budget. Set `maxPendingSetups` at or below `maxConnections`. Capacity refusal
@@ -126,6 +145,13 @@ already admitted calls can finish. A refused write returns `false` to the
 caller. Setup and deferred-operation slots stay charged until the underlying
 promises settle, even after the socket closes. Transport limits apply to the
 listed allocations. Application work and buffers have their own lifetimes.
+Protected native view intents retain their per-peer 2 MiB byte charge until the
+transport settles delivery, refusal or discard, including time spent in the
+distributed ordering gate. Overflow closes the peer. The host-wide budget also
+charges routing gate bytes; a locally produced frame held in both stages is
+charged at both stages. Byte overflow emits `capacityExceeded` with `kind`
+(`connection` or `host`), `limitBytes` and `attemptedBytes`; it excludes payloads
+and session identifiers. `host.status().retainedBytes` reports the current total.
 
 ## 5-Minute Usage
 
@@ -228,20 +254,28 @@ const server = createWebSocketServer({
 - **Native setup is not resource permission.** Hosts without `protectedViews`
   reject nonempty initialSubscriptions, subscribe/repeat subscribe and lists.
   Explicit resource-view configuration uses canonical read grants and projects
-  all native reads. Native dispose/actions and legacy tools remain closed.
+  all native reads. Durable protected hosts may opt into `nativeWrites.admit`
+  for title, read, archive and session disposal. The synchronous callback receives
+  the verified context, exact session and parsed command. The host rechecks
+  connection and incarnation at durable admission. Other native mutations and
+  legacy tools remain closed.
   Empty initialize/ping remain supported only after
   the explicit live global-sequence permission gate. The
-  explicit agent/work extension still requires its own principal/owner/presence
-  checks; configured security additionally requires current setup.
-- **Authentication has one source.** Security-only composition has no DB/work
-  requirement. Mixed security/agentWork requires the explicit agents bridge over
-  the exact same authenticator instance and matching workDomainId. A subject-only
-  principal is projected only in that configured domain; arbitrary domains are
-  not collapsed. clientId/kind/role are never identity. Static bearer tokens are
-  POC-grade, not production identity.
-- **Work is not tool invocation.** `x-ahp/tools/*` is short-lived and private;
-  `x-ahp/work/*` is durable coordination with a database lease. The server never
-  executes stored work.
+  protected work extension uses the same verified actor and connection setup.
+- **Authentication has one source.** A protected host uses its security composition.
+  When a legacy authenticator is also provided, the identity adapter must reference
+  the same authenticator and configured domain. Agent registration checks the canonical
+  agent identity or the domain- and principal-specific mapping.
+- **Work reads.** `x-ahp/work/get` reads a durable row from the session host's
+  acquired store. A caller with current work-read authority can read the exact session ref, priority, state,
+  input, current data, revisions, and selectors. The serializer omits the
+  submitted-data baseline, request key, and lease credentials. Missing work or
+  an unavailable incarnation returns `work: null`. Protected replies recheck
+  the connection, captured work policy and original session at send.
+  A protected host without a canonical work configuration returns an empty read.
+  The canonical work service installs strict V1 mutation handlers. Claims, renewals and settlements derive the agent and epoch from the active connection. The public capacity example exercises two sessions and a per-agent override. [Work capacity](../../examples/work-capacity.ts)
+  `durableWorkRead.test.ts` checks the projected reply on a real connection,
+  cross-owner denial, stale session replacement and zero writes from a denied caller.
 - **Trusted contextual creation owns exactly its creator.** Protected callers use
   `host.sessions.authorization.createSession(params, context)` (no native cursor
   prerequisite in-process); context-free create rejects. Public native create also
@@ -277,8 +311,15 @@ Its synchronous guard, expiry and release cover this permission as well as scope
 facts; revocation must make that guard false. Consumers needing only scoped views
 cannot use native initialize without permitting that host-wide cursor, because
 the pinned protocol requires the real current serverSeq. Protected native views
-preserve this sequence; private v2 tool execution uses separate correlated messages.
+preserve this sequence. Private V1 tool execution uses correlated messages.
 Legacy agentWork authentication by itself does not establish this metadata permission.
+
+Hosted work claim and renewal also require each connection's initial-authority
+receipt to provide a native revocation `signal` or declare
+`invalidation: "registry"` and synchronously invalidate the canonical work
+registry on withdrawal. This fences the mutation while storage locks are held.
+Callback-only initial authority remains supported for native transport operations.
+[Provider migration example](../../docs/guides/advanced.md)
 The application selects existing full resource incarnations and grant revisions; setup calls
 `resources.resolve` and `bindings.read({actor,scope,grantRevision})` exactly. It
 never issues/installs grants or manufactures resources. A synchronous seed guard
@@ -294,8 +335,7 @@ actual identity/connection generation and canonical state after binding reads.
 See the [composition contract](../authorization/README.md#public-host-composition)
 and [executable fixture](../tests/authorization/freshness.test.ts). The host forwards
 captured registry/readiness capabilities and keeps readiness false after terminal
-stop. Its work-owner projection checks the same owned resource before and after
-canonical owner lookup.
+stop. Protected work disclosure holds a current policy receipt until its reply settles.
 
 Setup samples the finite deadline clock before the final source-currentness
 predicate. No application clock runs after that canonical comparison; only SDK
@@ -336,70 +376,32 @@ remain. The new public tests below use the real unmocked facade/host alongside t
 | [`src/tests/websocket/composition.test.ts`](../tests/websocket/composition.test.ts) | Two composed hosts do not share sessions; stop and failed start are terminal for start and session mutations. |
 | [`src/tests/websocket/sdk.test.ts`](../tests/websocket/sdk.test.ts) | Installed SDK client initializes, observes catalogue fan-out, and receives one accepted rename. |
 | [`src/tests/websocket/sessionTypeCapacity.test.ts`](../tests/websocket/sessionTypeCapacity.test.ts) | A header-enum session type accepts creation, omits admin tools, and rejects object or unmapped headers. |
-| [`src/tests/websocket/toolInvocation.test.ts`](../tests/websocket/toolInvocation.test.ts) | Internal kernel and pinned test-only legacy client over real SDK sockets: matching manifests, atomic/private advertisement denial, local calls/results and privacy, outsider/schema rejection, forged/stale/ambiguous executors, disconnect/URI reuse, concurrent self-calls, capacity/release, and empty registration. |
+| [`src/tests/websocket/toolInvocation.test.ts`](../tests/websocket/toolInvocation.test.ts) | Public V1 remote execution, exact correlation and endpoint ownership. |
 | [`src/tests/websocket/deferred.test.ts`](../tests/websocket/deferred.test.ts) | A broken completion predicate cannot escape the ordered socket queue. |
 | [`src/tests/agents/authenticator.test.ts`](../tests/agents/authenticator.test.ts) | Bearer parsing, exact token lookup, missing/unknown credentials, repeated headers, and value-free errors. |
 | [`src/tests/agents/directory.test.ts`](../tests/agents/directory.test.ts) | Stable registration, cross-principal denial, disabled agents, one live binding, generation fencing, expiry, and stale release. |
-| [`src/tests/websocket/agentWork.test.ts`](../tests/websocket/agentWork.test.ts) | Extension request/notification kinds, strict v1 schemas, authenticated identity derivation, exact replies, sanitized errors, a service-length request key accepted at the wire with longer ones rejected before the service, and depth-budget rejection before the service runs. |
+| [`src/tests/websocket/agentWork.test.ts`](../tests/websocket/agentWork.test.ts) | Extension request kinds, strict schemas, authenticated presence and reads, and absence of remote work mutation handlers. |
 | [`src/tests/websocket/agentWork.binding.test.ts`](../tests/websocket/agentWork.binding.test.ts) | Session-owner binding, disposal ownership/conflict, and presence release on close/dispose. |
 | [`src/tests/websocket/agentWork.disposal.test.ts`](../tests/websocket/agentWork.disposal.test.ts) | Disposal races: the binding held through a parked settle, settlement-last on backend disposal failure, the settle window denying every principal, stale starts neither binding foreign successors nor ghosts, in-flight foreign disposal denial, a failing settlement unbind failing loudly and healing on re-dispose, and the shared settle-window probe. |
 | [`src/tests/websocket/agentWork.transport.test.ts`](../tests/websocket/agentWork.transport.test.ts) | Handshake auth vs. `clientId`, delayed auth frame buffering, thrown-authenticator containment, and real-socket extension calls. |
-| [`src/tests/websocket/agentWork.integration.test.ts`](../tests/websocket/agentWork.integration.test.ts) | Composed host: authenticated A/B submit → register → claim → renew → complete → get through the real work service, with owner and secret checks, and the fail-closed host facade during a settling disposal. |
+| [`src/tests/websocket/agentWork.integration.test.ts`](../tests/websocket/agentWork.integration.test.ts) | Internal kernel host composition, closed remote mutations, redacted work reads, and the host facade during a settling disposal. |
+| [`src/tests/websocket/durableDispatch.test.ts`](../tests/websocket/durableDispatch.test.ts) | Real public host and pinned SDK dispatch, commit-before-envelope ordering, write revocation while parked, and scoped durable disposal. |
 
-## Private canonical compatibility kernel (not a public tool route)
+## Private executor routing
 
-The supported facade rejects legacy `x-ahp/tools/call` and legacy completion.
-Negotiated strict v2 private methods use the same canonical broker/dispatcher.
-Internal compatibility tests use the same private kernel directly (or a file-local
-isolated binding-factory substitution), without changing their canonical assertions.
-They do not prove public multi-user privacy or authorized SDK interoperability.
-No raw kernel, unsafe option, or no-config fallback is exported.
-The internal kernel preserves inert untyped metadata reduction only when neither
-canonical authorization nor a tool manifest exists. Those metadata rows never enter
-the executable broker registry; attempted calls still fail closed. The raw metadata
-compatibility test asserts both reducer/origin behavior and zero tool invocation.
-Accepted canonical tool-row changes synchronously invalidate conflicting broker
-advertisements before fanout. A different connection claiming the same client ID
-cannot clear or replace another connection's admitted row, including with an empty list.
-Pending advertisement tickets also observe canonical row sequences. Activation after
-fanout requires that its exact accepted row is still current, so a nested removal
-cannot activate an obsolete executor. Pending tickets share the bounded admission
-budget and are released after reduction/rejection. Descriptor equality checks each
-field under its existing budget rather than applying one definition's byte cap to
-an entire multi-tool list.
+The protected host dispatches private V1 tool calls using a current assignment,
+an acknowledged private advertisement and the selected executor's connection
+generation. The caller and executor have independent policy checks. The host
+validates the route, resource incarnation and registration before sending the
+invocation. Only the selected connection can complete it. A native active-client
+update remains session metadata.
 
-Within that internal kernel, `toolExecution` wiring requires the same canonical
-registry/compiler as protected creation and authenticated connection setup. Missing
-wiring permits no tools. Advertisements require separate advertise and execute
-assignments, exact descriptors and fresh checks before synchronous reduction and
-activation. Calls use the neutral P08 proxy dispatcher, separate caller invoke and
-executor execute grants, full resource routes and immutable registration revisions.
-The issued manifest remains the schema authority. Work routes only to the unique
-connected peer with an accepted advertisement and a current subscription. Duplicate
-claimed client IDs are ambiguous and rejected; a stale advertisement never
-routes to a replacement connection. The server never executes tool code.
-Invocation and completion are namespaced extensions, not standard AHP methods;
-inputs and results are not fanned out. Completion is accepted only from the
-exact executor connection that received the call. The caller must also be
-subscribed to the session. The raw receive loop defers
-only the invocation request response and permits only its matching completion
-notification through that pending request; other frames remain serialized. This
-allows self-calls without changing ordinary AHP request ordering. See
-[`src/toolClient/README.md`](../toolClient/README.md) for the client adapter and
-its trust limitations.
-
-Private sends serialize first, check connection setup, then apply the invocation's
-canonical policy veto and callback-free local socket fences immediately before
-enqueue. Each actual invocation supports one captured final result guard; denied
-results produce a safe error without the previous output. `send` returning false
-is not proof of remote termination. Disconnect, timeout and shutdown cancel caller
-waits while retaining unresolved remote ownership. `toolExecutionStats()` reports
-active/draining counts after bounded shutdown; no retry or reroute is implied.
-
-`toolPolicyAdmission.test.ts` covers canonical grant separation, post-await ad
-revocation/disconnect/rebind, final-send revocation, private raw-frame canaries,
-draining and reentrant reducer vetoes. Its explicit credential/canonical-authority
-fixtures still select the internal kernel and are not P12 public privacy proof.
+Inputs and results travel on correlated private messages. A final socket check
+can veto delivery after an authorization change. Disconnect and timeout cancel
+the caller's wait. Unsettled work occupies dispatcher capacity until settlement.
+The [public protocol tests](../tests/websocket/toolProtocolV1.test.ts) and
+[policy admission tests](../tests/websocket/toolPolicyAdmission.test.ts) exercise
+these checks through the supported host.
 
 ## Protected native resource views
 
@@ -419,13 +421,18 @@ Pending and active delivery share 256-record/2-MiB per-peer bounds; at most 128
 native views are admitted per peer. Queued intents reauthorize at delivery, then
 check aggregate proof freshness and the exact subscription generation/sequence at
 the final transport guard. Unsubscribe invalidates in-flight delivery/refresh and
-releases retained channel state. Revoked views close.
+releases retained channel state. Revoked views close. Root snapshots retry a
+superseded catalogue or registry basis at most three times within the existing
+five-second deadline; a still-unstable basis closes the view.
 Failed replacement snapshots also close the existing view, including a final
 reply veto: events suppressed while replacement was pending cannot leave an old
 subscription silently out of sync. Root membership comparisons
 use full incarnation sets: observed canonical additions retain native catalogue
 and count events; permission-only membership changes require a fresh connection.
-No synthetic native sequence or upstream removal action is emitted.
+The transport retains at most 1,024 known resource URIs per connection and at
+most 1,024 canonical additions for root reconciliation. Exceeding either bound
+fails the protected view and closes affected subscribers; the close has no
+specific reason. No synthetic native sequence or upstream removal action is emitted.
 
 `policyEgress.test.ts` exercises the supported public binding (an observation-only
 test wrapper retains actual transport contexts), real SDK transport/reducers,
@@ -443,7 +450,7 @@ still no canonical server-tool producer until its later execution packet.
 - [`docs/technical/runtime-lifecycles.md`](../../docs/technical/runtime-lifecycles.md)
   — the server lifecycle state machine in detail.
 
-## Private v2 socket adapter
+## Private V1 socket adapter
 
 Native AHP remains 1.0.0. After minimal initialization, explicit capabilities
 negotiation enables strict selector-only assignment/advertisement/dispatch/status/
@@ -464,7 +471,7 @@ Dispatch reserves private retention before using the sole canonical dispatcher,
 then replies at admission rather than remote completion. Status/cancel freshly
 authorize the original caller, route and selected executor; final record/deadline
 fences follow authority callbacks. Foreign leases return safe absence. The exact
-selected connection alone can complete a v2 invocation. Host-to-executor cancel
+selected connection alone can complete a V1 invocation. Host-to-executor cancel
 notifications carry its exact correlation without input and request cooperative
 cancellation; unresolved work remains draining until actual completion/settlement.
 The public route requires private negotiation and exact completion correlation.
@@ -477,13 +484,11 @@ identity establishes the trusted registration used for dispatch.
 | helpers/ahp/helpers/toolProtocol/types.ts | Trusted broker ports, staged views and adapter lifetime. |
 | helpers/ahp/helpers/toolProtocol/helpers.ts | Negotiation, bounded assigned views, exact advertisement, receipt/status/cancel and cleanup. |
 
-The public tests in toolProtocolV2.test.ts exercise real authenticated sockets,
+The public tests in toolProtocolV1.test.ts exercise real authenticated sockets,
 recipient-specific raw-wire canaries, exact completions, cancellation/draining,
 final status TTL expiry, and actual local handler execution through the public
 client and pinned SDK. toolProtocolCapacity.test.ts tests adapter capacity with
-synthetic ports and makes no authorization claim. Historical P09 native-broker
-assertions use the frozen test-only client under tests/websocket/legacyToolClient;
-it is not exported by production and does not verify the current client runtime.
+synthetic ports.
 
 `policyIntegration.test.ts` extends public proof to self execution and distinct
 caller/executor connections, actual classified agents/delegation, senior/junior/PM
@@ -534,7 +539,7 @@ integrated validation are recorded separately in the R5 execution area.
 ### Proposal management and artifact transfer
 
 `x-ahp/tools/extensions` negotiates optional management and artifact support after
-the base private v2 negotiation. `x-ahp/tools/manage` accepts bounded proposals and
+the base private V1 negotiation. `x-ahp/tools/manage` accepts bounded proposals and
 exact proposal ID/revision operations. The host configures the admission service
 on its session factory. The session owner of the manifest applies a separately
 authorized in-process activation and keeps the pinned native reducer consistent.
@@ -544,3 +549,11 @@ checks the current advertise and execute proofs before reading bytes and at repl
 enqueue. Advertisement requires recorded authorized delivery for that artifact
 assignment. Artifact bytes and publisher metadata travel only in the authorized
 request's private reply.
+
+## Distributed reply settlement
+
+A prepared connection can register the serialized reply before the transport
+enqueues it. The transport checks the connection and invocation guard at the
+write, then settles the registration. An unconfirmed registration closes the
+connection. The ordinary synchronous send API still serves notifications and
+connections without a reply registration source.

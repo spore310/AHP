@@ -1,137 +1,185 @@
 # Work
 
-The work-application service: principal/session authorization, bounded input
-validation, presence revalidation, and lease lifecycle delegation. This module
-contains no SQL and no WebSocket types. It coordinates the frozen persistence
-ports and the live agent directory.
+Work submissions resolve an exact session and its canonical resources. The service captures immutable intent, prepares trusted admission and commits through the acquired host’s work repository. A configured protected host exposes V1 submit, claim, renew, complete, fail, cancel, updateData, get and list requests. With protected views, web clients can subscribe to work announced to an exact resource. The [transport guide](../websocket/README.md#private-work-subscriptions) describes the wire methods and cursor permission.
 
 ## Files
 
 | File | Responsibility |
 | ---- | -------------- |
-| `types.ts` | `WorkService`, `WorkSubmission`, `WorkLease`, `WorkView`, `WorkErrorCode`, `AuthorizedAgentContext`, `WorkPresence`, `SessionOwnerLookup`, and legacy `SessionOwnerRegistry`. |
+| `helpers/client/types.ts` | Portable extension transport, work view and client lifetime contracts. |
+| `helpers/client/schemas.ts` | Bounded V1 summary pages, read hints, reset and subscription acknowledgements. |
+| `helpers/client/helpers.ts` | Exact-target subscriptions, bounded periodic reconciliation, cancellation and cache replacement. |
+| `helpers/client/port.ts` | Connects work observers and reconciliation requests to a shared general client. |
+| `helpers/client/index.ts` | Portable client factory and types. |
+| `helpers/chatProjection/types.ts` | Pinned Microsoft message types and the consuming application's presentation boundary. |
+| `helpers/chatProjection/helpers.ts` | Bounded, cancellable formatting and authorized system-notification handoff. |
+| `helpers/chatProjection/index.ts` | Optional work chat presentation factory and types. |
+| `helpers/authorization/types.ts` | Work operations, registered policies, callback facts, restrictions, and host ceilings. |
+| `helpers/authorization/registration.ts` | Capture operation policy maps and validate compiler references at session registration. |
+| `helpers/authorization/helpers.ts` | Prepare scoped canonical decisions, bound consumer restrictions, and check fresh approval cohorts. |
+| `helpers/authorization/index.ts` | Work authorization factory and registration types. |
+| `helpers/definitions/types.ts` | Work-kind descriptors, application parsers, and the captured kind contract. |
+| `helpers/definitions/helpers.ts` | Capture registrations, validate declared manifests, and normalize input, result, and data. |
+| `helpers/definitions/index.ts` | Work-kind registration and resolution exports. |
+| `helpers/selections/types.ts` | Public locators, selector inputs, exact selectors, and graph limits. |
+| `helpers/selections/helpers.ts` | Capture intent, resolve exact instances, and evaluate canonical containment membership. |
+| `helpers/selections/index.ts` | Selection contracts and graph construction exports. |
+| `helpers/reads/types.ts` | Trusted work read port, legacy view and session-owner contracts. |
+| `helpers/reads/helpers.ts` | Domain- and owner-scoped canonical detail reads, send-time incarnation checks, and legacy reads. |
+| `types.ts` | Public command, view, selector, status and error types. |
 | `helpers/errors.ts` | `WorkError`: sanitized `invalid`, `not_found`, `unauthorized`, `conflict`, `stale`, or `exhausted` failures. |
-| `helpers/helpers.ts` | `createSessionOwnerRegistry`, `createWorkService`, bounded validation, presence/registration revalidation, and repository-error mapping. |
+| `helpers/helpers.ts` | Command factory and projection exports. |
+| `helpers/commands/types.ts` | Trusted contexts, commands, service ports and projections. |
+| `helpers/commands/facts.ts` | Detached, recursively frozen authority facts for trusted command and acquisition preparers. |
+| `helpers/commands/helpers.ts` | Strict capture, type resolution, submission, data updates and settlement. |
+| `helpers/commands/views.ts` | Detail and summary serializers. |
+| `helpers/views/types.ts` | List filters, authorized pages, exact targets and receipt ownership. |
+| `helpers/views/schemas.ts` | Strict V1 list, subscription and unsubscription requests. |
+| `helpers/views/helpers.ts` | Finite authorized pages, scoped opaque continuations and guarded announcement hints. |
+| `helpers/views/index.ts` | Work view contracts, request schemas and projection factory. |
+| `helpers/commands/failure.ts` | Bounded application failure formatter, generic fallback and callback settlement. |
+| `helpers/claims/helpers.ts` | Priority candidate sweeps, private continuations, capacity admission, renewal and guarded claimant disclosure. |
+| `helpers/claims/admission.ts` | Captures native revocation signals and framework-issued scheduling receipts for locked admission. |
+| `helpers/executionGuard/helpers.ts` | Invalidates private work proofs before a mutation, including while its acknowledgement is pending. |
+| `helpers/authorityLoss/types.ts` | Consumer decisions and captured facts for the affected attempt. |
+| `helpers/authorityLoss/helpers.ts` | Paged authority checks, callback deadlines, retained capacity and fenced disposition. |
+| `helpers/protocol/execution.ts` | Portable work ID, attempt and lease-token schema shared by private dispatch and work requests. |
+| `helpers/events/types.ts` | Minimal committed work event and listener contracts. |
+| `helpers/events/helpers.ts` | Bounded best-effort listener delivery and failure isolation. |
+| `helpers/events/index.ts` | Work event publisher exports. |
+| `helpers/protocol/schemas.ts` | Strict V1 request shapes, canonical UUID capture, retry and data revisions, and bounded JSON. |
 | `index.ts` | Public surface for the module. |
 
-## API
+## Work pages and announcement hints
 
-`createWorkService(options)` returns:
+A session list evaluates read permission for each candidate. An `announceTo`
+list or subscription also checks the recipient's visibility of the exact target
+and applies the stored announcement selectors. Summaries contain only the work
+ID, session, kind, priority, status, revision and timestamps.
 
-- `submit(principal, submission)` — requires a live session whose owner is the
-  authenticated principal. Validates kind, request key, JSON-object input, size,
-  and (when targeted) that the target registration belongs to the same principal.
-- `claim(agent, sessionUri)` — revalidates live presence and an enabled
-  registration, reconciles exhausted leases, then asks the repository for one
-  eligible lease.
-- `renew(agent, workId, token)` — fenced by agent, token, presence, registration,
-  and session owner.
-- `complete(agent, workId, token, result)` — requires a bounded JSON-object
-  result and the current unexpired lease.
-- `fail(agent, workId, token, reason)` — bounded reason; returns the repository's
-  `queued`/`failed` decision.
-- `cancel(principal, workId)` — terminalizes authorized queued or leased work.
-- `get(principal, workId)` — returns a view without `leaseToken` or
-  `leaseAgentId`.
-- `assertSessionDisposable(sessionUri)` checks the URI against the portable-text
-  profile before repository access. It rejects disposal while any work row
-  references that session.
+Each request examines up to 128 rows within five seconds. The first page
+captures the upper creation-time and ID key for its sweep. Reuse the original
+filter and page limit with the returned cursor. An empty page can carry a
+continuation when policy hides the entire examined prefix. Cursors expire
+after 60 seconds of inactivity and are invalidated on revocation, disconnect, subscription
+removal or a change to the exact session graph.
+If a continuation reply is lost, retry its incoming cursor within its lifetime.
+The host rechecks each row and keeps at most the last requested cursor and its
+successor for that sweep. An authorized page refreshes the idle deadline for its
+incoming cursor and the successor it offers. Reading the successor retires the earlier cursor.
+Each reconciliation list uses the active subscription's UUID from the first
+page onward, so unsubscribe also releases cursors from a restarted sweep.
 
-`WorkServiceOptions.sessions` requires only `SessionOwnerLookup.owner(uri)`.
-`SessionOwnerRegistry` extends that read-only interface with legacy bind/unbind/clear;
-`createSessionOwnerRegistry()` still provides the standalone trusted legacy store.
-Protected host composition never uses it as a competing owner authority: it reads
-current live session full ref -> canonical P03 owner -> subject only within the
-configured work domain. Failed-but-live records retain their canonical owner; no live
-record projects no owner, including while an owner-free disposal marker settles.
-Ownership alone is not readiness. Work owner equality, presence/lease enforcement,
-repositories and persistence semantics are unchanged; a junior scoped participant
-never substitutes the creator's principal for work.
+Consumer read restrictions used by list, subscribe and hints must supply a
+native revocation signal or declare synchronous registry invalidation. The
+host rechecks retained row and authority fences immediately before delivery.
+Standalone detail reads continue to support an `isCurrent` check.
 
-## Authorization
+## Recipient projections
 
-The POC policy is **same principal as the session owner**. A principal is a
-server-derived handshake subject, not `clientId` or request JSON. Work is scoped
-to a session, and the repository independently checks the durable session owner.
+`createWorkClient(port)` observes the SDK transport's existing reader.
+`subscribe({resource, filter, limit})` pins the resource's `instanceId`.
+Changed hints trigger a coalesced read, and periodic reconciliation runs even
+when the last hint was lost. It defaults to 30 seconds and accepts intervals
+of at least 5 seconds. A rejected read for the active subscription releases
+its ID. Reconciliation tries the exact target once more under the same refresh
+budget, or on the next interval when that budget is exhausted. Only a
+complete sweep removes vanished summaries.
+A scan keeps at most 500 displayed items and a bounded candidate snapshot
+for atomic replacement, configurable up to 5,000 items each. One refresh
+reads at most 20 pages in 10 seconds. A `limit` snapshot pauses scanning and
+includes its continuation when available. A limited scan preserves the old
+display and may fill its free slots. Its detached `remainingItems` holds
+scanned summaries absent from that display (up to the tracked-item limit),
+followed by any unread suffix of the last page (up to 100 summaries).
+Each scan replaces this handoff. Consume it before using `nextCursor` with the original filter,
+page size and `subscriptionId`. The caller can subscribe with a
+narrower exact view. On disconnect the client clears cached data. Call
+`reconnect(port)` with the new authenticated transport to recover the view.
+Await `dispose()` to abort scans, remove observers and release the subscription.
 
-Identity used for a work mutation is always the live binding from the
-authenticated connection:
+Applications may supply `agentWork.chatProjection: { deliver, adapter }`.
+After the host verifies work and
+destination visibility, the optional formatter receives a detached detailed
+view. The handoff rechecks its proofs and delivers a bounded Microsoft v1
+`SystemNotification` to the explicit application handler. The handler owns
+presentation. The adapter does not dispatch native chat actions.
 
-```text
-principal -> connection -> agentId + generation -> enabled registration
-```
+## Work kinds
 
-A stale connection, expired presence, forged token, wrong principal, or disabled
-registration fails closed.
+An exact session-type revision owns each work kind. The registration can provide
+synchronous input, result, data, and application-fact parsers. Declared input,
+result, and data schemas accompany their corresponding parsers. Input and data
+default to bounded JSON objects of up to 64 KiB, and results to 256 KiB. The
+host captures the payload before invoking a parser and captures its result
+before returning it. Retry budgets default to three attempts and accept 1–100.
 
-## Bounded input
+## Resource selections
 
-- Session URI and request key are non-empty and satisfy the portable-text
-  profile; the session URI is capped at 2,048 chars and the request key at 256.
-  The wire schema shares
-  the same request-key cap through the exported
-  `WORK_MAX_REQUEST_KEY_LENGTH`, so a service-length key is never rejected for
-  wire reasons and an over-long key never reaches the service.
-- Kind must be in the configured allowed set and at most 128 chars.
-- Input/result must be JSON objects nesting at most 512 levels — the
-  portable-text tree depth budget in `@persistence` — and default size limits
-  are 64 KiB input and 256 KiB result. The shared profile rejects NUL code
-  units and unpaired surrogates in payload *values or object keys*, scalar
-  session URIs and request keys, and the durable session projection. This is
-  an application interoperability rule, not a universal JSON requirement. The
-  agents directory applies it to `agentKey` and `displayName` before
-  registration.
-- Failure messages are 1–2,000 chars; the wire adapter further caps them. The
-  message is validated and then dropped: the frozen v1 reply contract is
-  `{ status }` and no failure-message column exists, so the reason lives only in
-  the worker's own logs.
-- Work IDs and lease tokens must be UUID-shaped before repository access.
+A locator names a kind and public ID and may pin an incarnation with
+`instanceId`. A positive scope entry can identify its session through its
+canonical parent. For a new submission, every scope and announcement entry must
+resolve to an active resource in that same domain and session. An authorized
+exact retry can recover the original work ID using its recorded retired anchor.
+Identical duplicates collapse.
+Conflicting rules for the same instance and purpose reject the submission.
 
-## Testing
+Membership uses the nearest applicable containment rule. An exact match applies
+to the resource itself. An ancestor match requires `includeDescendants`. A
+nearer inclusion can reinclude a resource inside an excluded subtree. Grant
+parents also affect availability, while containment determines membership.
+Evaluating a stale graph revision returns false. An operation requiring the
+whole scope must also verify all positive anchors remain active and perform
+its ordinary authorization checks.
 
-| Test | Pins |
-| ---- | ---- |
-| [`src/tests/work/workService.test.ts`](../tests/work/workService.test.ts) | Owned-session submission, cross-principal and target-agent denial, bounded validation (including portable-text rejection, terminal-key replays, and a dispose channel refused outside the text profile), a durable projection rejected at the 512-level depth budget before repository access, missing/expired/mismatched presence, disabled registration, fenced renew/complete, stale completion, view redaction, and dependent-work disposal rejection. |
-| [`src/tests/websocket/agentWork.test.ts`](../tests/websocket/agentWork.test.ts) | Versioned wire mapping and sanitized protocol errors for the service; a service-length request key accepted at the wire with a longer one rejected before the service; payloads past the depth budget rejected before the service runs. |
-| [`src/tests/websocket/agentWork.integration.test.ts`](../tests/websocket/agentWork.integration.test.ts) | Composed authenticated A/B flow: A submits, B registers/claims/renews/completes, A gets the result; owner and secret checks. |
-| [`src/tests/websocket/agentWork.disposal.test.ts`](../tests/websocket/agentWork.disposal.test.ts) | Backed-disposal races over the real binding: fail-closed recreates inside the settling window (owner and cross-principal), binding release exactly at settlement, post-settle rebind to the true creator, and stale detached starts answering conflict while binding nothing. |
+The default snapshot limits are 64 raw selectors per purpose, 256 resources,
+and a graph depth of 32. Duplicate inputs and exclusions consume the selector
+budget before normalization. Trusted overrides support up to 128 selectors,
+4,096 resources, and a depth of 64 within the limits of the underlying store.
 
-## Caveats
+## Commands
 
-- **No server-side execution.** A work row is coordination state; the server
-  never runs a model, process, or filesystem executor.
-- **At-least-once.** A worker may retry after a lease expires; completion is
-  fenced but side effects are not transactional with the database.
-- **No cross-principal grants.** Targeting another principal's agent is denied.
-- **No push guarantee.** v1 implements no work-available push; clients discover
-  work by claiming. Any future hint would be a best-effort signal, never proof of
-  assignment.
-- **Reconcile per claim.** Every claim first issues a global expired-lease
-  reconciliation statement. The claim CTE re-checks the DB clock itself, so
-  correctness never depends on the reconciler; the statement is accepted
-  overhead for refresh breadth on the claim path. A scheduler-based variant is a
-  possible follow-up, not a v1 contract change.
-- **Reserving `"exhausted"`.** The wire vocabulary maps `"exhausted"`, but v1
-  service code never produces it: budget-exhausted leases terminalize to
-  `failed` status instead of throwing a fresh observable error. Keep the mapping
-  as reserved behavior until a producer exists.
-- **One owner authority in the host wiring.** The live projection's owner is
-  sourced from the same read-only lookup the service checks: canonical full-ref
-  owner in a protected host, legacy registry otherwise. The submit pre-check thus
-  corroborates one fact rather than maintaining another owner map.
-- **Same-owner recreate residual.** The projection carries no stable
-  session-generation field (`createdAt` is the fetch time), so a same-owner
-  dispose→recreate landing inside a submission's write window is not detected by
-  the reconciliation; cross-principal and owner-removal cases are caught.
-  P05 fences protected session creation/disposal/backend cleanup with full refs,
-  but does not add an instance field to the frozen work/persistence write contract.
-  Durable write reconciliation therefore retains this v1 residual; it is not
-  claimed fixed by the new canonical read-only lookup.
+Pass an acquired work repository, an exact session-type resolver and a trusted approval preparer to `createWorkService`. The preparer receives a detached, frozen copy of the facts. Claim and renewal use the locked scheduling receipts described below. Each prepared approval has a release callback.
 
-## Related Documentation
+- `submit` resolves the scope and pins the actor, type configuration and signed 32-bit priority. An identical retry returns the original ID in every status, including after data changes or a lost commit acknowledgement. The unique key includes the session incarnation, kind and request key.
+- `get` returns an authorized detail projection. The list summary contains identity, priority, status, revision and timestamps. Lease secrets and immutable submitted data are private storage fields.
+- `claim` returns a private lease, an empty queue, a capacity result or a retryable deferral. A call examines up to 128 candidates in pages of 32. Priority descends, then creation time and ID ascend. A private continuation resumes a denied prefix on the same identity and authority. A locked work item can be skipped.
+- `renew` requires a current registration, attempt, token and unexpired deadline. The default identity cap is three across all sessions, kinds and binding epochs. A change to the cap affects the next acquisition. The default lease lasts 60 seconds.
+- `cancel` requires the operation's explicit scoped policy. The durable update checks the exact session and work revision.
+- `updateData` replaces the whole data object at the expected revision. The work revision and data revision advance together. A stale command changes neither.
+- `complete` and `fail` check the registration epoch, attempt, lease token, deadline and exact session before settlement. An optional final data update commits atomically. The default failure summary is generic. A configured formatter may return an application-approved code and summary. Direct execution requests must come from a matching trusted agent context.
 
-- [`src/persistence/README.md`](../persistence/README.md) — SQL adapters and
-  lease invariants.
-- [`src/agents/README.md`](../agents/README.md) — identity and presence.
-- [`docs/architecture/agent-task-lifecycle.md`](../../docs/architecture/agent-task-lifecycle.md)
-  — end-to-end lifecycle.
+The [durable lifecycle example](../../examples/durable-lifecycle.ts) submits work scoped to one child, updates its data and retries the original submission. The [shared work contract](../tests/persistence/conformance/work.ts) runs on both storage adapters. The [service](../tests/work/workService.test.ts), [settlement](../tests/work/data.test.ts) and [selection](../tests/work/selections.test.ts) suites cover the in-process entry points.
+
+Tagged execution requires an active lease bound to the caller's registration and epoch. The host checks each resolved target against the captured scope, using the origin for an empty target list. It converts the remaining database lease lifetime into a conservative local monotonic deadline. Application permissions and the work guard are rechecked before effects and disclosure.
+
+An observed authority change schedules a bounded scan of active leases. Consumers can retain, requeue, fail or cancel the affected attempt. A missing decision, failure or timeout retains the lease until expiry. A timed-out callback occupies its slot through settlement. Every modifying decision checks the current revision, attempt and lease, and requeue also checks lifecycle, positive anchors and retry budget.
+
+### Scheduling admission
+
+The protected host prepares policy callbacks before entering the storage
+transaction. At the locked mutation boundary it checks captured registry and
+presence generations, allowed kinds, configuration, policy expiration and
+revocation. Capacity-only changes affect new acquisition. Existing eligible
+leases can still renew.
+
+A custom work service that enables scheduling must supply
+`scheduling.admission(caller, approval, operation, kind, configRevision)`.
+Return a native `AbortSignal` that aborts synchronously when the prepared
+caller, permission, or kind becomes ineligible. For a claim, also abort on a
+configuration revision change. A decision with a deadline returns
+`{ signal, validUntil }` with its epoch-millisecond expiry. Durable lease and registration checks still
+run inside the storage transaction. The public caller and approval can use
+their standard `isCurrent` methods for checks outside the locks.
+
+An application narrowing receipt for claim or renewal must supply either
+`signal` or `invalidation: "registry"` together with its normal `validUntil`,
+`isCurrent`, and `release`. For registry-based invalidation, call
+`registry.invalidateExternal(revision)` synchronously when the underlying
+decision changes. A callback alone cannot revoke a decision during a row-lock
+wait.
+
+The protected connection's expiry and closure also guard a pending claim or
+renewal. Its initial authority provider must report early withdrawal by
+aborting the receipt's native signal or, when the receipt declares
+`invalidation: "registry"`, synchronously calling `registry.invalidateExternal(revision)`.

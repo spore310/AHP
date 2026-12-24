@@ -3,11 +3,13 @@ import { describe, expect, it } from "vitest";
 import { createAgentDirectory } from "@agents";
 import { createPersistence } from "@persistence";
 import type { DurableSessionInput } from "@persistence/types";
-import { createSessionOwnerRegistry, createWorkService } from "@work";
+import { workFixture } from "../work/commandsFixture";
+import { createExamplePersistence } from "../../../examples/advanced/persistence";
 
 import {
   assertPersistenceConformance,
   assertRegistrationQuotaConformance,
+  assertDurableResourceConformance,
   createMemoryPersistenceFixture,
 } from "./conformance/helpers";
 
@@ -23,23 +25,41 @@ const session: DurableSessionInput = {
   durableState: { state: "ready" },
 };
 
-const composeServices = (fixture: ReturnType<typeof createMemoryPersistenceFixture>) => {
-  const persistence = createPersistence(fixture.provider);
-  const agents = createAgentDirectory({ registrations: persistence.registrations });
-  const owners = createSessionOwnerRegistry();
-  owners.bind(sessionUri, principal.subject);
-  const service = createWorkService({
-    repository: persistence.work,
-    sessions: owners,
-    presence: agents,
-    registrations: persistence.registrations,
-    describeSession: () => session,
-    allowedKinds: new Set(["code.review"]),
-  });
-  return { persistence, agents, service };
-};
-
 describe("provider conformance through neutral services", () => {
+  it("keeps the example's durable sessions and resources isolated from URI-only writes", async () => {
+    const persistence = createPersistence(createExamplePersistence().provider);
+    try {
+      const storage = persistence.durability;
+      if (!storage) throw new Error("Example durability is missing.");
+      const host = await storage.acquire("example", () => undefined);
+      try {
+        const denied = { code: "unauthorized" };
+        const worker = await persistence.registrations.register({ principalSubject: principal.subject, agentKey: "worker" });
+        const lease = { agentId: worker.id, principalSubject: principal.subject, workId: worker.id, token: "old" };
+        await expect(persistence.sessions.ensure(session)).rejects.toMatchObject(denied);
+        await expect(persistence.sessions.delete(sessionUri)).rejects.toMatchObject(denied);
+        await expect(persistence.work.submit({ session, requestKey: "old", kind: "review", input: {} })).rejects.toMatchObject(denied);
+        await expect(persistence.work.claim({ ...lease, sessionUri, kinds: ["review"] })).rejects.toMatchObject(denied);
+        await expect(persistence.work.renew(lease)).rejects.toMatchObject(denied);
+        await expect(persistence.work.complete({ ...lease, result: {} })).rejects.toMatchObject(denied);
+        await expect(persistence.work.fail({ ...lease, retryable: false })).rejects.toMatchObject(denied);
+        await expect(persistence.work.cancel(lease)).rejects.toMatchObject(denied);
+        await expect(persistence.work.reconcileExpired()).rejects.toMatchObject(denied);
+        await expect(persistence.work.get(lease)).resolves.toBeNull();
+        await expect(persistence.work.hasDependentWork(sessionUri)).resolves.toBe(false);
+      } finally {
+        await host.release();
+      }
+      await assertDurableResourceConformance(storage, "example");
+    } finally {
+      await persistence.dispose();
+    }
+  });
+
+  it("exposes the historical URI-only work contract only on the legacy fixture", () => {
+    expect(createMemoryPersistenceFixture().provider.durability).toBeUndefined();
+  });
+
   it("runs the reusable contract suite against a non-SQL provider", async () => {
     await assertPersistenceConformance(() => createMemoryPersistenceFixture().provider);
   });
@@ -56,33 +76,18 @@ describe("provider conformance through neutral services", () => {
   });
 
   it("substitutes an independently built provider through AgentDirectory and WorkService", async () => {
-    const fixture = createMemoryPersistenceFixture();
-    const { persistence, agents, service } = composeServices(fixture);
-    const registration = await agents.register(principal, "agent-key");
-    const binding = agents.bindPresence(registration.id, principal, "connection-a");
-
-    const submission = {
-      sessionUri,
-      requestKey: "request-one",
-      kind: "code.review",
-      input: { path: "src/index.ts" },
-    };
-    const first = await service.submit(principal, submission);
-    const replay = await service.submit(principal, submission);
-    expect(replay.id).toBe(first.id);
-    expect(fixture.work.size).toBe(1);
-
-    await expect(service.submit(principal, { ...submission, input: { path: "different.ts" } }))
-      .rejects.toMatchObject({ code: "conflict" });
-
-    const lease = await service.claim({
-      principal,
-      agentId: registration.id,
-      connectionId: "connection-a",
-      generation: binding.generation,
-    }, sessionUri);
-    expect(lease).toMatchObject({ workId: first.id, attempt: 1, kind: "code.review" });
-    await persistence.dispose();
+    const persistence = createPersistence(createExamplePersistence().provider);
+    try {
+      if (!persistence.durability) throw new Error("Missing example storage");
+      const host = await persistence.durability.acquire("example", () => undefined);
+      const f = await workFixture({}, host);
+      const directory = createAgentDirectory({ registrations: persistence.registrations, domainId: f.ref.domainId });
+      const target = await directory.register({ subject: "different-owner" }, "worker");
+      const request = { ...f.request, targetAgentId: target.id };
+      const created = await f.service.submit(f.caller, request);
+      await expect(f.service.submit(f.caller, request)).resolves.toEqual(created);
+      await expect(host.work.get(f.ref.domainId, created.id)).resolves.toMatchObject({ targetAgentId: target.id });
+    } finally { await persistence.dispose(); }
   });
 
   it("isolates provider records and disposers across two instances", async () => {

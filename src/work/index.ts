@@ -1,23 +1,11 @@
 export { WorkError } from "./helpers/errors";
-export {
-  createSessionOwnerRegistry,
-  createWorkService,
-  hasPortableTextTree,
-  WORK_MAX_INPUT_BYTES,
-  WORK_MAX_REQUEST_KEY_LENGTH,
-  WORK_MAX_RESULT_BYTES,
-} from "./helpers/helpers";
-export type {
-  AuthorizedAgentContext,
-  SessionOwnerLookup,
-  SessionOwnerRegistry,
-  WorkErrorCode,
-  WorkFailure,
-  WorkLease,
-  WorkPresence,
-  WorkService,
-  WorkServiceOptions,
-  WorkStatus,
-  WorkSubmission,
-  WorkView,
-} from "./types";
+export { createWorkClient } from "./helpers/client";
+export type * from "./helpers/client/types";
+export { createWorkChatProjection } from "./helpers/chatProjection";
+export type * from "./helpers/chatProjection/types";
+export { createWorkEventPublisher } from "./helpers/events";
+export type { WorkEvent, WorkEventKind, WorkEventPublisher } from "./helpers/events";
+export { createWorkService, workDetail, workSummary } from "./helpers/helpers";
+export { createSessionOwnerRegistry, createWorkReadPort } from "./helpers/reads/helpers";
+export type { WorkReadPort } from "./helpers/reads/types";
+export type * from "./types";

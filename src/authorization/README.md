@@ -17,6 +17,7 @@ Portable authority contracts, a per-host reference evaluator and bounded grant i
 | `helpers/context/index.ts` | Context exports. |
 | `helpers/resources/types.ts` | Resource registration, application operations and issued tickets. |
 | `helpers/resources/helpers.ts` | Canonical instance lookup and authorized owning-service operations. Owner identity is not a role. |
+| `helpers/resources/workRestriction.ts` | Captures a private work guard for the exact operation input and route and releases it when its owner retires. |
 | `helpers/resources/index.ts` | Resource exports. |
 | `helpers/bindings/types.ts` | Installation ownership, canonical lineage and scoped snapshot contracts. |
 | `helpers/bindings/helpers.ts` | Exact policy membership and expiry. |
@@ -37,7 +38,7 @@ Types: `SecuritySubjectRef`, `PolicyActorRef`, `ResourceRef`, `ResourceRoute`, `
 
 Values: `POLICY_LIMIT_DEFAULTS`, `POLICY_LIMIT_ABSOLUTE`, `MAX_POLICY_REVISION`, `RESERVED_OBJECT_KEYS`, `policyLimitsSchema`, `createAuthorizationSchemas`, `identifierSchema`, `roleNameSchema`, `securitySubjectRefSchema`, `policyActorRefSchema`, `resourceRefSchema`, `trustedRequestContextSchema`, `policyRefSchema`, `namespaceRefSchema`, `policyAdmissionSchema`, `policyScopeRulesSchema`, `grantAuthoritySchema`, `scopedPolicyBindingSchema`, `executorRevisionSchema`, `authorityRevisionStampSchema`, `policyDecisionSchema`, `capturePlainJson`, `rejectReservedKeys`.
 
-`PolicyDecision` is defined here so the evaluator port does not import tool policy. `@toolPolicy` re-exports it.
+`PolicyDecision` is defined here so the evaluator port does not import tool policy. `@authorization/policies` re-exports it.
 
 ## Limits
 
@@ -46,6 +47,25 @@ Defaults include include depth 16, 32 namespace includes, 256 expanded policies,
 `capturePlainJson` bounds visits before descending and stops once the UTF-8 size of the escaped JSON text, including container delimiters, exceeds the budget. It rejects cycles, reserved keys, array extra own names/symbols/accessors, and does not call getters or `toJSON`. It does not sandbox a Proxy that lies about its descriptors.
 
 ## Reference decisions and assignments
+
+Decision stamps conservatively record canonical resource generations and the global
+generation. `scopedFresh` compares these generations and cacheability only; it is
+not an authorization, identity, expiry, or external-currentness check. `matches`
+and `matchesAll` use these generations for cacheable stamps and retain the global
+epoch and grant-revision gate for non-cacheable stamps. Both retain authenticity,
+identity, relationship, deadline, binding-expiry and external-proof checks.
+Evaluator callbacks have no determinism or remote/local classification in the current API,
+so decisions using them are non-cacheable; so are external-authority decisions and
+transient stale denials. The injected clock is a local time source, not an external
+check.
+
+Global generation currently advances for teardown, resource replacement,
+non-isolated or delegated binding changes, admissions, evaluator/assignment/tool
+changes and external invalidation, as well as generation-history overflow. These
+can make unrelated decisions stale. A later stage may narrow teardown and
+non-isolated changes only after dependency-vector completeness has been proven;
+these bumps are not narrowed. `captureFence`, asynchronous evaluation race guards,
+and grant and binding snapshots retain their global epoch/revision fences.
 
 `evaluate` checks a selected scoped policy path plus mandatory route constraints. It is not by itself a tool execution ticket. `projectAssignments` additionally requires an exact installed canonical tool/recipient/resource/route/purpose binding; execute projections use a separate executor registry and validate its full connection/generation/registration fence. Invalid implementation registrations are rejected with the shared tool-policy schema.
 
@@ -92,9 +112,24 @@ admission or resource acquisition; equivalent-looking separate compilers reject.
 revision and conditionally removes only a matching binding. Missing/stale/mismatched
 full domain/kind/id/instance or revision is a no-op with no epoch change. A hit deletes
 all tool/executor tuples referring to that ID and bumps the existing epoch/revision
-once, invalidating old stamps/provenance while preserving resource/owner/admission.
-Removal also deletes the complete dependent grant closure. This nominal API is a
+once, invalidating affected stamps/provenance while preserving resource/owner/admission.
+Removal also deletes the complete dependent grant closure. Cacheable stamps on
+unrelated isolated resources may remain current. This nominal API is a
 privileged administration port; SDK cleanup instead carries installation tokens.
+
+## Resource authorization generation
+
+`registry.resourceGeneration(resource)` returns a registry-local `bigint` change
+marker for the full resource reference, including resources without a grant. It
+combines resource-specific changes with a global fallback. Changes with possible
+route, ancestry or delegation reach and unattributed authority changes invalidate
+conservatively. The bounded generation history also falls back globally when full.
+It is not an authorization decision or a distributed revision.
+
+The generation does **not** cover time validity: consumers must also honour each
+proof's `validUntil` and binding expiries. External authority and caller currentness
+must still be checked independently; an unchanged generation alone is never proof
+of access.
 
 ## Installation ownership and scoped reads
 
@@ -194,7 +229,7 @@ Installing a resource, binding, or assignment is trusted host administration, no
 policy-aware issuance. A compiler `select()` result is not a grant. Requests do not
 supply mandatory rules. External proofs are trusted in-process adapter facts, copied
 before callbacks, and are not wire credentials. `matches` re-reads live registration
-without calling `FreshnessPort`. Descriptor materialization stays in `@toolPolicy`.
+without calling `FreshnessPort`. Descriptor materialization stays in `@tool/policy`.
 No database restoration, private assignment transport, challenge continuation or
 remote execution attestation is implemented by this module's grant service.
 
@@ -223,6 +258,8 @@ mandatory restrictions. It returns a handle: `ticket` settles with a private iss
 and `settled` waits for actual underlying work. Required external proofs come from providers. A new action challenge denies; an invocation
 challenge cannot approve a distinct resource action.
 
+A trusted owner can configure `prepareWork` and supply `work` on an operation request. Tagged requests require both canonical operation authority and a current guard for the declared targets (the origin when the route has no targets). The owner receives the captured payload and token-free context. The write admission rechecks the guard synchronously before mutation.
+
 `commit(ticket, admission)` consumes once and calls the registered owning operation.
 That operation validates payloads and must invoke the supplied synchronous admission
 callback immediately before mutation. Invocation admission must use
@@ -231,8 +268,13 @@ registry. This extends assignment cohort validation with genuine independent
 decisions at one final canonical clock sample. Provider callbacks precede it; pure
 registry/instance fences follow it. Sequential callback-bearing checks are not a
 joint proof. Copied/foreign/replayed tickets deny. Retained admission callbacks
-close when the synchronous owner operation returns or throws. These are trusted adapters, not
-a sandbox or an atomic external transaction.
+close when the synchronous owner operation returns or throws.
+
+A durable owner registers `commitDurable` and calls the same single-use admission
+callback immediately before its first persistent mutation. The caller awaits
+`commitDurable(ticket, admission)` for confirmation. A cancelled operation keeps
+its capacity slot until the owner's promise settles. Synchronous registrations
+retain their immediate commit semantics.
 
 Example for a fake workspace adapter's registered write operation:
 
@@ -250,9 +292,8 @@ const write = {
 ```
 
 The host installs exact type/provider policy bindings and scoped grants separately.
-For native sessions, an application adapter passes the final callback to existing
-`SessionsFactory.dispatchAction({ ..., admission })`; it maps only known validated
-actions, never arbitrary executor patches.
+For native sessions, a durable operation maps a validated payload to an action
+and awaits `SessionsFactory.dispatchAction({ ..., admission })`.
 
 Limits:32kinds,128types,64operations/type,64route resources,128policy refs/operation,
 and1MiB action data. Defaults and maxima are64pending operations and5seconds.

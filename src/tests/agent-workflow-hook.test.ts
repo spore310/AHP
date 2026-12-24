@@ -183,5 +183,6 @@ describe("agent workflow native hook", () => {
     expect(result.status).toBe(0);
     const output = parseUnknownJson(result.stdout) as { additionalContext: string };
     expect(output.additionalContext).toContain("architecture-aware-delivery");
-  });
+  // The child gets ten seconds above; the runner's five-second default would end the test first.
+  }, 15_000);
 });

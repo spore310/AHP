@@ -4,6 +4,8 @@ import type { AuthenticatedPrincipal, ConnectionAuthenticator } from "@agents";
 import type { JsonRpcMessage, JsonRpcParams } from "@jsonrpc";
 import type { ConnectionSecuritySnapshot, ConnectionSetupAdapter } from "./helpers/security/types";
 
+export type DeliverySettlement = "delivered" | "refused" | "discarded";
+
 /** Per-connection surface handed to JSON-RPC method handlers. */
 export interface WebSocketConnectionContext {
   /** Identifier for the connection, unique within the server. */
@@ -29,10 +31,13 @@ export interface WebSocketConnectionContext {
    */
   /**
    * Enqueue a JSON-RPC message for this connection.
-   * Returns whether the frame was accepted by the open socket. A `false`
-   * result is local enqueue failure, not proof a peer received nothing.
+   * Returns whether the frame was accepted for delivery, which may include an
+   * intermediate ordering queue. `settled` reports the terminal local enqueue,
+   * refusal or discard exactly once; it does not report peer receipt.
    */
-  send(message: JsonRpcMessage, admission?: () => boolean): boolean;
+  send(message: JsonRpcMessage, admission?: () => boolean, settled?: (outcome: DeliverySettlement) => void): boolean;
+  /** A configured distributed source holds a pending registration through final response enqueue. */
+  sendReply?(message: JsonRpcMessage, method: string, params: unknown, admission?: () => boolean): Promise<boolean>;
   /** Registers a handler to run when the socket closes. */
   onClose(handler: () => void): void;
   /** Begins socket closure. Buffered text frames are still flushed by the socket. */
@@ -96,6 +101,8 @@ export interface WebSocketTransportLimits {
   readonly maxQueuedInputBytes: number;
   readonly maxBufferedOutputBytes: number;
   readonly maxPendingDeferredRequests: number;
+  /** Host-wide budget for retained native-view and ordering bytes. */
+  readonly maxRetainedBytes: number;
 }
 
 /** Options for {@link createWebSocketServer}. */
@@ -127,9 +134,9 @@ export interface WebSocketServerOptions {
   /**
    * Optional guard invoked before method lookup. A thrown `RpcError` becomes
    * the request's error response. A throw on a notification skips the handler
-   * and sends no response.
+   * and sends no response. Asynchronous guards settle before the handler runs.
    */
-  readonly beforeDispatch?: (dispatch: WebSocketDispatchContext) => void;
+  readonly beforeDispatch?: (dispatch: WebSocketDispatchContext) => void | Promise<void>;
   /**
    * Opts selected request methods into deferred replies so matching completion
    * notifications can be processed on the same socket. All other methods retain
@@ -142,6 +149,20 @@ export interface WebSocketServerOptions {
    * close. Defaults to `WEBSOCKET_SHUTDOWN_TIMEOUT_MS`.
    */
   readonly shutdownTimeoutMs?: number;
+  /** Serve the listener over TLS. Certificates and keys come from the application's secret provider. */
+  readonly tls?: import("node:https").ServerOptions;
+  /**
+   * Answers ordinary HTTP requests on the listener, such as health probes.
+   * Return `true` when the response was written. Unhandled requests keep the
+   * upgrade-required reply. Never receives WebSocket upgrades.
+   */
+  readonly httpHandler?: (request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse) => boolean;
+  /**
+   * Synchronous admission gate checked for every upgrade and again before a
+   * connection attaches. `false` answers 503 so a standby or draining process
+   * can stay observable without accepting protocol traffic.
+   */
+  readonly admission?: () => boolean;
 }
 
 /** Handle returned by {@link createWebSocketServer}. */

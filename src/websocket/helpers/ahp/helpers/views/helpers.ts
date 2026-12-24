@@ -4,17 +4,22 @@ import type { JsonRpcMessage } from "@jsonrpc";
 import type { SessionsFactory } from "@sessions";
 import type { ResourceRef } from "@authorization";
 import { sameResource } from "@authorization/helpers/context";
-import { createResourceViews, projectSessionViewAction, type ResourceViewOptions, type ResourceViewProof, type ResourceViewSource } from "@toolExecution/helpers/views";
-import type { AHPPeer } from "@websocket/helpers/ahp/types";
+import { createResourceViews, projectSessionViewAction, ResourceViewDenied, SupersededCatalogue, type ResourceViewOptions, type ResourceViewProof, type ResourceViewSource } from "@sessions/views";
+import { WorkError } from "@work";
+import type { AHPDiagnostic, AHPPeer } from "@websocket/helpers/ahp/types";
+import type { createRetainedCapacity } from "@websocket/helpers/capacity";
 import type { PeerViewState, ViewDeliveryIntent } from "./types";
+import type { WorkViewTarget } from "@work/helpers/views/types";
 
 const root = "ahp-root://";
+const catalogueLimit = 1024;
 const unavailable = (): never => {
   throw new Error("Protected view unavailable");
 };
 
 /** Transport adapter: bounded ordered intents, one neutral canonical projection service. */
-export function createProtectedViewDelivery(factory: SessionsFactory, options: ResourceViewOptions, fail: (peer: AHPPeer) => void) {
+export function createProtectedViewDelivery(factory: SessionsFactory, options: ResourceViewOptions, fail: (peer: AHPPeer) => void,
+  capacity?: ReturnType<typeof createRetainedCapacity>, diagnostic?: (event: AHPDiagnostic) => void) {
   if (factory.authorization?.usesRegistry(options.registry) !== true) throw new TypeError("Resource views require canonical session authority");
   const getResource = factory.authorization.getResource.bind(factory.authorization);
   const getSnapshot = factory.getSessionSnapshot.bind(factory);
@@ -38,7 +43,6 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
     catalogue: () => {
       const revision = catalogueRevision;
       const summaries = list({ channel: root }).items;
-      if (summaries.length > 128) return unavailable();
       const rows = summaries.map((summary) => {
         const record = source.record(summary.resource);
         if (record === undefined) return unavailable();
@@ -48,16 +52,17 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
     },
   };
   const views = createResourceViews(options, source);
-  const stateFor = (peer: AHPPeer): PeerViewState => {
+  const stateFor = (peer: AHPPeer, native = true): PeerViewState => {
+    if (native && peer.context.security?.allowGlobalSequence !== true) return unavailable();
     const existing = states.get(peer);
     if (existing !== undefined) return existing;
     const setup = peer.context.security;
     const generation = peer.context.connectionGeneration;
-    if (setup === undefined || generation === undefined || (setup.allowGlobalSequence as unknown) !== true
+    if (setup === undefined || generation === undefined
       || setup.fence.connectionId !== peer.context.connectionId || setup.context.connectionId !== peer.context.connectionId
       || setup.fence.connectionGeneration !== generation) return unavailable();
     const controller = new AbortController();
-    const state: PeerViewState = { controller, queue: [], fromSeq: new Map(), generations: new Map(), known: new Set(), proofs: new Map(), bytes: 0, running: false, refresh: false,
+    const state: PeerViewState = { controller, queue: [], workPending: new Map(), fromSeq: new Map(), generations: new Map(), known: new Set(), proofs: new Map(), bytes: 0, releases: new Map(), buffered: new Map(), running: false, refresh: false,
       recipient: { actor: setup.context, signal: controller.signal,
         current: () => peer.context.security === setup && peer.context.isSecurityCurrent?.() === true,
         fence: () => !disposed && states.get(peer) === state && !controller.signal.aborted
@@ -67,26 +72,34 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
   };
   const remember = (state: PeerViewState, proof: ResourceViewProof<unknown>): void => {
     for (const stamp of proof.stamps) state.known.add(stamp.authority.route.origin.id);
-    if (state.known.size > 128) return unavailable();
+    if (state.known.size > catalogueLimit) return unavailable();
   };
   const close = (peer: AHPPeer, state: PeerViewState): void => {
+    clearTimeout(state.retryTimer);
+    clearTimeout(state.expiryTimer);
+    state.retryTimer = undefined;
+    state.expiryTimer = undefined;
     state.controller.abort();
+    for (const release of state.releases.values()) release();
+    state.releases.clear();
+    state.buffered.clear();
+    state.workPending.clear();
     state.queue.length = 0;
     state.bytes = 0;
     state.proofs.clear();
     views.forget(state.recipient);
     fail(peer);
   };
-  const send = (peer: AHPPeer, state: PeerViewState, message: JsonRpcMessage, proof: ResourceViewProof<unknown>, owned: () => boolean): boolean => {
+  const send = (peer: AHPPeer, state: PeerViewState, message: JsonRpcMessage, proof: ResourceViewProof<unknown>, owned: () => boolean, release: () => void): boolean => {
     if (!owned()) return false;
-    if (!peer.context.send(message, () => views.current(state.recipient, [proof]) && owned())) {
+    if (!peer.context.send(message, () => views.current(state.recipient, [proof]) && owned(), release)) {
       if (owned()) close(peer, state);
       return false;
     }
     remember(state, proof);
     return true;
   };
-  const deliver = async (peer: AHPPeer, state: PeerViewState, intent: ViewDeliveryIntent): Promise<void> => {
+  const deliver = async (peer: AHPPeer, state: PeerViewState, intent: ViewDeliveryIntent, release: () => void): Promise<boolean | undefined> => {
     if (!peer.subscriptions.has(intent.channel)) return;
     const message = intent.message;
     if (!("method" in message) || message.params === undefined || Array.isArray(message.params)) return unavailable();
@@ -102,21 +115,26 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
       const envelope = params as unknown as ActionEnvelope;
       if (envelope.rejectionReason !== undefined) return unavailable();
       if (envelope.serverSeq <= (state.fromSeq.get(intent.channel) ?? -1)) return;
-      const eventCurrent = (): boolean => owned() && envelope.serverSeq > (state.fromSeq.get(intent.channel) ?? -1);
+      // A routed send may check the same guard again after it accepted the event for ordering.
+      // The cursor has already advanced in that case; subscription and authority still must hold.
+      let accepted = false;
+      const eventCurrent = (): boolean => owned() && (accepted || envelope.serverSeq > (state.fromSeq.get(intent.channel) ?? -1));
       if (intent.channel === root) {
         if (envelope.action.type !== ACTION_TYPE_ROOT_ACTIVE_SESSIONS_CHANGED || intent.catalogue === undefined) return unavailable();
         const proof = await views.catalogue(state.recipient, intent.catalogue);
-        if (!send(peer, state, { ...message, params: { ...params, action: { type: envelope.action.type, activeSessions: proof.value.length } } }, proof, eventCurrent)) return;
+        if (!send(peer, state, { ...message, params: { ...params, action: { type: envelope.action.type, activeSessions: proof.value.length } } }, proof, eventCurrent, release)) return;
         state.proofs.set(root, proof);
+        scheduleExpiry(peer, state);
       } else {
         if (intent.record === undefined) return unavailable();
         const proof = await views.authorize(state.recipient, intent.record);
         const action = projectSessionViewAction(envelope.action as SessionAction);
-        if (!send(peer, state, { ...message, params: { channel: envelope.channel, action, serverSeq: envelope.serverSeq, origin: envelope.origin } }, proof, eventCurrent)) return;
+        if (!send(peer, state, { ...message, params: { channel: envelope.channel, action, serverSeq: envelope.serverSeq, origin: envelope.origin } }, proof, eventCurrent, release)) return;
         state.proofs.set(intent.channel, proof);
       }
+      accepted = true;
       state.fromSeq.set(intent.channel, envelope.serverSeq);
-      return;
+      return true;
     }
     if ((message.method !== "root/sessionAdded" && message.method !== "root/sessionSummaryChanged") || intent.record === undefined) return;
     let proof: ResourceViewProof<unknown>;
@@ -126,7 +144,7 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
       if (state.known.has(intent.record.resource.id)) close(peer, state);
       return;
     }
-    send(peer, state, message, proof, owned);
+    return send(peer, state, message, proof, owned, release);
   };
   const pump = async (peer: AHPPeer, state: PeerViewState): Promise<void> => {
     if (state.running || state.controller.signal.aborted) return;
@@ -136,14 +154,24 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
         if (state.refresh) {
           state.refresh = false;
           for (const uri of peer.subscriptions) {
+            if (uri === root && state.retryTimer !== undefined) continue;
             const old = state.proofs.get(uri);
             const generation = state.generations.get(uri);
             const owns = (): boolean => peer.subscriptions.has(uri) && !peer.pending.has(uri) && state.generations.get(uri) === generation;
             let proof: ResourceViewProof<Snapshot>;
             try {
               proof = await views.snapshot(state.recipient, uri);
-            } catch {
-              if (owns()) close(peer, state);
+            } catch (error) {
+              if (owns() && uri === root && error instanceof SupersededCatalogue) {
+                const delay = state.retryDelay ?? 10;
+                state.retryDelay = Math.min(delay * 2, 1000);
+                state.retryTimer = setTimeout(() => {
+                  state.retryTimer = undefined;
+                  if (!owns() || !state.recipient.fence()) return;
+                  state.refresh = true;
+                  void pump(peer, state);
+                }, delay);
+              } else if (owns()) close(peer, state);
               continue;
             }
             if (!owns()) continue;
@@ -164,14 +192,28 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
               }
             }
             state.proofs.set(uri, proof);
+            if (uri === root) {
+              state.retryDelay = undefined;
+              scheduleExpiry(peer, state);
+            }
           }
         }
         const next = state.queue.shift();
         if (next === undefined) break;
-        try {
-          await deliver(peer, state, next);
-        } finally {
+        let released = false;
+        const release = (): void => {
+          if (released) return;
+          released = true;
+          state.releases.get(next)?.();
+          state.releases.delete(next);
           state.bytes = Math.max(0, state.bytes - next.bytes);
+        };
+        let retained = false;
+        try {
+          if (next.type === "work") await next.deliver();
+          else retained = await deliver(peer, state, next, release) === true;
+        } finally {
+          if (!retained) release();
         }
       }
     } catch {
@@ -180,13 +222,115 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
       state.running = false;
     }
   };
+  const scheduleExpiry = (peer: AHPPeer, state: PeerViewState): void => {
+    clearTimeout(state.expiryTimer);
+    state.expiryTimer = undefined;
+    if ((!peer.subscriptions.has(root) && !peer.pending.has(root)) || state.controller.signal.aborted) return;
+    const expiry = views.rowExpiry(state.recipient);
+    if (expiry === undefined) return;
+    state.expiryTimer = setTimeout(() => {
+      state.expiryTimer = undefined;
+      if (!state.recipient.fence() || !peer.subscriptions.has(root)) return;
+      state.refresh = true;
+      void pump(peer, state);
+    }, Math.max(0, Math.min(2_147_483_647, expiry - Date.now())));
+  };
   const unsubscribe = options.registry.onInvalidate(() => {
     for (const [peer, state] of states) {
       state.refresh = true;
       void pump(peer, state);
     }
   });
+  function fits(peer: AHPPeer, state: PeerViewState, size: number) {
+    let count = state.queue.length + (state.running ? 1 : 0);
+    let bytes = state.bytes + size;
+    for (const items of state.workPending.values()) count += items.length;
+    for (const items of peer.pending.values()) for (const item of items) {
+      count++;
+      if (!state.buffered.has(item)) bytes += intents.get(item)?.bytes ?? 2 * 1024 * 1024 + 1;
+    }
+    if (count < 256 && bytes <= 2 * 1024 * 1024) return true;
+    if (bytes > 2 * 1024 * 1024) diagnostic?.({ event: "capacityExceeded", kind: "connection", limitBytes: 2 * 1024 * 1024, attemptedBytes: bytes });
+    close(peer, state);
+    return false;
+  }
+  const reserve = (peer: AHPPeer, state: PeerViewState, intent: ViewDeliveryIntent | import("./types").WorkDeliveryIntent): boolean => {
+    if (capacity === undefined) return true;
+    const release = capacity.reserve(intent.bytes);
+    if (release === undefined) {
+      diagnostic?.({ event: "capacityExceeded", kind: "host", limitBytes: capacity.limitBytes, attemptedBytes: capacity.bytes() + intent.bytes });
+      close(peer, state);
+      return false;
+    }
+    state.releases.set(intent, release);
+    return true;
+  };
   return Object.freeze({
+    authorizeWork: async (peer: AHPPeer, target: WorkViewTarget, deadline?: number) => {
+      const state = stateFor(peer, false);
+      const proof = await views.authorize(state.recipient, { ...target.record, session: target.session },
+        target.fence?.bind(target) ?? target.isCurrent.bind(target), deadline).catch((error: unknown) => {
+        if (error instanceof ResourceViewDenied) throw new WorkError("unauthorized", "Work view denied.");
+        throw error;
+      });
+      return { isCurrent: () => views.current(state.recipient, [proof]), fence: proof.fence.bind(proof), release() {} };
+    },
+    /** Resolves after every delivery queued for this peer so far has been sent or dropped. */
+    settle(peer: AHPPeer): Promise<void> {
+      const state = states.get(peer);
+      if (!state || state.controller.signal.aborted || (!state.running && state.queue.length === 0)) return Promise.resolve();
+      return new Promise((resolve) => {
+        const done = (): void => {
+          state.controller.signal.removeEventListener("abort", done);
+          resolve();
+        };
+        state.queue.push({ type: "work", channel: "", bytes: 0, deliver: () => {
+          done();
+          return Promise.resolve();
+        } });
+        state.controller.signal.addEventListener("abort", done, { once: true });
+        void pump(peer, state);
+      });
+    },
+    workPending(peer: AHPPeer, id: string) {
+      stateFor(peer, false).workPending.set(id, []);
+    },
+    enqueueWork(peer: AHPPeer, id: string, bytes: number, deliver: () => Promise<void>) {
+      const state = stateFor(peer, false);
+      if (state.controller.signal.aborted || !fits(peer, state, bytes)) return;
+      const intent = { type: "work" as const, channel: id, bytes, deliver };
+      if (!reserve(peer, state, intent)) return;
+      const pending = state.workPending.get(id);
+      (pending ?? state.queue).push(intent);
+      state.bytes += bytes;
+      if (!pending) void pump(peer, state);
+    },
+    activateWork(peer: AHPPeer, id: string) {
+      const state = states.get(peer);
+      const pending = state?.workPending.get(id);
+      if (!state || !pending) return;
+      state.workPending.delete(id);
+      state.queue.push(...pending);
+      void pump(peer, state);
+    },
+    removeWork(peer: AHPPeer, id: string) {
+      const state = states.get(peer);
+      if (!state) return;
+      for (const item of state.workPending.get(id) ?? []) {
+        state.releases.get(item)?.();
+        state.releases.delete(item);
+        state.bytes -= item.bytes;
+      }
+      state.workPending.delete(id);
+      for (let i = state.queue.length - 1; i >= 0; i--) {
+        const item = state.queue[i];
+        if (item?.type !== "work" || item.channel !== id) continue;
+        state.releases.get(item)?.();
+        state.releases.delete(item);
+        state.bytes -= item.bytes;
+        state.queue.splice(i, 1);
+      }
+    },
     changed: () => {
       catalogueRevision += 1;
     },
@@ -199,42 +343,58 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
       const record = uri === undefined ? undefined : source.record(uri);
       if (message.method === "root/sessionRemoved" && uri !== undefined) additions.delete(uri);
       if (message.method === "root/sessionAdded" && record !== undefined) {
-        if (additions.size >= 128 && !additions.has(record.resource.id)) return unavailable();
+        if (additions.size >= catalogueLimit && !additions.has(record.resource.id)) return unavailable();
         additions.set(record.resource.id, record.resource);
       }
       const raw = channel === root && message.method === "action" ? source.catalogue() : undefined;
       const catalogue = raw === undefined ? undefined : { ...raw, current: () => !disposed && raw.rows.every((row) => getResource(row.resource.id) === row.resource) };
       const bytes = Buffer.byteLength(JSON.stringify(message)) + (catalogue === undefined ? 0 : Buffer.byteLength(JSON.stringify(catalogue.rows)));
       if (bytes > 2 * 1024 * 1024) return unavailable();
-      intents.set(message, { channel, message, ...(record === undefined ? {} : { record }), ...(catalogue === undefined ? {} : { catalogue }), bytes });
+      intents.set(message, { type: "native", channel, message, ...(record === undefined ? {} : { record }), ...(catalogue === undefined ? {} : { catalogue }), bytes });
     },
     enqueue: (peer: AHPPeer, message: JsonRpcMessage): void => {
       const state = stateFor(peer);
       const intent = intents.get(message);
-      if (intent === undefined || state.queue.length + (state.running ? 1 : 0) >= 256 || state.bytes + intent.bytes > 2 * 1024 * 1024) {
+      if (intent === undefined) {
         close(peer, state);
         return;
       }
+      const buffered = state.buffered.delete(message);
+      if (!buffered && (!fits(peer, state, intent.bytes) || !reserve(peer, state, intent))) return;
       state.queue.push(intent);
-      state.bytes += intent.bytes;
+      if (!buffered) state.bytes += intent.bytes;
       void pump(peer, state);
     },
     buffer: (peer: AHPPeer, message: JsonRpcMessage): boolean => {
       const state = stateFor(peer);
-      let count = state.queue.length + (state.running ? 1 : 0);
-      let bytes = state.bytes + (intents.get(message)?.bytes ?? 2 * 1024 * 1024 + 1);
-      for (const pending of peer.pending.values()) for (const item of pending) {
-        count += 1;
-        bytes += intents.get(item)?.bytes ?? 2 * 1024 * 1024 + 1;
-      }
-      if (count >= 256 || bytes > 2 * 1024 * 1024) {
+      const intent = intents.get(message);
+      if (intent === undefined) {
         close(peer, state);
         return false;
       }
+      if (!fits(peer, state, intent.bytes) || !reserve(peer, state, intent)) return false;
+      state.buffered.set(message, intent);
+      state.bytes += intent.bytes;
       return true;
+    },
+    discardBuffered: (peer: AHPPeer, messages: readonly JsonRpcMessage[]): void => {
+      const state = states.get(peer);
+      if (state === undefined) return;
+      for (const message of messages) {
+        const intent = state.buffered.get(message);
+        if (intent === undefined) continue;
+        state.buffered.delete(message);
+        state.releases.get(intent)?.();
+        state.releases.delete(intent);
+        state.bytes = Math.max(0, state.bytes - intent.bytes);
+      }
     },
     snapshot: (peer: AHPPeer, uri: string) => views.snapshot(stateFor(peer).recipient, uri),
     list: (peer: AHPPeer, params: unknown) => views.list(stateFor(peer).recipient, params),
+    discardCursor: (peer: AHPPeer, cursor: string): void => {
+      const state = states.get(peer);
+      if (state !== undefined) views.discardCursor(state.recipient, cursor);
+    },
     current: (peer: AHPPeer, proofs: readonly ResourceViewProof<unknown>[]) => views.current(stateFor(peer).recipient, proofs),
     committed: (peer: AHPPeer, proofs: readonly ResourceViewProof<Snapshot>[]): void => {
       const state = stateFor(peer);
@@ -243,6 +403,7 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
         state.fromSeq.set(proof.value.resource, proof.value.fromSeq);
         state.proofs.set(proof.value.resource, proof);
         remember(state, proof);
+        if (proof.value.resource === root) scheduleExpiry(peer, state);
       }
     },
     unsubscribe: (peer: AHPPeer, uri: string): void => {
@@ -252,12 +413,20 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
       state.fromSeq.delete(uri);
       state.proofs.delete(uri);
       if (uri === root) {
+        clearTimeout(state.retryTimer);
+        clearTimeout(state.expiryTimer);
+        state.retryTimer = undefined;
+        state.expiryTimer = undefined;
+        state.retryDelay = undefined;
+        views.clearRows(state.recipient);
         state.known.clear();
         for (const proof of state.proofs.values()) remember(state, proof);
       } else if (!peer.subscriptions.has(root)) state.known.delete(uri);
       for (let index = state.queue.length - 1; index >= 0; index -= 1) {
         const intent = state.queue[index];
-        if (intent?.channel === uri) {
+        if (intent?.type === "native" && intent.channel === uri) {
+          state.releases.get(intent)?.();
+          state.releases.delete(intent);
           state.bytes = Math.max(0, state.bytes - intent.bytes);
           state.queue.splice(index, 1);
         }
@@ -267,8 +436,16 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
     remove: (peer: AHPPeer): void => {
       const state = states.get(peer);
       if (state === undefined) return;
+      clearTimeout(state.retryTimer);
+      clearTimeout(state.expiryTimer);
+      state.retryTimer = undefined;
+      state.expiryTimer = undefined;
       state.controller.abort();
+      for (const release of state.releases.values()) release();
+      state.releases.clear();
+      state.buffered.clear();
       state.queue.length = 0;
+      state.workPending.clear();
       state.bytes = 0;
       views.forget(state.recipient);
       states.delete(peer);
@@ -277,7 +454,15 @@ export function createProtectedViewDelivery(factory: SessionsFactory, options: R
       disposed = true;
       unsubscribe();
       for (const state of states.values()) {
+        clearTimeout(state.retryTimer);
+        clearTimeout(state.expiryTimer);
+        state.retryTimer = undefined;
+        state.expiryTimer = undefined;
         state.controller.abort();
+        for (const release of state.releases.values()) release();
+        state.releases.clear();
+        state.buffered.clear();
+        state.workPending.clear();
         state.queue.length = 0;
       }
       states.clear();

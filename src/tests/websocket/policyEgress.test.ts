@@ -5,8 +5,9 @@ import WebSocket from "ws";
 import type { AHPServerHandle, WebSocketConnectionContext } from "@websocket";
 import { createToolPolicyHost, connectPolicyTransport, toolPolicyChannel as channel } from "./toolPolicyFixture";
 import { FrameLog, responseWithId } from "./helpers";
-import { contract } from "../toolExecution/fixtures";
-import { toAhpToolDefinition } from "@tools";
+import { contract } from "../tool/execution/fixtures";
+import { toAhpToolDefinition } from "@tool";
+import { createOrderGate } from "@host";
 
 // Observe the real supported binding; do not substitute the private kernel.
 const contexts = vi.hoisted(() => new Map<string, WebSocketConnectionContext>());
@@ -46,10 +47,10 @@ const setup = async (options: Parameters<typeof createToolPolicyHost>[1] = {}) =
       socket.once("error", reject);
     });
     let id = 0;
-    const request = (method: string, params: unknown) => {
+    const request = (method: string, params: unknown, timeoutMs?: number) => {
       const next = ++id;
       socket.send(JSON.stringify({ jsonrpc: "2.0", id: next, method, params }));
-      return frames.waitFor(responseWithId(next));
+      return frames.waitFor(responseWithId(next), timeoutMs);
     };
     const initialize = (uris: string[] = []) => request("initialize", { channel: "ahp-root://", clientId: token, protocolVersions: ["1.0.0"], initialSubscriptions: uris });
     return { socket, frames, request, initialize };
@@ -58,6 +59,437 @@ const setup = async (options: Parameters<typeof createToolPolicyHost>[1] = {}) =
 };
 
 describe("P10 public host protected native egress", () => {
+  it("clears the recipient's root cache on unsubscribe before resubscription", async () => {
+    const route = vi.fn((resource: import("@authorization").ResourceRef) => ({ route: { origin: resource, targets: [resource] } }));
+    const f = await setup({ route });
+    const reader = await f.raw("reader");
+    await reader.initialize([channel, "ahp-root://"]);
+    route.mockClear();
+    expect(await reader.request("subscribe", { channel: "ahp-root://" })).toMatchObject({ result: { snapshot: { state: { activeSessions: 1 } } } });
+    expect(route).not.toHaveBeenCalled();
+    reader.socket.send(JSON.stringify({ jsonrpc: "2.0", method: "unsubscribe", params: { channel: "ahp-root://" } }));
+    await reader.request("ping", { channel: "ahp-root://" });
+    route.mockClear();
+    expect(await reader.request("subscribe", { channel: "ahp-root://" })).toMatchObject({ result: { snapshot: { state: { activeSessions: 1 } } } });
+    expect(route).toHaveBeenCalledTimes(1);
+  });
+  it("refreshes a root watcher at cached grant expiry and clears its timer on close", async () => {
+    const now = Date.now();
+    const route = vi.fn((resource: import("@authorization").ResourceRef) => ({ route: { origin: resource, targets: [resource] } }));
+    const f = await setup({ route, registryNow: () => Date.now(), securityNow: () => now });
+    const reader = await f.raw("reader");
+    await reader.initialize();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const scheduled = vi.spyOn(globalThis, "setTimeout");
+    const cleared = vi.spyOn(globalThis, "clearTimeout");
+    try {
+      expect(await reader.request("subscribe", { channel: "ahp-root://" })).toMatchObject({ result: { snapshot: { state: { activeSessions: 1 } } } });
+      route.mockClear();
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(route).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(route).toHaveBeenCalledTimes(1);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const expiryIndex = scheduled.mock.calls.findLastIndex((call) => call[1] === 60_000);
+      expect(expiryIndex).toBeGreaterThanOrEqual(0);
+      const expiryTimer = scheduled.mock.results[expiryIndex]?.value as ReturnType<typeof setTimeout> | undefined;
+      expect(expiryTimer).toBeDefined();
+      const record = [...f.contexts.values()].find((entry) => entry.context.actor.principal.subject === "reader");
+      const context = record === undefined ? undefined : contexts.get(record.context.connectionId);
+      if (context === undefined) throw new Error("Missing peer context");
+      const serverClosed = new Promise<void>((resolve) => {
+        context.onClose(resolve);
+      });
+      reader.socket.close();
+      await serverClosed;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(cleared).toHaveBeenCalledWith(expiryTimer);
+    } finally {
+      scheduled.mockRestore();
+      cleared.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+  it("reschedules an exhausted refresh race without closing or exposing a mixed catalogue", async () => {
+    let change: (() => void) | undefined;
+    const route = vi.fn((resource: import("@authorization").ResourceRef) => {
+      change?.();
+      return { route: { origin: resource, targets: [resource] } };
+    });
+    const f = await setup({ route });
+    const reader = await f.raw("reader");
+    await reader.initialize(["ahp-root://"]);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let races = 0;
+      change = () => {
+        races++;
+        f.registry.installPolicyExtensionEvaluator({ id: `race-${String(races)}`, revision: 1 }, () => Promise.resolve("allow"));
+      };
+      route.mockClear();
+      f.registry.invalidateExternal("start-race");
+      f.registry.drainInvalidations();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(route).toHaveBeenCalledTimes(3);
+      expect(reader.socket.readyState).toBe(WebSocket.OPEN);
+      for (const delay of [10, 20, 40, 80, 160, 320, 640, 1000, 1000]) {
+        const before = route.mock.calls.length;
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(route).toHaveBeenCalledTimes(before);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(route).toHaveBeenCalledTimes(before + 3);
+      }
+      change = undefined;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(route).toHaveBeenCalledTimes(31);
+      expect(reader.socket.readyState).toBe(WebSocket.OPEN);
+      const result = await reader.request("listSessions", { channel: "ahp-root://" });
+      expect(result).toMatchObject({ result: { items: [{ resource: channel }] } });
+      change = () => {
+        races++;
+        f.registry.installPolicyExtensionEvaluator({ id: `race-${String(races)}`, revision: 1 }, () => Promise.resolve("allow"));
+      };
+      f.registry.invalidateExternal("restart-race");
+      f.registry.drainInvalidations();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const before = route.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(9);
+      expect(route).toHaveBeenCalledTimes(before);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(route).toHaveBeenCalledTimes(before + 3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("keeps expiry and supersession retry timers independent", async () => {
+    let churn = false;
+    let races = 0;
+    const route = (resource: import("@authorization").ResourceRef) => {
+      if (churn) f.registry.installPolicyExtensionEvaluator({ id: `timer-race-${String(++races)}`, revision: 1 }, () => Promise.resolve("allow"));
+      return { route: { origin: resource, targets: [resource] } };
+    };
+    const f = await setup({ route });
+    const reader = await f.raw("reader");
+    await reader.initialize();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const scheduled = vi.spyOn(globalThis, "setTimeout");
+    const cleared = vi.spyOn(globalThis, "clearTimeout");
+    try {
+      await reader.request("subscribe", { channel: "ahp-root://" });
+      const expiryIndex = scheduled.mock.calls.findLastIndex((call) => typeof call[1] === "number" && call[1] > 50_000);
+      const expiry = scheduled.mock.results[expiryIndex]?.value as ReturnType<typeof setTimeout> | undefined;
+      expect(expiry).toBeDefined();
+      cleared.mockClear();
+      churn = true;
+      f.registry.invalidateExternal("start-timer-race");
+      f.registry.drainInvalidations();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(races).toBe(3);
+      expect(cleared).not.toHaveBeenCalledWith(expiry);
+      const retryIndex = scheduled.mock.calls.findLastIndex((call) => call[1] === 10);
+      const retry = scheduled.mock.results[retryIndex]?.value as ReturnType<typeof setTimeout> | undefined;
+      expect(retry).toBeDefined();
+      churn = false;
+      cleared.mockClear();
+      await reader.request("subscribe", { channel: "ahp-root://" });
+      expect(cleared).toHaveBeenCalledWith(expiry);
+      expect(cleared).not.toHaveBeenCalledWith(retry);
+    } finally {
+      scheduled.mockRestore();
+      cleared.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+  it("closes a root watcher after access is lost during repeated supersession", async () => {
+    let churn = false;
+    let races = 0;
+    const route = vi.fn((resource: import("@authorization").ResourceRef) => {
+      if (churn) f.registry.installPolicyExtensionEvaluator({ id: `lost-race-${String(++races)}`, revision: 1 }, () => Promise.resolve("allow"));
+      return { route: { origin: resource, targets: [resource] } };
+    });
+    const f = await setup({ route });
+    const reader = await f.raw("reader");
+    await reader.initialize(["ahp-root://"]);
+    const scope = f.host.sessions.authorization?.getResource(channel);
+    if (scope === undefined) throw new Error("Missing fixture resource");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      churn = true;
+      f.registry.invalidateExternal("start-lost-race");
+      f.registry.drainInvalidations();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(races).toBe(3);
+      expect(f.registry.removeBinding({ bindingId: "fixture-grant-reader", scope, revision: 1 })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(reader.socket.readyState).toBe(WebSocket.OPEN);
+      churn = false;
+      await vi.advanceTimersByTimeAsync(20);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(reader.socket.readyState).not.toBe(WebSocket.OPEN);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("DH06 bounds retained bytes across peers without disconnecting the other peer", async () => {
+    const diagnostics = vi.fn();
+    const f = await setup({ roles: { first: ["discover"], second: ["discover"] },
+      hostOptions: { transportLimits: { maxRetainedBytes: 1_200_000 }, onDiagnostic: diagnostics } });
+    const first = await f.raw("first");
+    await first.initialize([channel]);
+    const second = await f.raw("second");
+    await second.initialize([channel]);
+    const record = [...f.contexts.values()].find((entry) => entry.context.actor.principal.subject === "first");
+    const context = record === undefined ? undefined : contexts.get(record.context.connectionId);
+    if (context === undefined) throw new Error("Missing first peer");
+    const original = context.send.bind(context);
+    const pending = Promise.withResolvers<undefined>();
+    const gate = createOrderGate({ timeoutMs: 10_000, onStalled: () => {
+      context.close();
+    } });
+    context.onClose(() => {
+      gate.close();
+    });
+    vi.spyOn(context, "send").mockImplementation((message, admission, settled) => {
+      if (!("method" in message) || message.method !== "action") return original(message, admission, settled);
+      gate.push("local", 1, () => original(message, admission), [pending.promise], settled);
+      return true;
+    });
+    try {
+      await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1,
+        action: { type: "session/titleChanged", title: "capacity-" + "x".repeat(700_000) } });
+      await vi.waitFor(() => {
+        expect(second.socket.readyState).toBe(WebSocket.CLOSED);
+      });
+      expect(first.socket.readyState).toBe(WebSocket.OPEN);
+      expect(f.host.status().retainedBytes).toBeGreaterThan(700_000);
+      expect(diagnostics).toHaveBeenCalledWith(expect.objectContaining({ event: "capacityExceeded", kind: "host", limitBytes: 1_200_000, attemptedBytes: expect.any(Number) as number }));
+      pending.resolve(undefined);
+      await vi.waitFor(() => {
+        expect(f.host.status().retainedBytes).toBe(0);
+      });
+      await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 2,
+        action: { type: "session/titleChanged", title: "still-receiving" } });
+      await first.frames.waitFor(actionWithTitle("still-receiving"));
+      expect(first.socket.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      gate.close();
+      pending.resolve(undefined);
+    }
+  });
+  it("DH06-05 bounds concurrent opens and retained output across callers", async () => {
+    const diagnostics = vi.fn();
+    const f = await setup({ roles: { reader: ["discover"] }, hostOptions: {
+      transportLimits: { maxConnections: 2, maxPendingSetups: 2, maxRetainedBytes: 1_200_000 }, onDiagnostic: diagnostics,
+    } });
+    const attempts = await Promise.allSettled(Array.from({ length: 6 }, () => f.raw("reader")));
+    const readers = attempts.flatMap((attempt) => attempt.status === "fulfilled" ? [attempt.value] : []);
+    expect(readers).toHaveLength(2);
+    expect(attempts.filter((attempt) => attempt.status === "rejected")).toHaveLength(4);
+    for (const attempt of attempts) if (attempt.status === "rejected") expect(attempt.reason).toMatchObject({ message: "Unexpected server response: 503" });
+    expect(f.contexts.size).toBeLessThanOrEqual(2);
+    await Promise.all(readers.map((reader) => reader.initialize([channel])));
+    const pending = Promise.withResolvers<undefined>();
+    const gates: ReturnType<typeof createOrderGate>[] = [];
+    const byteSamples: number[] = [];
+    const connectionSamples: number[] = [];
+    const sample = () => {
+      byteSamples.push(f.host.status().retainedBytes);
+      connectionSamples.push(f.contexts.size);
+    };
+    for (const entry of f.contexts.values()) {
+      const context = contexts.get(entry.context.connectionId);
+      if (context === undefined) throw new Error("Missing actual transport context");
+      const original = context.send.bind(context);
+      const gate = createOrderGate({ timeoutMs: 10_000, onStalled: () => {
+        context.close();
+      } });
+      gates.push(gate);
+      context.onClose(() => {
+        gate.close();
+        sample();
+      });
+      vi.spyOn(context, "send").mockImplementation((message, admission, settled) => {
+        sample();
+        if (!("method" in message) || message.method !== "action") return original(message, admission, settled);
+        gate.push("local", 1, () => original(message, admission), [pending.promise], settled);
+        return true;
+      });
+    }
+    try {
+      await Promise.all([1, 2].map((clientSeq) => f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq,
+        action: { type: "session/titleChanged", title: `burst-${String(clientSeq)}-` + "x".repeat(450_000) } })));
+      await vi.waitFor(() => {
+        expect(diagnostics).toHaveBeenCalledWith(expect.objectContaining({ event: "capacityExceeded", kind: "host", limitBytes: 1_200_000 }));
+      });
+      sample();
+      expect(Math.max(...byteSamples)).toBeLessThanOrEqual(1_200_000);
+      expect(Math.max(...connectionSamples)).toBeLessThanOrEqual(2);
+      expect(Math.max(...byteSamples)).toBeGreaterThan(0);
+      await vi.waitFor(() => {
+        expect(readers.some((reader) => reader.socket.readyState !== WebSocket.OPEN)).toBe(true);
+      });
+      pending.resolve(undefined);
+      for (const reader of readers) reader.socket.close();
+      await vi.waitFor(() => {
+        expect(f.host.status().retainedBytes).toBe(0);
+        expect(f.contexts.size).toBe(0);
+      });
+    } finally {
+      pending.resolve(undefined);
+      for (const gate of gates) gate.close();
+    }
+  });
+  it("F16 retains the peer byte charge while the order gate holds protected frames", async () => {
+    const unhandled: unknown[] = [];
+    const collect = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", collect);
+    try {
+      const diagnostics = vi.fn();
+      const f = await setup({ hostOptions: { onDiagnostic: diagnostics } });
+      const reader = await f.raw("reader");
+      await reader.initialize([channel]);
+      const record = [...f.contexts.values()].find((entry) => entry.context.actor.principal.subject === "reader");
+      const context = record === undefined ? undefined : contexts.get(record.context.connectionId);
+      if (context === undefined) throw new Error("Missing actual transport context");
+      const original = context.send.bind(context);
+      const confirmation = Promise.withResolvers<undefined>();
+      const gate = createOrderGate({ timeoutMs: 10_000, onStalled: () => {
+        context.close();
+      } });
+      context.onClose(() => {
+        gate.close();
+      });
+      let held = 0;
+      vi.spyOn(context, "send").mockImplementation((message, admission, settled) => {
+        if (!("method" in message) || message.method !== "action") return original(message, admission, settled);
+        held++;
+        gate.push("local", held, () => original(message, admission), [confirmation.promise], settled);
+        return true;
+      });
+      try {
+        for (let index = 1; index <= 3; index++) {
+          await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: index,
+            action: { type: "session/titleChanged", title: `F16-${String(index)}-` + "x".repeat(900_000) } });
+          await new Promise<void>((resolve) => {
+            setImmediate(resolve);
+          });
+        }
+        await vi.waitFor(() => {
+          expect(reader.socket.readyState).toBe(WebSocket.CLOSED);
+        }, { timeout: 1000 });
+        expect(held).toBeLessThan(3);
+        expect(reader.frames.frames.some(actionWithTitle("F16-"))).toBe(false);
+        expect(diagnostics).toHaveBeenCalledWith(expect.objectContaining({ event: "capacityExceeded", kind: "connection", limitBytes: 2 * 1024 * 1024, attemptedBytes: expect.any(Number) as number }));
+        await vi.waitFor(() => {
+          expect(f.host.status().retainedBytes).toBe(0);
+        });
+      } finally {
+        gate.close();
+        confirmation.resolve(undefined);
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.removeListener("unhandledRejection", collect);
+    }
+  });
+  it.each([129, 300])("DH04-09 keeps root subscribers connected for %i visible sessions", async (count) => {
+    const phase = async <T>(label: string, operation: Promise<T>): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([operation, new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`Timed out: ${label}`));
+          }, 10000);
+        })]);
+      } catch (error) {
+        throw new Error(`Phase failed: ${label}`, { cause: error });
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const f = await phase("setup", setup({ creatorView: true, roles: { creator: ["discover"], reader: ["discover"] }, registryCaps: { maxResources: 1024, maxBindings: 1024 } }));
+    const creator = await phase("creator connect", f.raw("creator"));
+    await phase("creator initialize", creator.initialize());
+    for (let i = 0; i < count - 1; i++) {
+      expect(await phase(`create ${String(i)}`, creator.request("createSession", { channel: `ahp-session:/bulk-${String(i).padStart(3, "0")}`, config: { "x-ahp-session-type": f.sessionHeader } }, 10000))).toMatchObject({ result: null });
+    }
+    for (let i = 0; i < count - 1; i++) {
+      const scope = f.host.sessions.authorization?.getResource(`ahp-session:/bulk-${String(i).padStart(3, "0")}`);
+      if (scope === undefined) throw new Error("Fixture session missing");
+      f.registry.installBinding({ id: `reader-bulk-${String(i)}`, actor: { kind: "user", principal: { domainId: "local", subject: "reader" } }, scope,
+        roles: ["discover"], policies: [f.policy], revision: 1, authority: { kind: "host-policy", policy: f.policy } });
+    }
+    const reader = await phase("reader connect", f.raw("reader"));
+    expect(await phase("reader initialize root", reader.request("initialize", { channel: "ahp-root://", clientId: "reader", protocolVersions: ["1.0.0"], initialSubscriptions: ["ahp-root://"] }, 10000))).toMatchObject({ result: { snapshots: [{ state: { activeSessions: count } }] } });
+    const snapshot = await phase("creator subscribe root", creator.request("subscribe", { channel: "ahp-root://" }, 10000));
+    expect(snapshot).toMatchObject({ result: { snapshot: { state: { activeSessions: count } } } });
+    expect(creator.socket.readyState).toBe(WebSocket.OPEN);
+    const added = "ahp-session:/later-visible";
+    expect(await phase("create later visible", creator.request("createSession", { channel: added, config: { "x-ahp-session-type": f.sessionHeader } }, 10000))).toMatchObject({ result: null });
+    await phase("creator added notification", creator.frames.waitFor((frame) => typeof frame === "object" && frame !== null && "method" in frame && frame.method === "root/sessionAdded" && JSON.stringify(frame).includes(added), 10000));
+    await phase("dispatch summary", f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "Visible summary barrier" } }));
+    const summary = (frame: unknown) => typeof frame === "object" && frame !== null && "method" in frame && frame.method === "root/sessionSummaryChanged" && JSON.stringify(frame).includes("Visible summary barrier");
+    await phase("creator summary notification", creator.frames.waitFor(summary, 10000));
+    await phase("reader summary notification", reader.frames.waitFor(summary, 10000));
+    expect(JSON.stringify(reader.frames.frames)).not.toContain(added);
+    expect(creator.socket.readyState).toBe(WebSocket.OPEN);
+    expect(reader.socket.readyState).toBe(WebSocket.OPEN);
+  }, 30000);
+  it.each([129, 300])("DH04-01 lists %i real protected sessions exactly once", async (count) => {
+    const f = await setup({ creatorView: true, roles: { creator: ["discover"] }, registryCaps: { maxResources: 1024, maxBindings: 1024 } });
+    const creator = await f.raw("creator");
+    await creator.initialize();
+    for (let i = 0; i < count - 1; i++) {
+      const result = await creator.request("createSession", { channel: `ahp-session:/bulk-${String(i).padStart(3, "0")}`, config: { "x-ahp-session-type": f.sessionHeader } }, 10000);
+      expect(result).toMatchObject({ result: null });
+    }
+    const items: { resource: string; modifiedAt: string }[] = [];
+    let cursor: string | undefined;
+    do {
+      const response = await creator.request("listSessions", { channel: "ahp-root://", limit: 50, ...(cursor === undefined ? {} : { cursor }) }, 10000);
+      expect(response).toHaveProperty("result.items");
+      const page = (response as { result: { items: { resource: string; modifiedAt: string }[]; nextCursor?: string } }).result;
+      items.push(...page.items);
+      cursor = page.nextCursor;
+    } while (cursor !== undefined);
+    expect(items).toHaveLength(count);
+    expect(new Set(items.map((item) => item.resource)).size).toBe(count);
+    expect(items).toEqual([...items].sort((a, b) => a.modifiedAt === b.modifiedAt ? (a.resource < b.resource ? -1 : a.resource > b.resource ? 1 : 0) : (a.modifiedAt > b.modifiedAt ? -1 : 1)));
+  }, 30000);
+  it("DH04-04 exposes the fixed cursor reset error on the public transport", async () => {
+    const f = await setup();
+    const reader = await f.raw("reader");
+    await reader.initialize();
+    expect(await reader.request("listSessions", { channel: "ahp-root://", limit: 1, cursor: "unknown" })).toMatchObject({ error: { code: -32602, message: "Cursor expired" } });
+  });
+  it("DH04-04 sanitizes arbitrary protected listing failures", async () => {
+    let fail = false;
+    const f = await setup({ route: (resource) => {
+      if (fail) throw new Error("INTERNAL-CANARY");
+      return { route: { origin: resource, targets: [resource] } };
+    } });
+    const reader = await f.raw("reader");
+    await reader.initialize();
+    fail = true;
+    const response = await reader.request("listSessions", { channel: "ahp-root://" });
+    expect(response).toMatchObject({ error: { code: -32600, message: "Protected view unavailable" } });
+    expect(JSON.stringify(response)).not.toContain("INTERNAL-CANARY");
+  });
+  it("DH04-04 claims a cursor once for concurrent page requests", async () => {
+    const f = await setup({ creatorView: true, roles: { creator: ["discover"] } });
+    const creator = await f.raw("creator");
+    await creator.initialize();
+    await creator.request("createSession", { channel: "ahp-session:/second", config: { "x-ahp-session-type": f.sessionHeader } });
+    const first = await creator.request("listSessions", { channel: "ahp-root://", limit: 1 }) as { result: { nextCursor: string } };
+    const params = { channel: "ahp-root://", limit: 1, cursor: first.result.nextCursor };
+    const replies = await Promise.all([creator.request("listSessions", params), creator.request("listSessions", params)]);
+    expect(replies.filter((reply) => typeof reply === "object" && reply !== null && "result" in reply)).toHaveLength(1);
+    expect(replies.filter((reply) => typeof reply === "object" && reply !== null && "error" in reply)).toEqual([expect.objectContaining({ error: { code: -32602, message: "Cursor expired" } })]);
+  });
   it("V04 a failed repeated snapshot closes the old view after suppressing an in-flight event", async () => {
     let armed = false;
     let calls = 0;
@@ -81,7 +513,7 @@ describe("P10 public host protected native egress", () => {
     const reader = await f.raw("reader");
     await reader.initialize([channel]);
     armed = true;
-    f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "SUPPRESSED-EVENT-CANARY" } });
+    await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "SUPPRESSED-EVENT-CANARY" } });
     await eventEntered.promise;
     const repeated = reader.request("subscribe", { channel }).catch(() => undefined);
     await snapshotEntered.promise;
@@ -117,10 +549,10 @@ describe("P10 public host protected native egress", () => {
       }));
       armed = true;
       const title = "QUEUE-SECRET-CANARY" + (budget === "bytes" ? "x".repeat(900000) : "");
-      f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title } });
+      await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title } });
       await entered.promise;
       const count = budget === "bytes" ? 4 : 260;
-      for (let index = 2; index <= count; index += 1) f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: index, action: { type: "session/titleChanged", title } });
+      for (let index = 2; index <= count; index += 1) await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: index, action: { type: "session/titleChanged", title } });
       await closed;
       release.resolve("allow");
       expect(JSON.stringify(reader.frames.frames)).not.toContain("QUEUE-SECRET-CANARY");
@@ -157,9 +589,10 @@ describe("P10 public host protected native egress", () => {
     expect(counts.reduce((state, action) => rootReducer(state, action), before)).toEqual(next.result.snapshot?.state);
     expect(next.result.snapshot?.state).toEqual({ agents: [], activeSessions: 2 });
     expect(wire.join("")).not.toContain("HIDDEN-SCHEMA-CANARY");
-    f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "Reordered first session" } });
+    const renamed = f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "Reordered first session" } });
     f.registry.invalidateExternal("catalogue-order-check");
     f.registry.drainInvalidations();
+    await renamed;
     await client.ping();
     expect((await client.subscribe("ahp-root://")).result.snapshot?.state).toEqual({ agents: [], activeSessions: 2 });
   });
@@ -187,7 +620,7 @@ describe("P10 public host protected native egress", () => {
       await reader.request("ping", { channel: "ahp-root://" });
       release.resolve(outcome);
       expect(await reader.request("subscribe", { channel })).toMatchObject({ result: { snapshot: { resource: channel } } });
-      f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "REFRESH-DRAIN-BARRIER" } });
+      await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "REFRESH-DRAIN-BARRIER" } });
       await reader.frames.waitFor(actionWithTitle("REFRESH-DRAIN-BARRIER"));
       expect(reader.socket.readyState).toBe(WebSocket.OPEN);
     });
@@ -214,7 +647,7 @@ describe("P10 public host protected native egress", () => {
     const registration = f.registrations[0];
     if (registration === undefined) throw new Error("Missing registration");
     const activeClient = { clientId: "trusted-host-advertiser", tools: [toAhpToolDefinition(registration.definition)] };
-    const envelope = f.host.sessions.dispatchAction({ channel, clientId: activeClient.clientId, clientSeq: 1, action: { type: "session/activeClientSet", activeClient } });
+    const envelope = await f.host.sessions.dispatchAction({ channel, clientId: activeClient.clientId, clientSeq: 1, action: { type: "session/activeClientSet", activeClient } });
     expect(envelope.rejectionReason).toBeUndefined();
     await reader.frames.waitFor((frame) => typeof frame === "object" && frame !== null && "method" in frame && frame.method === "action");
     expect(await reader.request("subscribe", { channel })).toMatchObject({ result: { snapshot: { state: { activeClients: [{ clientId: activeClient.clientId, tools: [] }] } } } });
@@ -243,17 +676,17 @@ describe("P10 public host protected native egress", () => {
       const reader = await f.raw("reader");
       await reader.initialize([channel]);
       armed = true;
-      f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "STALE-EVENT-CANARY" } });
+      await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "STALE-EVENT-CANARY" } });
       await entered.promise;
       if (transition === "unsubscribe") {
         reader.socket.send(JSON.stringify({ jsonrpc: "2.0", method: "unsubscribe", params: { channel } }));
         await reader.request("ping", { channel: "ahp-root://" });
       }
-      f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 2, action: { type: "session/titleChanged", title: "new snapshot" } });
+      await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 2, action: { type: "session/titleChanged", title: "new snapshot" } });
       const snapshot = await reader.request("subscribe", { channel });
       expect(snapshot).toMatchObject({ result: { snapshot: { state: { title: "new snapshot" } } } });
       release.resolve("allow");
-      f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 3, action: { type: "session/titleChanged", title: "QUEUE-DRAIN-BARRIER" } });
+      await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 3, action: { type: "session/titleChanged", title: "QUEUE-DRAIN-BARRIER" } });
       await reader.frames.waitFor(actionWithTitle("QUEUE-DRAIN-BARRIER"));
       expect(reader.frames.frames.some(actionWithTitle("STALE-EVENT-CANARY"))).toBe(false);
     });
@@ -292,7 +725,7 @@ describe("P10 public host protected native egress", () => {
         const closed = new Promise<void>((resolve) => reader.socket.once("close", () => {
           resolve();
         }));
-        f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "FINAL-SEND-CANARY" } });
+        await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "FINAL-SEND-CANARY" } });
         await closed;
         expect(reader.frames.frames.some(actionWithTitle("FINAL-SEND-CANARY"))).toBe(false);
       }
@@ -307,7 +740,7 @@ describe("P10 public host protected native egress", () => {
     expect(await stranger.initialize(["ahp-root://"])).toMatchObject({ result: { snapshots: [{ state: { agents: [], activeSessions: 0 } }] } });
     expect(await stranger.request("subscribe", { channel })).toMatchObject({ error: { message: "Protected view unavailable" } });
     expect(await stranger.request("listSessions", { channel: "ahp-root://" })).toMatchObject({ result: { items: [] } });
-    f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "HIDDEN-TITLE-CANARY" } });
+    await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "HIDDEN-TITLE-CANARY" } });
     await stranger.request("ping", { channel: "ahp-root://" });
     expect(JSON.stringify(stranger.frames.frames)).not.toContain("HIDDEN-TITLE-CANARY");
   });
@@ -340,7 +773,7 @@ describe("P10 public host protected native egress", () => {
     const before = initialized.snapshots[0]?.state as SessionState;
     const events = client.events();
     const delivered = events.next();
-    const envelope = f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "Authored HIDDEN-SCHEMA-CANARY" } });
+    const envelope = await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "Authored HIDDEN-SCHEMA-CANARY" } });
     const received = await delivered;
     expect(received.done).toBe(false);
     const raw = wire.map((line) => JSON.parse(line) as { method?: string; params?: { action: SessionAction; serverSeq: number } }).find((message) => message.method === "action");
@@ -365,12 +798,14 @@ describe("P10 public host protected native egress", () => {
     waiting = true;
     const response = reader.initialize([channel]);
     await entered.promise;
-    f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "BUFFERED-SECRET-CANARY" } });
+    await f.host.sessions.dispatchAction({ channel, clientId: "host", clientSeq: 1, action: { type: "session/titleChanged", title: "BUFFERED-SECRET-CANARY" } });
+    expect(f.host.status().retainedBytes).toBeGreaterThan(0);
     const scope = f.host.sessions.authorization?.getResource(channel);
     if (scope === undefined) throw new Error("Missing resource");
     expect(f.registry.removeBinding({ bindingId: "fixture-grant-reader", scope, revision: 1 })).toBe(true);
     gate.resolve("allow");
     expect(await response).toMatchObject({ error: { message: "Protected view unavailable" } });
+    expect(f.host.status().retainedBytes).toBe(0);
     expect(JSON.stringify(reader.frames.frames)).not.toContain("BUFFERED-SECRET-CANARY");
     expect(JSON.stringify(reader.frames.frames)).not.toContain("HIDDEN-SCHEMA-CANARY");
   });

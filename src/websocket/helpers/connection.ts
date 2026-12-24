@@ -34,7 +34,7 @@ import type {
   JsonRpcInvocation,
   ReplySettlement,
   WebSocketConnectionContext,
-  WebSocketDispatchContext,
+  WebSocketServerOptions,
   WebSocketTransportLimits,
 } from "../types";
 
@@ -146,44 +146,53 @@ const createInvocation = (kind: JsonRpcInvocation["kind"]): Invocation => {
   };
 };
 
-const sendMappedError = (
-  context: WebSocketConnectionContext,
+const mappedError = (
   id: JsonRpcResponseId,
   cause: unknown,
-): boolean => {
+): JsonRpcErrorResponse => {
   if (cause instanceof ZodError) {
-    return context.send(errorResponse(id, JSONRPC_INVALID_PARAMS, "Invalid params"));
+    return errorResponse(id, JSONRPC_INVALID_PARAMS, "Invalid params");
   }
   if (isRpcError(cause) && JSONRPC_PUBLIC_ERROR_CODES.has(cause.code)) {
-    return context.send(errorResponse(id, cause.code, cause.message, cause.data));
+    return errorResponse(id, cause.code, cause.message, cause.data);
   }
-  return context.send(errorResponse(id, JSONRPC_INTERNAL_ERROR, "Internal error"));
+  return errorResponse(id, JSONRPC_INTERNAL_ERROR, "Internal error");
 };
 
 const handleRequest = async (
   request: JsonRpcRequest,
   context: WebSocketConnectionContext,
   handlers: JsonRpcHandlers,
-  beforeDispatch: ((dispatch: WebSocketDispatchContext) => void) | undefined,
+  beforeDispatch: WebSocketServerOptions["beforeDispatch"],
 ): Promise<void> => {
   const invocation = createInvocation("request");
+  const reply = (message: JsonRpcMessage, admission?: () => boolean) => context.sendReply
+    ? context.sendReply(message, request.method, request.params, admission).catch(() => {
+        context.close();
+        return false;
+      })
+    : context.send(message, admission);
   try {
-    beforeDispatch?.({
+    const preparation = beforeDispatch?.({
       kind: "request",
       method: request.method,
       params: request.params,
       context,
       invocation,
     });
+    if (preparation !== undefined) {
+      await preparation;
+      if (context.isOpen?.() === false) throw new Error("Connection closed during dispatch preparation.");
+    }
   } catch (cause) {
-    const responseSent = sendMappedError(context, request.id, cause);
+    const responseSent = await reply(mappedError(request.id, cause));
     invocation.settle({ outcome: "failure", responseSent });
     return;
   }
 
   const handler = lookupHandler(handlers, request.method);
   if (handler === undefined) {
-    const responseSent = context.send(errorResponse(
+    const responseSent = await reply(errorResponse(
       request.id,
       JSONRPC_METHOD_NOT_FOUND,
       `Method not found: ${request.method}`,
@@ -196,16 +205,16 @@ const handleRequest = async (
     const result = await handler(request.params, context, invocation);
     let admitted = true;
     const denied = () => !admitted;
-    const responseSent = context.send(resultResponse(request.id, result), () => {
+    const responseSent = await reply(resultResponse(request.id, result), () => {
       admitted = invocation.admitReply();
       return admitted;
     });
     if (denied()) {
-      const errorSent = context.send(errorResponse(request.id, JSONRPC_INVALID_PARAMS, "Protected reply unavailable"));
+      const errorSent = await reply(errorResponse(request.id, JSONRPC_INVALID_PARAMS, "Protected reply unavailable"));
       invocation.settle({ outcome: "failure", responseSent: errorSent });
     } else invocation.settle({ outcome: "success", responseSent });
   } catch (cause) {
-    const responseSent = sendMappedError(context, request.id, cause);
+    const responseSent = await reply(mappedError(request.id, cause));
     invocation.settle({ outcome: "failure", responseSent });
   }
 };
@@ -214,17 +223,21 @@ const handleNotification = async (
   notification: JsonRpcNotification,
   context: WebSocketConnectionContext,
   handlers: JsonRpcHandlers,
-  beforeDispatch: ((dispatch: WebSocketDispatchContext) => void) | undefined,
+  beforeDispatch: WebSocketServerOptions["beforeDispatch"],
 ): Promise<void> => {
   const invocation = createInvocation("notification");
   try {
-    beforeDispatch?.({
+    const preparation = beforeDispatch?.({
       kind: "notification",
       method: notification.method,
       params: notification.params,
       context,
       invocation,
     });
+    if (preparation !== undefined) {
+      await preparation;
+      if (context.isOpen?.() === false) throw new Error("Connection closed during dispatch preparation.");
+    }
   } catch {
     invocation.settle({ outcome: "failure", responseSent: false });
     return;
@@ -271,7 +284,7 @@ const handleFrame = async (
   text: string,
   context: WebSocketConnectionContext,
   handlers: JsonRpcHandlers,
-  beforeDispatch: ((dispatch: WebSocketDispatchContext) => void) | undefined,
+  beforeDispatch: WebSocketServerOptions["beforeDispatch"],
   deferredRequests: ReadonlySet<string>,
   onDeferredRequest: (method: string, start: () => Promise<void>) => boolean,
 ): Promise<void> => {
@@ -318,7 +331,7 @@ const handleFrame = async (
 export const attachConnection = (
   socket: WebSocket,
   handlers: JsonRpcHandlers,
-  beforeDispatch?: (dispatch: WebSocketDispatchContext) => void,
+  beforeDispatch?: WebSocketServerOptions["beforeDispatch"],
   deferredRequestCompletionMethods: ReadonlyMap<string, import("../types").DeferredRequestCompletionRule> = new Map(),
   principal?: AuthenticatedPrincipal,
   attachment?: ConnectionAttachment,
@@ -340,6 +353,48 @@ export const attachConnection = (
   const setup = attachment?.setup;
   const isCurrent = setup?.isCurrent.bind(setup);
   const socketOpen = () => !closed && socket.readyState === socket.OPEN;
+  const register = setup?.registerReply?.bind(setup);
+  const sendEncoded = (encoded: string, admission?: () => boolean): boolean => {
+    if (setup !== undefined) {
+      let current = false;
+      try {
+        current = isCurrent?.() === true;
+      } catch {
+        // A failed synchronous guard cannot authorize output.
+      }
+      if (!current) {
+        try {
+          socket.close();
+        } catch {
+          // The close/error path still owns local cleanup.
+        }
+        return false;
+      }
+    }
+    if (admission !== undefined) {
+      try {
+        const allowed: unknown = admission();
+        if (allowed !== true) {
+          void Promise.resolve(allowed).catch(() => undefined);
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+    if (!socketOpen() || typeof encoded !== "string") return false;
+    if (!canBufferFrame(socket.bufferedAmount, Buffer.byteLength(encoded), limits.maxBufferedOutputBytes)) {
+      terminateForCapacity();
+      return false;
+    }
+    // No await between the final currentness check and local enqueue.
+    try {
+      socket.send(encoded);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const context: WebSocketConnectionContext = {
     connectionId: attachment?.fence.connectionId ?? randomUUID(),
     connectionGeneration: attachment?.fence.connectionGeneration ?? 1,
@@ -354,56 +409,42 @@ export const attachConnection = (
       }
     },
     ...(principal !== undefined ? { principal } : {}),
-    send: (message: JsonRpcMessage, admission?: () => boolean): boolean => {
-      if (!socketOpen()) {
-        return false;
-      }
-      let encoded: string;
+    send: (message, admission, settled) => {
+      let sent = false;
       try {
-        encoded = JSON.stringify(message);
-      } catch {
-        return false;
-      }
-      if (setup !== undefined) {
-        let current = false;
-        try {
-          current = isCurrent?.() === true;
-        } catch {
-          // A failed synchronous guard cannot authorize output.
-        }
-        if (!current) {
-          try {
-            socket.close();
-          } catch {
-            // The close/error path still owns local cleanup.
-          }
-          return false;
-        }
-      }
-      if (admission !== undefined) {
-        try {
-          const allowed: unknown = admission();
-          if (allowed !== true) {
-            void Promise.resolve(allowed).catch(() => undefined);
-            return false;
-          }
-        } catch {
-          return false;
-        }
-      }
-      if (!socketOpen() || typeof encoded !== "string") return false;
+        if (socketOpen()) sent = sendEncoded(JSON.stringify(message), admission);
+      } catch { /* Failed encoding or enqueue is a refusal. */ }
+      try {
+        settled?.(sent ? "delivered" : "refused");
+      } catch { /* Settlement cannot change the send outcome. */ }
+      return sent;
+    },
+    ...(register && { async sendReply(message: JsonRpcMessage, method: string, params: unknown, admission?: () => boolean) {
+      if (!socketOpen()) return false;
+      const encoded = JSON.stringify(message);
       if (!canBufferFrame(socket.bufferedAmount, Buffer.byteLength(encoded), limits.maxBufferedOutputBytes)) {
         terminateForCapacity();
         return false;
       }
-      // No await between the final currentness check and local enqueue.
-      try {
-        socket.send(encoded);
-        return true;
-      } catch {
+      const pending = await register(method, params, encoded);
+      if (!pending) {
+        context.close();
         return false;
       }
-    },
+      let attempted = false;
+      try {
+        return pending.enqueue((frame) => {
+          if (attempted || frame !== encoded) return false;
+          attempted = true;
+          return sendEncoded(encoded, admission);
+        });
+      } finally {
+        // A lost settlement reply leaves durable cleanup to the application. Never send the frame again.
+        await pending.settle().catch(() => {
+          context.close();
+        });
+      }
+    } }),
     onClose: (handler: () => void): void => {
       if (closed) {
         try {

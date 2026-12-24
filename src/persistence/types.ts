@@ -10,6 +10,8 @@ export type WorkStatus = "queued" | "leased" | "completed" | "failed" | "cancell
 
 /** Stable, durable agent registration identity. */
 export interface AgentRegistrationRecord {
+  readonly domainId?: string;
+  readonly executionEpoch?: string;
   readonly id: string;
   readonly principalSubject: string;
   readonly agentKey: string;
@@ -24,13 +26,18 @@ export interface AgentRegistrationLimits {
 }
 
 export interface AgentRegistrationRepository {
+  /** Allocates an execution generation only for this exact, enabled identity. */
+  bindExecution?(record: AgentRegistrationRecord): Promise<AgentRegistrationRecord>;
+  /** A state change advances the epoch atomically. */
+  setEnabled?(id: string, domainId: string, enabled: boolean): Promise<AgentRegistrationRecord>;
   /** Idempotently resolves the row for one verified principal and agent key. */
   register(input: {
+    readonly domainId?: string;
     readonly principalSubject: string;
     readonly agentKey: string;
     readonly displayName?: string;
   }): Promise<AgentRegistrationRecord>;
-  getById(id: string): Promise<AgentRegistrationRecord | undefined>;
+  getById(id: string, domainId?: string): Promise<AgentRegistrationRecord | undefined>;
 }
 
 /** Minimal durable projection of a live session. */
@@ -84,6 +91,7 @@ export interface WorkLeaseRecord {
 }
 
 export interface WorkItemRecord {
+  readonly sessionInstanceId?: string;
   readonly id: string;
   readonly sessionUri: string;
   readonly requestKey: string;
@@ -135,6 +143,7 @@ export interface WorkRepository {
     readonly principalSubject: string;
   }): Promise<WorkStatus | null>;
   get(input: {
+    readonly domainId?: string;
     readonly workId: string;
     readonly principalSubject: string;
   }): Promise<WorkItemRecord | null>;
@@ -152,6 +161,7 @@ export interface WorkRepository {
  * projection and the work row inside one transactionally coherent operation.
  */
 export interface PersistenceRepositories {
+  readonly durability?: import("./helpers/durability/types").DurableStorage;
   readonly registrations: AgentRegistrationRepository;
   readonly sessions: DurableSessionRepository;
   readonly work: WorkRepository;
@@ -163,14 +173,16 @@ export interface PersistenceProvider extends PersistenceRepositories {
 }
 
 /** Stable, sanitized persistence failures. */
-export type RepositoryErrorCode = "conflict" | "not_found" | "unauthorized" | "database";
+export type RepositoryErrorCode = "conflict" | "not_found" | "unauthorized" | "database" | "outcome_unknown";
 
 export class RepositoryError extends Error {
+  readonly correlationId: string | undefined;
   constructor(
     readonly code: RepositoryErrorCode,
     message: string,
   ) {
     super(message);
     this.name = "RepositoryError";
+    this.correlationId = code === "outcome_unknown" ? globalThis.crypto.randomUUID() : undefined;
   }
 }
