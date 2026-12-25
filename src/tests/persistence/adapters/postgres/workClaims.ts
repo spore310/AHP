@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
 import { createPostgresDurableStorage } from "@persistence/helpers/adapters/postgres";
+import { createPostgresAgentRegistrationRepository } from "@persistence/helpers/adapters/postgres/helpers/agentRegistrations";
 import { RepositoryError, type AgentRegistrationRecord, type HostClaim } from "@persistence";
 import { schedulingFixture } from "../../conformance/scheduling";
 
-/** T42: capacity is shared across independently connected hosts and ownership epochs. */
+/** T42: capacity is shared across two independent store instances in one process and ownership epochs. */
 export async function assertWorkClaims(connectionString: string, schema: string, namespaceId: string): Promise<void> {
   const sql = new Pool({ connectionString, max: 2, options: `-c search_path=${schema}` });
   const claim = (instanceId: string): HostClaim => ({ namespaceId, instanceId, shared: true,
@@ -155,6 +156,22 @@ export async function assertWorkAuthorityFencing(connectionString: string, schem
         const completed = await a.work.settle({ ...fence(current), revision: renewed.revision, execution: renewed.lease }, settle, yes);
         assert.equal(completed.status, "completed");
         assert.deepEqual(completed.result, settle.result);
+
+        const replaced = await take(fixture, a);
+        const registrations = createPostgresAgentRegistrationRepository(sql);
+        const registration = await registrations.getById(fixture.actor.registrationId, fixture.actor.principal.domainId);
+        assert.ok(registration);
+        const replacement = await registrations.bindExecution?.(registration);
+        assert.ok(replacement?.executionEpoch);
+        assert.notEqual(replacement.executionEpoch, registration.executionEpoch);
+        await refused(() => a.work.renewPrepared({ fence: fence(replaced), actor: fixture.actor, leaseMs: 60000 }, admission));
+        await refused(() => a.work.settle(fence(replaced), settle, yes));
+        await fixture.submit(1);
+        const fresh = await a.work.scanCandidates(fixture.scan);
+        const replacementActor = { ...fixture.actor, executionEpoch: replacement.executionEpoch };
+        const freshClaim = await a.work.claimPrepared({ ...fixture.prepare(fresh.rows), actor: replacementActor }, admission);
+        assert.equal(freshClaim.status, "claimed");
+        assert.notEqual(freshClaim.row.id, replaced.row.id);
       } finally {
         await other.release();
       }
