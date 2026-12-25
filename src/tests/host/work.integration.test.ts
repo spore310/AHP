@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { mockProvider } from "@sessions/mock";
 import type { RuntimeResourceDriver } from "@sessions";
-import { reviewWorkerKey } from "../../../examples/advanced/host";
+import { actorFor, backupWorker, reviewWorkerKey } from "../../../examples/advanced/host";
 import { sessionUri } from "../../../examples/host/support";
-import { createCluster } from "./cluster";
+import { createCluster, eventually } from "./cluster";
 
 interface Claimed { status: string; lease: { workId: string; attempt: number; leaseToken: string } }
 const execution = ({ workId, attempt, leaseToken }: Claimed["lease"]) => ({ workId, attempt, leaseToken });
@@ -75,6 +75,98 @@ describe("agents and work across hosts", () => {
     expect((await manager.call<{ work: unknown }>("x-ahp/work/get", { version: 1, workId: job.workId })).work).toBeNull();
     // A settled attempt cannot settle again.
     expect((await worker.request("x-ahp/work/complete", { version: 1, ...execution(claimed.lease), result: { again: true } })).error).toBeDefined();
+  });
+
+  it("DH07-04 refuses a replaced registration's lease without changing owner-visible work", async () => {
+    const cluster = await createCluster(["review-a", "review-b"]);
+    const alpha = sessionUri("alpha");
+    const owner = await cluster.peer("review-b", "senior");
+    await owner.call("createSession", { channel: alpha });
+    const manager = await cluster.peer("review-a", "pm");
+    const first = await cluster.peer("review-a", "junior", "worker-1");
+    const registered = await first.call<{ agentId: string }>("x-ahp/agents/register", { version: 1, agentKey: reviewWorkerKey });
+    const job = await manager.call<{ workId: string }>("x-ahp/work/submit", { version: 1, requestKey: "registration-replaced", kind: "code.review", input: {},
+      targetAgentId: registered.agentId, scope: [{ resource: { kind: "session", id: alpha }, include: true }] });
+    await manager.call("x-ahp/work/submit", { version: 1, requestKey: "registration-current", kind: "code.review", input: {},
+      targetAgentId: registered.agentId, scope: [{ resource: { kind: "session", id: alpha }, include: true }] });
+    const lease = (await first.call<Claimed>("x-ahp/work/claim", { version: 1, session: { kind: "session", id: alpha } })).lease;
+    await first.close();
+    const second = await cluster.peer("review-b", "junior", "worker-2");
+    const rebound = await second.call<{ agentId: string }>("x-ahp/agents/register", { version: 1, agentKey: reviewWorkerKey });
+    expect(rebound.agentId).toBe(registered.agentId);
+    const read = () => owner.call("x-ahp/work/get", { version: 1, workId: job.workId });
+    const before = await read();
+    for (const [method, extra] of [["x-ahp/work/renew", {}], ["x-ahp/work/complete", { result: { stolen: true } }]] as const) {
+      const reply = await second.request(method, { version: 1, ...execution(lease), ...extra });
+      expect(reply.error).toEqual({ code: method === "x-ahp/work/renew" ? -32600 : -32602, message: "Request rejected" });
+      expect(await read()).toEqual(before);
+    }
+    const fresh = await second.call<Claimed>("x-ahp/work/claim", { version: 1, session: { kind: "session", id: alpha } });
+    expect(fresh.status).toBe("claimed");
+    expect(fresh.lease.workId).not.toBe(lease.workId);
+  });
+
+  it.each(["review-a", "review-b"])("DH07-04 refuses another registered agent's copied lease through %s", async (attackerHost) => {
+    const cluster = await createCluster(["review-a", "review-b"], { secondAgent: true });
+    const alpha = sessionUri("alpha");
+    const owner = await cluster.peer("review-b", "senior");
+    await owner.call("createSession", { channel: alpha });
+    const manager = await cluster.peer("review-a", "pm");
+    const worker = await cluster.peer("review-a", "junior");
+    const registered = await worker.call<{ agentId: string }>("x-ahp/agents/register", { version: 1, agentKey: reviewWorkerKey });
+    const job = await manager.call<{ workId: string }>("x-ahp/work/submit", { version: 1, requestKey: "copied-lease", kind: "code.review", input: {},
+      targetAgentId: registered.agentId, scope: [{ resource: { kind: "session", id: alpha }, include: true }] });
+    const lease = (await worker.call<Claimed>("x-ahp/work/claim", { version: 1, session: { kind: "session", id: alpha } })).lease;
+    const thief = await cluster.peer(attackerHost, "backup");
+    const other = await thief.call<{ agentId: string }>("x-ahp/agents/register", { version: 1, agentKey: backupWorker.agentKey });
+    expect(other.agentId).not.toBe(registered.agentId);
+    const read = () => owner.call("x-ahp/work/get", { version: 1, workId: job.workId });
+    const before = await read();
+    for (const [method, extra, code] of [["x-ahp/work/renew", {}, -32600], ["x-ahp/work/complete", { result: { stolen: true } }, -32602]] as const) {
+      const reply = await thief.request(method, { version: 1, ...execution(lease), ...extra });
+      expect(reply.error).toEqual({ code, message: "Request rejected" });
+      expect(await read()).toEqual(before);
+    }
+    const output = await thief.request("x-ahp/work/updateData", { version: 1, workId: job.workId, execution: execution(lease),
+      expectedDataRevision: "1", data: { stolen: true } });
+    expect(output.error).toEqual({ code: -32602, message: "Request rejected" });
+    expect(await read()).toEqual(before);
+    expect(await worker.call("x-ahp/work/complete", { version: 1, ...execution(lease), result: { reviewed: true } })).toBeNull();
+  });
+
+  it("DH07-04 keeps caller and executor distinct after ownership transfer", async () => {
+    const cluster = await createCluster(["review-a", "review-b"]);
+    const alpha = sessionUri("transfer-work");
+    const owner = await cluster.peer("review-b", "senior");
+    await owner.call("createSession", { channel: alpha });
+    const manager = await cluster.peer("review-a", "pm");
+    const worker = await cluster.peer("review-a", "junior");
+    const { agentId } = await worker.call<{ agentId: string }>("x-ahp/agents/register", { version: 1, agentKey: reviewWorkerKey });
+    const job = await manager.call<{ workId: string }>("x-ahp/work/submit", { version: 1, requestKey: "transfer-work", kind: "code.review", input: {},
+      targetAgentId: agentId, scope: [{ resource: { kind: "session", id: alpha }, include: true }] });
+    const lease = (await worker.call<Claimed>("x-ahp/work/claim", { version: 1, session: { kind: "session", id: alpha } })).lease;
+    await cluster.node("review-b").host.transferSession(alpha, "review-a");
+    await eventually(() => cluster.node("review-a").host.sessions.getSessionSnapshot(alpha), "transferred session restored");
+    const newOwner = cluster.node("review-a");
+    const resource = newOwner.host.sessions.authorization?.getResource(alpha);
+    if (!resource) throw new Error("Missing transferred session resource");
+    const workPolicy = { id: "example.review-work", revision: 1 };
+    newOwner.registry.installBinding({ id: "transfer-submitter-read", actor: actorFor("pm"), scope: resource, roles: ["work-read"],
+      policies: [workPolicy], revision: 1, authority: { kind: "host-policy", policy: workPolicy } });
+    const observer = await cluster.peer("review-a", "senior", "new-owner-observer");
+    const read = () => observer.call("x-ahp/work/get", { version: 1, workId: job.workId });
+    const before = await read();
+    expect((await manager.request("x-ahp/work/complete", { version: 1, ...execution(lease), result: { stolen: true } })).error)
+      .toEqual({ code: -32602, message: "Request rejected" });
+    expect(await read()).toEqual(before);
+    expect(await worker.call("x-ahp/work/complete", { version: 1, ...execution(lease), result: { reviewed: true } })).toBeNull();
+    expect(await read()).toMatchObject({ work: { status: "completed", result: { reviewed: true } } });
+    const callerResult = await manager.request("x-ahp/work/get", { version: 1, workId: job.workId });
+    expect(callerResult.result).toMatchObject({ work: { status: "completed", result: { reviewed: true } } });
+    expect(manager.frames.filter((frame) => frame.id === callerResult.id && frame.result !== undefined)).toHaveLength(1);
+    expect((await worker.request("x-ahp/work/complete", { version: 1, ...execution(lease), result: { reviewed: true } })).error)
+      .toEqual({ code: -32602, message: "Request rejected" });
+    expect(await read()).toMatchObject({ work: { status: "completed", result: { reviewed: true } } });
   });
 
   it("H8-01 H8-03 fences an agent's earlier execution generation when it binds on another host", async () => {

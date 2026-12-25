@@ -1,6 +1,6 @@
 # Agent Hosting Protocol — distributed hardening plan
 
-**P01 VERIFIED; P02–P06 PARTIAL by user decisions, with open rows carried forward. P07 is IN PROGRESS (paused at unit 2); P08–P10 are NOT STARTED.** [Execution handoff](HANDOFF.md) and [acceptance ledger](ACCEPTANCE.md). The original delivery manifest describes the package as received.
+**P01 VERIFIED; P02–P06 PARTIAL by user decisions, with open rows carried forward. P07 is done-partial (MP items carried to P09); P08 is next and P08–P10 are NOT STARTED.** [Execution handoff](HANDOFF.md) and [acceptance ledger](ACCEPTANCE.md). The original delivery manifest describes the package as received.
 
 **Reviewed repository:** [spore310/AHP](https://github.com/spore310/AHP).  
 **Branch:** `feature/ahp-v1`. **Pinned source:** [`6e9aab27a6ebc315b017558954d0c59eb533ea0f`](https://github.com/spore310/AHP/commit/6e9aab27a6ebc315b017558954d0c59eb533ea0f).  
@@ -12,6 +12,8 @@
 Stabilize the existing multi-host implementation into an explicitly tested production baseline before starting another feature effort. Keep the simple single-host default, existing application namespaces, host-specific credentials, canonical authorization engine, durable ownership and public Agent Hosting Protocol contracts. Repair distributed routing, authorization freshness, buffered disclosure, catalogue pagination and horizontal host scaling; verify lifecycle, work/tool authority and operational failure behavior.
 
 This is an implementation plan for the user's local coding agent. Creating this package does not implement its features, update the remote repository or archive the existing plans.
+
+Start Docker Desktop before the PostgreSQL runner. After a CRLF incident, this repository has local `core.autocrlf=false`; never switch branches with `autocrlf=true`.
 
 ## Start here
 

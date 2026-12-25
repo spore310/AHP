@@ -5,6 +5,7 @@ import type { JsonRpcHandler, WebSocketConnectionContext } from "@websocket/type
 import { bindDigest, createHostAdmission, generateHostCredential } from "@host";
 import { parseUnknownJson } from "@jsonrpc";
 import { createExampleNode, sessionUri } from "../../../examples/host/support";
+import { reviewWorkerKey } from "../../../examples/advanced/host";
 import { createCluster, eventually, onCleanup, type Cluster } from "./cluster";
 import { createGates } from "./instrument";
 
@@ -109,6 +110,45 @@ function memberB(cluster: Cluster) {
 }
 
 describe("internal host endpoint", () => {
+  it("DH07-04 refuses work frames from a host proof without an application caller", async () => {
+    const cluster = await createCluster(["review-a", "review-b"]);
+    const channel = sessionUri("host-proof-work");
+    const owner = await cluster.peer("review-a", "senior");
+    await owner.call("createSession", { channel });
+    const manager = await cluster.peer("review-a", "pm");
+    const worker = await cluster.peer("review-a", "junior");
+    const { agentId } = await worker.call<{ agentId: string }>("x-ahp/agents/register", { version: 1, agentKey: reviewWorkerKey });
+    const scope = [{ resource: { kind: "session", id: channel }, include: true }];
+    const job = await manager.call<{ workId: string }>("x-ahp/work/submit", { version: 1, requestKey: "host-proof", kind: "code.review", input: {}, targetAgentId: agentId, scope });
+    const { lease } = await worker.call<{ lease: { workId: string; attempt: number; leaseToken: string } }>("x-ahp/work/claim", { version: 1, session: { kind: "session", id: channel } });
+    const read = () => owner.call("x-ahp/work/list", { version: 1, session: { kind: "session", id: channel } });
+    const before = await read();
+    const forwarded = forwardedFor("senior");
+    const socket = new WebSocket(cluster.endpoints.get("review-a") ?? "", { headers: { [PROOF]: memberB(cluster).sign(forwarded) } });
+    onCleanup(() => {
+      socket.terminate();
+      return Promise.resolve();
+    });
+    const frames: string[] = [];
+    socket.on("message", (data) => {
+      frames.push(frameToText(data));
+    });
+    const closed = new Promise<number>((resolve, reject) => {
+      socket.once("error", reject);
+      socket.once("close", resolve);
+    });
+    await new Promise<void>((resolve, reject) => {
+      socket.once("open", resolve);
+      socket.once("error", reject);
+    });
+    socket.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "x-ahp/work/submit", params: { version: 1, requestKey: "forged", kind: "code.review", input: {}, targetAgentId: agentId, scope } }));
+    socket.send(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "x-ahp/work/complete", params: { version: 1, ...lease, result: { stolen: true } } }));
+    expect(await closed).toBe(1008);
+    expect(frames).toEqual([]);
+    expect(await read()).toEqual(before);
+    expect((await owner.call<{ work: { status: string } }>("x-ahp/work/get", { version: 1, workId: job.workId })).work.status).toBe("leased");
+  });
+
   it("DH03-09 refuses a proof for another purpose before accepting a relay", async () => {
     const cluster = await createCluster(["review-a", "review-b"]);
     const forwarded = forwardedFor("senior");

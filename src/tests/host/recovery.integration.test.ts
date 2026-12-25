@@ -175,6 +175,44 @@ describe("reconciliation", () => {
     expect(b.host.sessions.getSessionSnapshot(uri)?.state.title).toBe("After recovery");
   });
 
+  it("T45 suspends a transfer to a mismatched provider until a matching host adopts it", async () => {
+    const cluster = await createCluster(["review-a", "review-b", "review-c"], {}, false);
+    const instrumented = instrumentStorage(cluster.storage, createGates());
+    if (!mockProvider.recovery) throw new Error("mock provider has no recovery configuration");
+    const mismatched: SessionProvider = { ...mockProvider, recovery: { ...mockProvider.recovery, version: 999 } };
+    const a = await cluster.start("review-a");
+    const b = await cluster.start("review-b", { storage: instrumented.storage, provider: mismatched });
+    const c = await cluster.start("review-c");
+    const addedB: string[] = [], addedC: string[] = [];
+    b.host.sessions.onCatalogueNotification((notification) => {
+      if (notification.method === "root/sessionAdded") addedB.push(notification.params.summary.resource);
+    });
+    c.host.sessions.onCatalogueNotification((notification) => {
+      if (notification.method === "root/sessionAdded") addedC.push(notification.params.summary.resource);
+    });
+    const uri = sessionUri("mismatched-transfer");
+    const senior = await cluster.peer("review-a", "senior");
+    await senior.call("createSession", { channel: uri });
+    const ref = a.host.sessions.authorization?.getResource(uri);
+    if (ref === undefined) throw new Error("missing session identity");
+    const lease = instrumented.control.lease;
+    if (lease?.coordination === undefined) throw new Error("missing durable coordination");
+    instrumented.control.captureEvents = true;
+    await a.host.transferSession(uri, "review-b");
+    expect(await b.host.sessions.durability?.recoverOwned()).toEqual([]);
+    expect(b.host.sessions.getSessionSnapshot(uri)).toBeUndefined();
+    expect(addedB).toEqual([]);
+    expect(await lease.coordination.locate({ sessionUri: uri })).toMatchObject({ session: ref, hostId: "review-b", lifecycle: "suspended" });
+    expect(await lease.sessions.get(ref)).toMatchObject({ ref, lifecycle: "suspended" });
+    await b.stop();
+    expect(await c.host.adoptSessions("review-b")).toEqual([uri]);
+    expect(c.host.sessions.getSessionSnapshot(uri)?.state.lifecycle).toBe("ready");
+    expect(c.host.sessions.authorization?.getResource(uri)).toEqual(ref);
+    expect(addedC).toEqual([uri]);
+    expect(await c.host.sessions.durability?.recoverOwned()).toEqual([]);
+    expect(addedC).toEqual([uri]);
+  });
+
   it("H7-03 H6-10 a reconciliation pass that fails for one session still restores and announces the others, and the next pass finishes", async () => {
     const cluster = await createCluster(["review-a", "review-b"], {}, false);
     const { gates, armed } = gatesFor();

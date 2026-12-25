@@ -2,7 +2,7 @@
 
 **P01 verified. P02 partial (DH02-01, 02, 03, 04, 09, 10 pass). P03 partial (DH03-03, 05, 06, 07, 09 open); P04 is partial (DH04-01, 03, 04 and 07 pass; DH04-02, 05, 06, 08, 09 and 10 retain proof gaps); P05 is partial (DH05-07 open and carried to P06; all other DH05 rows pass). DH02-07 root-catalogue cursor evidence is covered; other open P02 parts remain.** DH00-03 remains open by explicit user decision.
 
-**P06 done-partial on dd472f5; DH06-01 through 10 OPEN, P06 follow-up pending, remaining elements carried to P07/P08/P09. P07 next.**
+**P06 done-partial with follow-up; P07 done-partial, MP items carried to P09 by user decision; P08 next.**
 
 ## Packet progress
 
@@ -14,8 +14,8 @@
 | [P03](packets/P03_Routing_Subscriptions.md) | PARTIAL | 07407249328e + 982adb7 | [P03 handoff](handoffs/P03.md) | DH03-03, 05, 06, 07, 09 proof remains open | P04 next; retain open P03 proof |
 | [P04](packets/P04_Authorized_Pagination.md) | PARTIAL | 509d30e plus later committed changes; product SHA-256 e9b4182368927602c050c9a4d976c38b7cc1204426f8ac902e4c39d3f5ef5c22 | [P04 handoff](handoffs/P04.md) | DH04-01, 03, 04 and 07 pass; DH04-02, 05, 06, 08, 09 and 10 retain proof gaps | User decision: carry the open P04 proof gaps to P09; start P05 next |
 | [P05](packets/P05_Horizontal_Scaling.md) | PARTIAL | 291313e | [P05 handoff](handoffs/P05.md) | DH05-07 fresh grant and stale-writer refusal remain open | P06 next; carry DH05-07, catalogue race and count-refresh cost; P08 carries opt-in mTLS and revision overlap design |
-| [P06](packets/P06_Lifecycle_Capacity_Ordering.md) | PARTIAL | dd472f5; follow-up pending | [P06 handoff](handoffs/P06.md) | DH06-01 through 10 OPEN; F21 open; proof carried to P07/P08/P09 | Close identified P06 single-case gaps in follow-up; P07 next |
-| [P07](packets/P07_Work_Tools_Recovery.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
+| [P06](packets/P06_Lifecycle_Capacity_Ordering.md) | PARTIAL | dd472f5 plus follow-up `4fd7d78` | [P06 handoff](handoffs/P06.md) | F21 open; proof carried to P07/P08/P09 | P07 T45 failed restore closed by `7f6fa49`; T46 MP → P09 |
+| [P07](packets/P07_Work_Tools_Recovery.md) | PARTIAL | `7f6fa49` plus pending (a) | [P07 handoff](handoffs/P07.md); P07-HARDENING | DH07-02, 04, 05, 07 open; 06 mismatched-provider MP open; 03 conditional on pending runs | Record (a) PostgreSQL runs in commit; P08 next; MP items → P09 |
 | [P08](packets/P08_Production_Deployment.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
 | [P09](packets/P09_Conformance_Review.md) | NOT STARTED | Not yet captured locally | [P09 handoff](handoffs/P09.md) | Carried P03 and P04 proof gaps | Wait for dependencies; address carried gaps and read packet |
 | [P10](packets/P10_Archive_Final_Handoff.md) | NOT STARTED | Not yet captured locally | — | See REVIEW.md and packet | Wait for dependencies; read packet |
@@ -50,6 +50,7 @@
 
 | Evidence ID | Acceptance IDs | Exact candidate | Command / assertion | Result | Artifact / limits |
 | --- | --- | --- | --- | --- | --- |
+| P07-HARDENING | DH07-01, 08 PASS; 03 PASS pending runs; 06 failed restore PASS; 02, 04, 05, 07 OPEN | `01b953b` through `7f6fa49`, plus pending (a) | Socket, DB and MP tests; regression host/persistence/websocket/work/tool/sessions/authorization; T53 review | 153 files, 2,008 tests passed; (a) PostgreSQL runs pending | [P07 handoff](handoffs/P07.md); same-process capacity and sampled checks; MP gaps → P09 |
 | P06-HARDENING | DH06-01 through DH06-10 OPEN | dd472f5; follow-up pending | Supplied PostgreSQL, local Kubernetes and Vitest candidate evidence | PG runs 529bb966e08e4a6191eadf836fb66478, b4de10d71e834b3d96944f7db29b3ad1, 80a4f4dbd3024b27aa0ffb8f72ccf5ae passed; minikube ahp-p05 three runs 16/16; Vitest approximately 1,417 passing | [P06 handoff](handoffs/P06.md); exact commands not supplied; level-specific gaps remain |
 | P05-SCALING | DH05-01 through DH05-06, DH05-08, DH05-09 PASS; DH05-07 OPEN | 291313e | Independent-process PostgreSQL `scaling.ts` and `rotation.ts`; K15/K16; `docs/guides/multi-host.md` sizing | Latest PG runs 20d56856db3648acbf71f9353123ff89, de1a16d06cd140dfb2094ca2dfa07ec6, 460cd992a67a4909a47106ec6922c5e8 passed; earlier Kubernetes 14/14 in three runs and 884 Vitest tests passed | [P05 handoff](handoffs/P05.md): checkpoint and isolation limits, rollout measurements and earlier evidence |
 | P04-PAGINATION-MP | DH04-01 through DH04-10 (partial); DH02-07 cursors | 509d30e plus later committed changes; product SHA-256 e9b4182368927602c050c9a4d976c38b7cc1204426f8ac902e4c39d3f5ef5c22 | PostgreSQL 17.12 independent owner and ingress processes, routing.ts: ordered walks, creation and selective withdrawal, cursor rejection | Runs e72927cdb81943bfae05d15c7bab3f98, 5ef58c5032cb4848a7eac680f684c9a2, ab5af119c6b54f5186cfe992a2f328cb passed | [P04 handoff](handoffs/P04.md); process walks above 1,000 unavailable in example host; acceptance gaps remain |

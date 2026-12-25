@@ -11,9 +11,12 @@
 - OneDrive breaks pnpm junctions here; install with `--config.node-linker=hoisted` (not committed).
 
 - P05 is PARTIAL on 291313e because DH05-07 remains open; DH05-01 through 06, 08 and 09 pass. P06 addressed stale-writer refusal and the scan/list race and count-refresh cost; see [P06 handoff](handoffs/P06.md) for limits. P08 carries opt-in mutual TLS and revision-overlap design. See [P05 handoff](handoffs/P05.md).
-- P06 is done-partial on dd472f5: DH06-01 through 10 remain OPEN; specified single-case gaps are being closed in a P06 follow-up, remaining elements are carried to P07/P08/P09; P07 is next. See [P06 handoff](handoffs/P06.md).
+- P06 is done-partial; its follow-up closed specified single-case gaps, and remaining elements were carried to P07/P08/P09. See [P06 handoff](handoffs/P06.md).
 
-## Session pause — 2026-12-20
+- P07 is done-partial; MP items carried to P09 by user decision. P08 is next. See [P07 handoff](handoffs/P07.md); pending (a) PostgreSQL runs must be recorded in its commit.
+- Start Docker Desktop before the PostgreSQL runner. After a CRLF incident, local `core.autocrlf=false`; never switch branches with `autocrlf=true`.
+
+## Session pause — 2026-12-20 (historical)
 
 - Full delegation: parent never edits files; workers write; parent commits and runs PostgreSQL and Kubernetes.
 - PostgreSQL runner: `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -Command "& ./scripts/Invoke-LocalPostgres.ps1 -Operation { pnpm exec vite-node .temp/pg-debug.ts }"`. The runner and `scripts/local-postgres-ready.mjs` are Git-ignored. The runner selects TRACKED migrations via `git ls-files`; a new migration needs `git add -N` before running.

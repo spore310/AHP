@@ -85,6 +85,11 @@ The independent P00 reviewer requested explicit initial/promotion acknowledgemen
 - User: "make a note to close the specific gaps now but carry over the rest in the relavant remaining slices in a docs or odds so that we can continue this later". P06 follow-up closes the identified single-case gaps; remaining proof and F21 go to P07/P08/P09 as mapped in the [P06 handoff](handoffs/P06.md).
 - **Sequence allocation, plan default (CONTRACTS §8):** distributed mode refuses all custom allocation; no verifiable shared capability exists. The approved shared allocator case is out of scope by design. DH06-07 stays OPEN because its acceptance proof explicitly requires that case.
 
+## P07 decisions
+
+- User: "finish P07" (from "…then finihs P07 then same then of commit and merge to develop then push to remote").
+- After the audit, user: "Close (a) now; carry the MP items to P09". P07 is done-partial; see [P07](handoffs/P07.md) and [P09](handoffs/P09.md).
+
 ## Rejected shortcuts
 
 - One namespace secret shared as every host identity, wildcard admission or client-selected owner addresses.

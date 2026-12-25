@@ -52,6 +52,8 @@ receipts throw ToolPendingError(callId), and challenge replies throw
 ToolChallengeRequiredError(reply). Lost dispatch replies are never retried.
 No automatic challenge resume or execution resubmission occurs.
 
+If an acknowledgement is lost after a tool starts, its outcome may be unknown to the caller. The host does not automatically re-invoke it, and a replacement connection cannot read the original connection's call record. Providers are responsible for fencing or deduplicating external effects using the `callId` supplied in the action context; a new dispatch receives a different call ID and is not an idempotent retry.
+
 The wrapper intercepts valid JSON-RPC 2.0 notification-only invocations and its
 own correlated responses in text, binary and parsed SDK frames. Private envelopes use the shared 2 MiB/depth-64 JSON capture. Text over the
 interception limit passes to the SDK. Binary interception decodes valid UTF-8 only
