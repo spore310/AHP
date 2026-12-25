@@ -21,12 +21,14 @@ The plan's own ACCEPTANCE/LEDGER/HANDOFF records stay authoritative; this file t
 | T4 | S2,S4 (P04) | documentation closeout | done-partial (carried to P09) | — |
 | T5 | S2,S4 (P05) | documentation closeout | done-partial (07 → P06) | 502bded |
 | T6 | S2,S4 (P06) | documentation closeout | done-partial (follow-up closed; carried to P07/P08/P09) | — |
-| T7 | S2,S4 (P07) | unit 2 | in progress (paused) | 2fabffa |
+| T7 | S2,S4 (P07) | documentation closeout | done-partial (MP carried to P09; (a) runs pending) | pending (a) |
 | T8 | S2,S4 (P08) | tbd | pending | — |
 | T9 | S2,S4 (P09) | tbd | pending; carried DH03-03, 05, 06, 07, 09 and DH04-02, 05, 06, 08, 09, 10 | — |
 | T10 | S2,S4,S5 (P10 + final report) | inline | pending | — |
 
 ## Log
+
+- L23: Human decisions: "finish P07" (from "…then finihs P07 then same then of commit and merge to develop then push to remote") and, after the audit, "Close (a) now; carry the MP items to P09". T7 done-partial; pending (a) PostgreSQL runs must pass and be recorded in its commit. DH07-01 PASS; 02 OPEN; 03 PASS (pending runs recorded in the commit); 04–05 OPEN; 06 PASS for failed restore at DB+MP, mismatched-provider MP open; 07 OPEN; 08 PASS. P08 next; see P07 and P09 handoffs.
 
 - L22: Human: "pause development and write down notes for further sessions" and "finish what your doing of course then do so". Paused at HEAD `2fabffa` (read routed work across processes and keep a refused renewal inert). T7 in progress (paused); next, P07 unit 2: write `src/tests/persistence/adapters/postgres/workClaims.ts` for T42 capacity across two host processes and T43 refused settle/renew unchanged rows, wired through `hostCoordination.ts`; start narrowly with T42 alone. See the P07 and overall handoffs for the complete contract and remaining units.
 
