@@ -66,13 +66,19 @@ const authorityPool = new Pool({ connectionString, max: 2, options: `-c search_p
 authorityPool.on("error", () => undefined);
 const authority = createExampleGrantAuthority(authorityPool, namespaceId);
 const endpoint = required("AHP_ROUTING_ENDPOINT");
+let failRestore = process.env.ROTATION_FAIL_RESTORE;
+const fixtureProvider = { ...mockProvider, restoreSession: (input: Parameters<NonNullable<typeof mockProvider.restoreSession>>[0]) => {
+  if (input.sessionUri === failRestore) return Promise.reject(new Error("fixture restore unavailable"));
+  if (!mockProvider.restoreSession) throw new Error("Missing mock restoration");
+  return mockProvider.restoreSession(input);
+} };
 const node = createExampleNode({
   hostId, namespaceId, instanceId: required("AHP_INSTANCE_ID"), mode: "distributed",
   storage: process.env.SAMPLE_DROP_HINTS === "1" || process.env.SAMPLE_FENCING === "1"
     ? fixtureStorage
     : underlying,
   persistence: provider,
-  membership: { policy, credentials: new Map([[hostId, credential]]) }, provider: mockProvider,
+  membership: { policy, credentials: new Map([[hostId, credential]]) }, provider: fixtureProvider,
   routing: { host: "127.0.0.1", port: Number(required("AHP_ROUTING_PORT")), endpoint },
   leaseMs: Number(process.env.AHP_LEASE_MS ?? 1500), adoption: "manual",
   reviewSubjects: authority.reviewSubjects.bind(authority),
@@ -117,6 +123,16 @@ const control = createServer((request, response) => {
         return;
       }
     }
+  }
+  if (process.env.ROTATION_FAIL_RESTORE && request.method === "POST" && url.pathname === "/recover-restore") {
+    failRestore = undefined;
+    const durability = host.sessions.durability;
+    if (!durability) {
+      response.writeHead(500).end();
+      return;
+    }
+    void durability.recoverOwned().then(() => response.writeHead(204).end(), () => response.writeHead(500).end());
+    return;
   }
   if (request.method === "GET" && url.pathname === "/dropped") {
     response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ dropped, droppedMembership }));

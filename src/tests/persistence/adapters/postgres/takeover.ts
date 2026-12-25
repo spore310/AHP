@@ -232,3 +232,134 @@ export async function assertTakeoverFencing(connectionString: string, schema: st
     await rm(directory, { recursive: true, force: true });
   }
 }
+
+export async function assertFailedRestoreRecovery(connectionString: string, schema: string, namespaceId: string): Promise<void> {
+  const label = "T45:";
+  const base = new URL(connectionString);
+  base.searchParams.delete("options");
+  const sql = new Pool({ connectionString: base.href, max: 3, options: `-c search_path=${schema}` });
+  const directory = await mkdtemp(join(tmpdir(), "ahp-dh06-"));
+  const children: Array<() => Promise<void>> = [];
+  const peers: ExamplePeer[] = [];
+  try {
+    await sql.query(await readFile(new URL("../../../../../examples/host/application-authority.sql", import.meta.url), "utf8"));
+    const nodes = await Promise.all(["fence-a", "fence-b"].map(async (hostId) => {
+      const routingPort = await freePort();
+      return { hostId, routingPort, endpoint: `ws://127.0.0.1:${String(routingPort)}/` };
+    }));
+    const [xConfig, yConfig] = nodes;
+    assert.ok(xConfig && yConfig, `${label} host configuration`);
+    const membership = createExampleMembership(namespaceId, nodes);
+    await writeFile(join(directory, "policy.json"), JSON.stringify(membership.policy), { mode: 0o600 });
+    for (const node of nodes) await writeFile(join(directory, `${node.hostId}.json`), JSON.stringify(membership.credentials.get(node.hostId)), { mode: 0o600 });
+    const start = async (node: typeof xConfig) => {
+      const controlPort = await freePort();
+      const child = spawn(process.execPath, [createRequire(import.meta.url).resolve("vite-node/cli"), "src/tests/persistence/adapters/postgres/support/rotationHost.ts"], {
+        windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"], env: { ...process.env,
+          AHP_HOST_ID: node.hostId, AHP_INSTANCE_ID: `${node.hostId}-${randomUUID()}`, AHP_NAMESPACE_ID: namespaceId,
+          AHP_DATABASE_URL: base.href, AHP_DATABASE_SCHEMA: schema, AHP_MEMBERSHIP_DIR: directory,
+          AHP_CREDENTIAL_FILE: join(directory, `${node.hostId}.json`), AHP_ROUTING_PORT: String(node.routingPort),
+          AHP_ROUTING_ENDPOINT: node.endpoint, AHP_LEASE_MS: "1500", SAMPLE_CONTROL_PORT: String(controlPort), SAMPLE_FENCING: "1", SAMPLE_DROP_HINTS: "0",
+          ...(node.hostId === yConfig.hostId ? { ROTATION_FAIL_RESTORE: "ahp-session:/failed-transfer-restore" } : {}) },
+      });
+      const exited = once(child, "exit");
+      let stderr = "";
+      const stdout = child.stdout;
+      assert.ok(stdout, `${label} child stdout`);
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderr = (stderr + chunk.toString("utf8")).slice(-4000);
+      });
+      const ready = new Promise<number>((resolve) => createInterface({ input: stdout }).on("line", (line) => {
+        try {
+          const record = parseUnknownJson(line) as { event?: string; port?: number };
+          if (record.event === "listening" && record.port) resolve(record.port);
+        } catch { /* Ignore diagnostics. */ }
+      }));
+      const control = `http://127.0.0.1:${String(controlPort)}`;
+      children.push(async () => {
+        await fetch(`${control}/release-writes`, { method: "POST" }).catch(() => undefined);
+        await fetch(`${control}/release-writes`, { method: "POST" }).catch(() => undefined);
+        if (child.exitCode === null && child.signalCode === null) {
+          if (child.connected) child.send("drain");
+          else child.kill();
+          const timer = setTimeout(() => child.kill(), 10_000);
+          try {
+            await exited;
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+      });
+      const port = await Promise.race([ready, exited.then(([code]) => {
+        throw new Error(`${label} ${node.hostId} exited ${String(code)}: ${stderr.replace(/postgres(?:ql)?:\/\/\S+/gu, "[database-url]")}`);
+      }), delay(30_000).then(() => {
+        throw new Error(`${label} startup timeout`);
+      })]);
+      const url = `ws://127.0.0.1:${String(port)}`;
+      await until(async () => (await sql.query("SELECT 1 FROM host_members WHERE host_id=$1 AND role='active' AND lease_expires_at>clock_timestamp()", [node.hostId])).rowCount === 1, `${node.hostId} active`);
+      return { child, url, control };
+    };
+    const x = await start(xConfig);
+    const y = await start(yConfig);
+    const connect = async (url: string) => {
+      const peer = await ExamplePeer.connect(url, "senior");
+      peers.push(peer);
+      await peer.initialize(`fencing-${randomUUID()}`);
+      return peer;
+    };
+    const post = (control: string, path: string) => fetch(`${control}${path}`, { method: "POST" });
+    type Row = { session_instance_id: string; owner_host_id: string; ownership_epoch: string; title: string };
+    const rows = async (uri: string) => (await sql.query<Row>("SELECT session_instance_id,owner_host_id,ownership_epoch::text,durable_state->>'title' AS title FROM sessions WHERE session_uri=$1 AND lifecycle_status<>'retired'", [uri])).rows;
+    const one = async (uri: string) => {
+      const found = await rows(uri);
+      assert.equal(found.length, 1, `${label} one active incarnation ${uri}`);
+      const row = found[0];
+      assert.ok(row);
+      return row;
+    };
+    // T45: a failed restore must remain unavailable until a later recovery succeeds.
+    const failedUri = "ahp-session:/failed-transfer-restore";
+    const restoreSource = await connect(x.url);
+    await restoreSource.call("createSession", { channel: failedUri });
+    await restoreSource.call("subscribe", { channel: failedUri });
+    restoreSource.notify("dispatchAction", { channel: failedUri, clientSeq: 1, action: { type: "session/titleChanged", title: "Before restore" } });
+    await until(async () => (await one(failedUri)).title === "Before restore", "T45 initial title");
+    const priorRestore = await one(failedUri);
+    assert.equal(priorRestore.owner_host_id, xConfig.hostId);
+    assert.equal((await post(x.control, `/transfer?session=${encodeURIComponent(failedUri)}&to=${encodeURIComponent(yConfig.hostId)}`)).status, 204);
+    type RestoreRow = Row & { lifecycle_status: string };
+    const restoreRows = async () => (await sql.query<RestoreRow>("SELECT session_instance_id,owner_host_id,ownership_epoch::text,lifecycle_status,durable_state->>'title' AS title FROM sessions WHERE session_uri=$1", [failedUri])).rows;
+    await until(async () => (await restoreRows()).some((row) => row.lifecycle_status === "suspended"), "T45 suspended after restore failure");
+    const suspended = await restoreRows();
+    assert.equal(suspended.length, 1);
+    assert.deepEqual(suspended[0], { ...priorRestore, owner_host_id: yConfig.hostId, ownership_epoch: String(BigInt(priorRestore.ownership_epoch) + 1n), lifecycle_status: "suspended" });
+    const restoreReader = await connect(y.url);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const listing = await restoreReader.request("listSessions", { channel: "ahp-root://" });
+      if (listing.error) assert.equal(listing.result, undefined);
+      else {
+        const page = listing.result as { items: { resource: string }[] };
+        assert.equal(page.items.filter((item) => item.resource === failedUri).length, 0, `${label} T45 not listed during failure`);
+      }
+      await delay(100);
+    }
+    assert.deepEqual(await restoreRows(), suspended, `${label} T45 failure preserves durable state`);
+    assert.equal((await post(y.control, "/recover-restore")).status, 204);
+    await until(async () => (await restoreRows())[0]?.lifecycle_status === "active", "T45 recovery active");
+    const recovered = await restoreRows();
+    assert.deepEqual(recovered, [{ ...suspended[0], lifecycle_status: "active" }]);
+    const listed = await restoreReader.call<{ items: { resource: string }[] }>("listSessions", { channel: "ahp-root://" });
+    assert.equal(listed.items.filter((item) => item.resource === failedUri).length, 1);
+    await restoreReader.call("subscribe", { channel: failedUri });
+    restoreReader.notify("dispatchAction", { channel: failedUri, clientSeq: 1, action: { type: "session/titleChanged", title: "After restore" } });
+    await until(async () => (await one(failedUri)).title === "After restore", "T45 recovered write");
+    assert.equal((await one(failedUri)).session_instance_id, priorRestore.session_instance_id);
+  } catch (error) {
+    throw new Error(`${label} ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  } finally {
+    for (const peer of peers.reverse()) await peer.close().catch(() => undefined);
+    for (const stop of children.reverse()) await stop();
+    await sql.end();
+    await rm(directory, { recursive: true, force: true });
+  }
+}
